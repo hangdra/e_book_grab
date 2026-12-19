@@ -1,0 +1,11 @@
+.venv/
+.deps/
+.qa_deps/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/
+run/
+logs/
+*.log
+.idea/

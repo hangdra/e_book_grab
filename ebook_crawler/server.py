@@ -1,0 +1,352 @@
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+from .errors import ApiError
+from .service import LibraryService
+
+
+logger = logging.getLogger(__name__)
+
+_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".json": "application/json; charset=utf-8",
+}
+
+
+class AdminServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler], service: LibraryService, web_dir: Path) -> None:
+        self.service = service
+        self.web_dir = Path(web_dir).resolve()
+        super().__init__(address, handler)
+
+
+class AdminHandler(BaseHTTPRequestHandler):
+    server: AdminServer
+    protocol_version = "HTTP/1.1"
+    server_version = "EbookAdmin/1.0"
+    sys_version = ""
+    timeout = 60
+
+    # ------------------------------------------------------------------ 基础响应
+    def _security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; "
+            "base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        )
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._security_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_empty(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self._security_headers()
+        self.end_headers()
+
+    def _send_bytes(self, body: bytes, *, status: int = 200, content_type: str, headers: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if headers:
+            for key, value in headers.items():
+                self.send_header(key, value)
+        self._security_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_file(self, path: Path, *, download_name: str | None = None) -> None:
+        try:
+            body = path.read_bytes()
+        except OSError as exc:
+            raise ApiError(f"读取文件失败：{exc}", 500) from exc
+        content_type = _CONTENT_TYPES.get(path.suffix.lower())
+        if content_type is None:
+            content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        headers = {"Cache-Control": "no-cache"}
+        if download_name:
+            fallback = re.sub(r"[^A-Za-z0-9._-]", "_", download_name)
+            if not fallback.lower().endswith(".txt"):
+                fallback += ".txt"
+            headers["Content-Disposition"] = (
+                f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(download_name, safe='')}"
+            )
+        self._send_bytes(body, content_type=content_type, headers=headers)
+
+    def _send_api_error(self, status: int, message: str) -> None:
+        try:
+            self._send_json(status, {"error": message})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    # ------------------------------------------------------------------ 请求解析
+    def _route_path(self) -> str:
+        return unquote(urlsplit(self.path).path)
+
+    def _read_json(self, *, max_bytes: int = 1_000_000) -> dict:
+        raw_length = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError as exc:
+            raise ApiError("请求长度无效。", 400) from exc
+        if length <= 0:
+            return {}
+        if length > max_bytes:
+            raise ApiError("请求体过大。", 413)
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError("请求内容不是有效的 JSON。", 400) from exc
+        if not isinstance(payload, dict):
+            raise ApiError("请求内容格式不正确。", 400)
+        return payload
+
+    # ------------------------------------------------------------------ GET
+    def do_GET(self) -> None:  # noqa: N802
+        try:
+            path = self._route_path()
+            if path in ("/", "/index.html"):
+                self._send_file(self.server.web_dir / "index.html")
+                return
+            if path == "/favicon.ico":
+                self._send_empty(204)
+                return
+            if path.startswith("/static/"):
+                self._serve_static(path[len("/static/"):])
+                return
+            if path == "/api/dashboard":
+                self._send_json(200, self.server.service.dashboard())
+                return
+            if path == "/api/health":
+                self._send_json(200, {"status": "ok"})
+                return
+            if path == "/api/keywords":
+                self._send_json(200, self.server.service.keyword_status())
+                return
+            if path == "/api/sites":
+                self._send_json(200, self.server.service.sites())
+                return
+            if path == "/api/search":
+                query = parse_qs(urlsplit(self.path).query)
+                site = (query.get("site") or [""])[0]
+                keyword = (query.get("q") or query.get("query") or [""])[0]
+                self._send_json(200, self.server.service.search_books(site, keyword))
+                return
+            if path == "/api/browse/categories":
+                self._send_json(200, self.server.service.browse_categories())
+                return
+            if path == "/api/browse":
+                query = parse_qs(urlsplit(self.path).query)
+                category = (query.get("category") or [""])[0]
+                page_raw = (query.get("page") or ["1"])[0]
+                try:
+                    page = int(page_raw)
+                except (TypeError, ValueError) as exc:
+                    raise ApiError("页码必须是正整数。", 400) from exc
+                self._send_json(
+                    200, self.server.service.browse_page(category, page)
+                )
+                return
+            if path == "/api/rankings/types":
+                self._send_json(200, self.server.service.rank_types())
+                return
+            if path == "/api/rankings":
+                query = parse_qs(urlsplit(self.path).query)
+                rank_id = (query.get("type") or [""])[0]
+                page_raw = (query.get("page") or ["1"])[0]
+                try:
+                    page = int(page_raw)
+                except (TypeError, ValueError) as exc:
+                    raise ApiError("页码必须是正整数。", 400) from exc
+                self._send_json(
+                    200, self.server.service.ranking_page(rank_id, page)
+                )
+                return
+
+            match = re.fullmatch(r"/api/books/([0-9a-f]+)/download", path)
+            if match:
+                query = parse_qs(urlsplit(self.path).query)
+                fmt = (query.get("format") or ["original"])[0]
+                file_path, download_name = self.server.service.download_info(match.group(1), fmt)
+                self._send_file(file_path, download_name=download_name)
+                return
+
+            match = re.fullmatch(r"/api/books/([0-9a-f]+)/chapters", path)
+            if match:
+                self._send_json(
+                    200, self.server.service.chapter_list(match.group(1))
+                )
+                return
+
+            raise ApiError("页面不存在。", 404)
+        except ApiError as exc:
+            self._send_api_error(exc.status_code, exc.message)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:  # noqa: BLE001
+            logger.exception("GET %s 处理失败", self.path)
+            self._send_api_error(500, "服务器内部错误，请查看服务端日志。")
+
+    def _serve_static(self, relative: str) -> None:
+        relative = relative.replace("\\", "/").lstrip("/")
+        static_root = (self.server.web_dir / "static").resolve()
+        candidate = (static_root / relative).resolve()
+        if candidate != static_root and static_root not in candidate.parents:
+            raise ApiError("页面不存在。", 404)
+        if not candidate.is_file():
+            raise ApiError("静态资源不存在。", 404)
+        self._send_file(candidate)
+
+    # ------------------------------------------------------------------ POST
+    def do_POST(self) -> None:  # noqa: N802
+        try:
+            path = self._route_path()
+            if path == "/api/crawl":
+                payload = self._read_json()
+                if "urls" in payload:
+                    result = self.server.service.submit_crawl_batch(payload.get("urls"))
+                    self._send_json(202, result)
+                    return
+                raw_url = payload.get("url")
+                if not isinstance(raw_url, str) or not raw_url.strip():
+                    raise ApiError("请输入目录页、作品详情页或排行榜链接。", 400)
+                result = self.server.service.submit_crawl(raw_url)
+                status = 202 if result.get("type") == "queued" else 200
+                self._send_json(status, result)
+                return
+
+            match = re.fullmatch(r"/api/books/([0-9a-f]+)/simplify", path)
+            if match:
+                payload = self._read_json()
+                force = bool(payload.get("force"))
+                result = self.server.service.request_simplify(match.group(1), force=force)
+                status = 202 if result.get("type") == "queued" else 200
+                self._send_json(status, result)
+                return
+
+            if path == "/api/keywords":
+                payload = self._read_json()
+                result = self.server.service.add_keyword(payload.get("keyword"))
+                self._send_json(200, result)
+                return
+            if path == "/api/keywords/settings":
+                payload = self._read_json()
+                result = self.server.service.set_keyword_download_enabled(
+                    payload.get("download_enabled")
+                )
+                self._send_json(200, result)
+                return
+            if path == "/api/keywords/apply":
+                self._read_json()
+                result = self.server.service.apply_keywords_to_history()
+                self._send_json(200, result)
+                return
+
+            match = re.fullmatch(
+                r"/api/books/([0-9a-f]+)/chapters/(\d+)/replace", path
+            )
+            if match:
+                payload = self._read_json(max_bytes=4 * 1024 * 1024)
+                result = self.server.service.replace_chapter(
+                    match.group(1),
+                    int(match.group(2)),
+                    content=payload.get("content"),
+                    file_base64=payload.get("file_base64"),
+                )
+                self._send_json(200, result)
+                return
+
+            match = re.fullmatch(r"/api/books/([0-9a-f]+)/resume", path)
+            if match:
+                self._read_json()
+                result = self.server.service.resume_book(match.group(1))
+                self._send_json(202, result)
+                return
+
+            raise ApiError("页面不存在。", 404)
+        except ApiError as exc:
+            self._send_api_error(exc.status_code, exc.message)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:  # noqa: BLE001
+            logger.exception("POST %s 处理失败", self.path)
+            self._send_api_error(500, "服务器内部错误，请查看服务端日志。")
+
+    # ------------------------------------------------------------------ DELETE
+    def do_DELETE(self) -> None:  # noqa: N802
+        try:
+            path = self._route_path()
+            match = re.fullmatch(r"/api/books/([0-9a-f]+)", path)
+            if match:
+                self.server.service.delete_book(match.group(1))
+                self._send_json(200, {"ok": True})
+                return
+            match = re.fullmatch(r"/api/keywords/(\d+)", path)
+            if match:
+                self._send_json(
+                    200, self.server.service.delete_keyword(int(match.group(1)))
+                )
+                return
+            raise ApiError("页面不存在。", 404)
+        except ApiError as exc:
+            self._send_api_error(exc.status_code, exc.message)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:  # noqa: BLE001
+            logger.exception("DELETE %s 处理失败", self.path)
+            self._send_api_error(500, "服务器内部错误，请查看服务端日志。")
+
+    # ------------------------------------------------------------------ 日志
+    def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+        # 轮询和静态资源不写访问日志，避免刷屏。
+        if self.command == "GET" and (
+            self.path.startswith("/api/dashboard")
+            or self.path.startswith("/api/health")
+            or self.path.startswith("/static/")
+            or self.path.startswith("/favicon")
+        ):
+            return
+        logger.info("%s %s - %s", self.address_string(), fmt % args, self.command)
+
+    def log_error(self, fmt: str, *args) -> None:  # noqa: A003
+        logger.warning("%s - %s", self.address_string(), fmt % args)
+
+
+def create_server(
+    service: LibraryService,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    web_dir: Path | None = None,
+) -> AdminServer:
+    bind_host = host if host is not None else service.settings.host
+    bind_port = port if port is not None else service.settings.port
+    directory = web_dir if web_dir is not None else service.settings.web_dir
+    return AdminServer((bind_host, bind_port), AdminHandler, service, Path(directory))

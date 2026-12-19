@@ -1,0 +1,700 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>云台书屋 · 电子书采集台</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-book-open" viewBox="0 0 24 24">
+      <path d="M2.5 5.5A2.5 2.5 0 0 1 5 3h5a2.5 2.5 0 0 1 2.5 2.5V21a2 2 0 0 0-2-2H5a2.5 2.5 0 0 1-2.5-2.5z"/>
+      <path d="M21.5 5.5A2.5 2.5 0 0 0 19 3h-5a2.5 2.5 0 0 0-2.5 2.5V21a2 2 0 0 1 2-2H19a2.5 2.5 0 0 0 2.5-2.5z"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24">
+      <path d="M7.5 4.8v14.4L19 12z"/>
+    </symbol>
+    <symbol id="i-link" viewBox="0 0 24 24">
+      <path d="M10.5 13.5a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.4 1.4"/>
+      <path d="M13.5 10.5a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.4-1.4"/>
+    </symbol>
+    <symbol id="i-download" viewBox="0 0 24 24">
+      <path d="M12 3v12"/>
+      <path d="m7.5 10.5 4.5 4.5 4.5-4.5"/>
+      <path d="M4 19.5h16"/>
+    </symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24">
+      <path d="m12 3 1.7 5.1L19 9.8l-5.3 1.7L12 17l-1.7-5.5L5 9.8l5.3-1.7z"/>
+      <path d="m19 15 .8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>
+      <path d="m5 2 .6 1.7L7.4 4.4 5.6 5 5 6.7 4.4 5 2.6 4.4l1.8-.7z"/>
+    </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <path d="M20 11a8 8 0 0 0-14.6-4L3 9"/>
+      <path d="M3 4v5h5"/>
+      <path d="M4 13a8 8 0 0 0 14.6 4L21 15"/>
+      <path d="M21 20v-5h-5"/>
+    </symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24">
+      <path d="M4 7h16"/>
+      <path d="M9 7V4.5h6V7"/>
+      <path d="m6.5 7 .8 12.2a2 2 0 0 0 2 1.8h5.4a2 2 0 0 0 2-1.8L17.5 7"/>
+      <path d="M10 11v5.5M14 11v5.5"/>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <circle cx="11" cy="11" r="6.5"/>
+      <path d="m16 16 4.5 4.5"/>
+    </symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24">
+      <path d="M12 3.5 21.5 20h-19z"/>
+      <path d="M12 9v5"/>
+      <path d="M12 17.2v.1"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="m4.5 12.5 5 5 10-11"/>
+    </symbol>
+    <symbol id="i-x" viewBox="0 0 24 24">
+      <path d="m6 6 12 12M18 6 6 18"/>
+    </symbol>
+    <symbol id="i-external" viewBox="0 0 24 24">
+      <path d="M13 5h6v6"/>
+      <path d="M19 5 11 13"/>
+      <path d="M10 5H5.5A1.5 1.5 0 0 0 4 6.5v12A1.5 1.5 0 0 0 5.5 20h12a1.5 1.5 0 0 0 1.5-1.5V14"/>
+    </symbol>
+    <symbol id="i-library" viewBox="0 0 24 24">
+      <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z"/>
+      <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+      <path d="M8 7.5h8M8 11h5"/>
+    </symbol>
+    <symbol id="i-file" viewBox="0 0 24 24">
+      <path d="M6 3h8l4 4v14H6z"/>
+      <path d="M14 3v4h4"/>
+      <path d="M9 12h6M9 16h6"/>
+    </symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24">
+      <path d="m12 3 9 5-9 5-9-5z"/>
+      <path d="m3 12 9 5 9-5"/>
+      <path d="m3 16 9 5 9-5"/>
+    </symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="8.5"/>
+      <path d="M12 7v5.2l3.4 2"/>
+    </symbol>
+    <symbol id="i-loader" viewBox="0 0 24 24">
+      <path d="M12 3a9 9 0 1 0 9 9"/>
+    </symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24">
+      <path d="m9 5 7 7-7 7"/>
+    </symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24">
+      <path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17z"/>
+      <path d="m13.5 6.5 4 4"/>
+    </symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24">
+      <path d="M12 16V4"/>
+      <path d="m7.5 8.5 4.5-4.5 4.5 4.5"/>
+      <path d="M4 19.5h16"/>
+    </symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24">
+      <path d="M4 20V10"/>
+      <path d="M10 20V4"/>
+      <path d="M16 20v-7"/>
+      <path d="M22 20H2"/>
+    </symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24">
+      <path d="M3 5h18l-7 8v6l-4 1v-7z"/>
+    </symbol>
+  </svg>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#top" aria-label="云台书屋电子书采集台">
+        <span class="brand-mark">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-book-open"></use>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <strong>云台书屋</strong>
+          <small>电子书采集台</small>
+        </span>
+      </a>
+
+      <nav class="nav" aria-label="页面导航">
+        <a class="nav-item is-active" href="#top">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-file"></use>
+          </svg>
+          <span>工作台</span>
+        </a>
+        <a class="nav-item" href="#library">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-library"></use>
+          </svg>
+          <span>电子书库</span>
+          <span class="nav-badge" id="navTaskCount" hidden></span>
+        </a>
+        <button class="nav-item nav-action" id="browseNavBtn" type="button">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-layers"></use>
+          </svg>
+          <span>分类阅读</span>
+        </button>
+        <button class="nav-item nav-action" id="rankNavBtn" type="button">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-chart"></use>
+          </svg>
+          <span>排行榜</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-note">
+        <span class="note-kicker">LOCAL FIRST</span>
+        <p>书籍、章节和转换结果只保存在这台电脑上。</p>
+      </div>
+
+      <div class="sidebar-foot">
+        <span class="status-dot is-connecting" id="sidebarDot"></span>
+        <span id="sidebarStatus">正在连接服务</span>
+      </div>
+    </aside>
+
+    <main class="main" id="top">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">COLLECTION DESK</p>
+          <h1>电子书工作台</h1>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" class="keyword-top-btn" id="keywordTopBtn" aria-label="屏蔽关键词" title="屏蔽关键词">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-filter"></use>
+            </svg>
+            <span>屏蔽词</span>
+          </button>
+          <div class="connection-chip is-connecting" id="connectionChip" role="status">
+            <span class="chip-dot"></span>
+            <span id="connectionText">正在连接</span>
+          </div>
+        </div>
+      </header>
+
+      <section class="hero-card" aria-labelledby="heroTitle">
+        <span class="hero-watermark" aria-hidden="true">藏</span>
+        <div class="hero-content">
+          <p class="hero-kicker"><span class="kicker-dot"></span>新建采集</p>
+          <h2 id="heroTitle">把想读的书，整本搬回本地。</h2>
+          <p class="hero-desc">
+            选择站点后开始采集：云台书屋支持链接、排行榜和分类阅读；黄金屋中文网支持按书名搜索，在结果中点击「下载」即可加入爬取。
+          </p>
+          <form class="crawl-form" id="crawlForm" autocomplete="off">
+            <div class="site-picker" id="sitePicker" role="group" aria-label="选择爬取站点">
+              <span class="site-picker-label">爬取站点</span>
+              <button type="button" class="site-option is-active" data-site="b111" aria-pressed="true">
+                <span class="site-option-name">云台书屋</span>
+                <span class="site-option-host">b111.net</span>
+              </button>
+              <button type="button" class="site-option" data-site="hjwzw" aria-pressed="false">
+                <span class="site-option-name">黄金屋中文网</span>
+                <span class="site-option-host">tw.hjwzw.com</span>
+              </button>
+            </div>
+            <div id="urlPanel">
+              <label class="sr-only" for="urlInput">作品详情页或章节目录链接</label>
+              <div class="url-field" id="urlField">
+                <span class="url-icon">
+                  <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <use href="#i-link"></use>
+                  </svg>
+                </span>
+                <input
+                  id="urlInput"
+                  name="url"
+                  type="text"
+                  inputmode="url"
+                  spellcheck="false"
+                  placeholder="粘贴作品详情页或章节目录链接"
+                  aria-describedby="urlHint"
+                >
+                <button class="btn btn-primary btn-start" id="startBtn" type="submit">
+                  <svg class="icon btn-play" fill="currentColor" stroke="none" aria-hidden="true">
+                    <use href="#i-play"></use>
+                  </svg>
+                  <span id="startBtnLabel">开始爬取</span>
+                </button>
+              </div>
+            </div>
+            <div id="searchPanel" hidden>
+              <label class="sr-only" for="bookSearchInput">书名</label>
+              <div class="url-field" id="bookSearchField">
+                <span class="url-icon">
+                  <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <use href="#i-search"></use>
+                  </svg>
+                </span>
+                <input
+                  id="bookSearchInput"
+                  name="q"
+                  type="search"
+                  spellcheck="false"
+                  placeholder="输入书名搜索，例如：英雄志"
+                  aria-describedby="urlHint"
+                >
+                <button class="btn btn-primary btn-start" id="bookSearchBtn" type="submit">
+                  <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <use href="#i-search"></use>
+                  </svg>
+                  <span id="bookSearchBtnLabel">搜索</span>
+                </button>
+              </div>
+            </div>
+            <div class="form-foot">
+              <div class="quick-links" id="quickLinks">
+                <span>直接浏览</span>
+                <button type="button" class="browse-trigger" id="rankHeroBtn">
+                  <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <use href="#i-chart"></use>
+                  </svg>
+                  排行榜
+                </button>
+                <button type="button" class="browse-trigger" id="browseHeroBtn">
+                  <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <use href="#i-layers"></use>
+                  </svg>
+                  分类阅读
+                </button>
+              </div>
+              <span class="form-hint" id="urlHint">支持作品详情页和章节目录页</span>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <section class="stats-grid" aria-label="数据概览">
+        <article class="stat-card stat-card-books">
+          <div class="stat-icon stat-icon-books">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-library"></use>
+            </svg>
+          </div>
+          <div class="stat-body">
+            <span class="stat-label">在库电子书</span>
+            <strong class="stat-value" id="statBooks">0</strong>
+            <span class="stat-note" id="statBooksNote">等待第一本书</span>
+          </div>
+        </article>
+        <article class="stat-card stat-card-chapters">
+          <div class="stat-icon stat-icon-chapters">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-layers"></use>
+            </svg>
+          </div>
+          <div class="stat-body">
+            <span class="stat-label">已爬取章节</span>
+            <strong class="stat-value" id="statChapters">0</strong>
+            <span class="stat-note">按章节顺序保存</span>
+          </div>
+        </article>
+        <article class="stat-card stat-card-words">
+          <div class="stat-icon stat-icon-words">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-file"></use>
+            </svg>
+          </div>
+          <div class="stat-body">
+            <span class="stat-label">正文总字数</span>
+            <strong class="stat-value" id="statWords">0</strong>
+            <span class="stat-note">不含空白字符</span>
+          </div>
+        </article>
+        <article class="stat-card stat-card-simplified">
+          <div class="stat-icon stat-icon-simplified">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-sparkles"></use>
+            </svg>
+          </div>
+          <div class="stat-body">
+            <span class="stat-label">简体版本</span>
+            <strong class="stat-value" id="statSimplified">0</strong>
+            <span class="stat-note">一键生成简体 TXT</span>
+          </div>
+        </article>
+      </section>
+
+      <section class="task-section" id="taskSection" hidden aria-labelledby="taskTitle">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">ACTIVITY</p>
+            <h2 id="taskTitle">任务动态</h2>
+          </div>
+          <span class="section-note" id="taskSummary"></span>
+        </div>
+        <div class="task-list" id="taskList"></div>
+      </section>
+
+      <section class="library" id="library" aria-labelledby="libraryTitle">
+        <div class="section-heading library-heading">
+          <div>
+            <p class="eyebrow">LIBRARY</p>
+            <h2 id="libraryTitle">我的电子书库 <span class="count-pill" id="libraryCount">0 本</span></h2>
+          </div>
+          <label class="search-box">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-search"></use>
+            </svg>
+            <input id="searchInput" type="search" placeholder="搜索书名或作者" aria-label="搜索书名或作者">
+          </label>
+        </div>
+
+        <div class="loading-state" id="loadingState" aria-hidden="true">
+          <div class="skeleton-card">
+            <span class="skeleton skeleton-cover"></span>
+            <div class="skeleton-lines">
+              <span class="skeleton skeleton-title"></span>
+              <span class="skeleton skeleton-meta"></span>
+              <span class="skeleton skeleton-copy"></span>
+            </div>
+          </div>
+          <div class="skeleton-card">
+            <span class="skeleton skeleton-cover"></span>
+            <div class="skeleton-lines">
+              <span class="skeleton skeleton-title"></span>
+              <span class="skeleton skeleton-meta"></span>
+              <span class="skeleton skeleton-copy"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="book-list" id="bookList"></div>
+
+        <div class="empty-state" id="emptyState" hidden>
+          <div class="empty-art" aria-hidden="true">
+            <div class="empty-book empty-book-back"><span>卷</span></div>
+            <div class="empty-book empty-book-front"><span>书</span></div>
+            <span class="empty-spark empty-spark-one"></span>
+            <span class="empty-spark empty-spark-two"></span>
+          </div>
+          <h3>书架还是空的</h3>
+          <p>从排行榜挑一本，或粘贴目录链接，开始收集第一本电子书。</p>
+          <button type="button" class="btn btn-secondary" id="emptyStartBtn">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-link"></use>
+            </svg>
+            去粘贴链接
+          </button>
+        </div>
+
+        <div class="no-results" id="noResults" hidden>
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-search"></use>
+          </svg>
+          <p>没有找到匹配的电子书</p>
+          <button type="button" class="text-btn" id="clearSearchBtn">清空搜索</button>
+        </div>
+      </section>
+
+      <footer class="page-footer">
+        <span>云台书屋 · 电子书采集台</span>
+        <span>请仅用于个人学习与备份，遵守网站条款与版权规定。</span>
+      </footer>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="rankingModal" hidden>
+    <section class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="rankingTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker">排行榜</span>
+          <h2 id="rankingTitle">选择要爬取的电子书</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="rankingModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="rank-toolbar">
+        <p class="modal-desc" id="rankingSummary"></p>
+        <label class="select-all">
+          <input type="checkbox" id="rankSelectAll">
+          <span>全选</span>
+        </label>
+      </div>
+      <div class="rank-list" id="rankList" role="group" aria-label="排行榜电子书"></div>
+      <p class="modal-error" id="rankingError" hidden></p>
+      <footer class="modal-foot">
+        <span class="modal-foot-note" id="rankingSelectedNote">已选择 0 本</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal="rankingModal">取消</button>
+          <button type="button" class="btn btn-primary" id="rankingSubmitBtn" disabled>
+            <svg class="icon btn-play" fill="currentColor" stroke="none" aria-hidden="true">
+              <use href="#i-play"></use>
+            </svg>
+            <span id="rankingSubmitLabel">开始爬取</span>
+          </button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="browseModal" hidden>
+    <section class="modal modal-xl modal-browse" role="dialog" aria-modal="true" aria-labelledby="browseTitle" tabindex="-1">
+      <header class="modal-head browse-head">
+        <div>
+          <span class="modal-kicker" id="browseKicker">BROWSE</span>
+          <h2 id="browseTitle">分类阅读</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="browseModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="browse-layout">
+        <aside class="browse-rail" id="browseRail" aria-label="分类列表">
+          <div class="browse-rail-title">
+            <span id="browseRailTitle">分類閱讀</span>
+            <span class="browse-count" id="browseCategoryCount"></span>
+          </div>
+          <div class="browse-categories" id="browseCategories"></div>
+        </aside>
+        <section class="browse-main" id="browseMain" aria-live="polite"></section>
+      </div>
+      <p class="modal-error browse-submit-error" id="browseSubmitError" hidden></p>
+      <footer class="modal-foot browse-foot">
+        <span class="modal-foot-note" id="browseFootNote">翻页会保留已选书籍，一次最多 100 本</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="browseClearBtn" disabled>清空已选</button>
+          <button type="button" class="btn btn-primary" id="browseCrawlBtn" disabled>
+            <svg class="icon btn-play" fill="currentColor" stroke="none" aria-hidden="true">
+              <use href="#i-play"></use>
+            </svg>
+            <span id="browseCrawlLabel">爬取所选</span>
+          </button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="searchModal" hidden>
+    <section class="modal modal-lg search-modal" role="dialog" aria-modal="true" aria-labelledby="searchTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker" id="searchKicker">黄金屋中文网</span>
+          <h2 id="searchTitle">搜索小说</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="searchModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <form class="search-modal-form" id="searchModalForm" autocomplete="off">
+        <label class="sr-only" for="searchModalInput">书名</label>
+        <div class="url-field" id="searchModalField">
+          <span class="url-icon">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-search"></use>
+            </svg>
+          </span>
+          <input id="searchModalInput" name="q" type="search" spellcheck="false" placeholder="输入书名搜索，例如：英雄志">
+          <button class="btn btn-primary btn-start" id="searchModalBtn" type="submit">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-search"></use>
+            </svg>
+            <span id="searchModalBtnLabel">搜索</span>
+          </button>
+        </div>
+      </form>
+      <p class="modal-desc search-summary" id="searchSummary"></p>
+      <div class="search-results" id="searchResults" role="list" aria-live="polite"></div>
+      <p class="modal-error" id="searchError" hidden></p>
+      <footer class="modal-foot">
+        <span class="modal-foot-note">点击「下载」后加入爬取任务，完成后可在电子书库下载 TXT。</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal="searchModal">关闭</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="chaptersModal" hidden>
+    <section class="modal modal-xl modal-chapters" role="dialog" aria-modal="true" aria-labelledby="chaptersTitle" tabindex="-1">
+      <header class="modal-head chapters-head">
+        <div>
+          <span class="modal-kicker">CHAPTERS</span>
+          <h2 id="chaptersTitle">章节管理</h2>
+          <p class="modal-desc chapters-summary" id="chaptersSummary"></p>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="chaptersModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="chapters-toolbar" id="chaptersToolbar">
+        <div class="chapter-tabs" role="tablist" aria-label="章节状态">
+          <button type="button" class="chapter-tab is-active" id="chapterFailedTab" data-chapters-tab="failed" role="tab" aria-selected="true" aria-controls="chaptersList">
+            失败章节 <span class="chapter-tab-count" id="chapterFailedCount">0</span>
+          </button>
+          <button type="button" class="chapter-tab" id="chapterDownloadedTab" data-chapters-tab="downloaded" role="tab" aria-selected="false" aria-controls="chaptersList">
+            已下载章节 <span class="chapter-tab-count" id="chapterDownloadedCount">0</span>
+          </button>
+        </div>
+        <label class="chapter-search">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-search"></use>
+          </svg>
+          <input type="search" id="chapterSearch" placeholder="搜索章节名或序号" aria-label="搜索章节" autocomplete="off">
+        </label>
+      </div>
+      <p class="chapters-notice" id="chaptersNotice" aria-live="polite" hidden></p>
+      <div class="chapters-body" id="chaptersBody">
+        <div class="chapters-list" id="chaptersList" aria-live="polite"></div>
+        <section class="chapter-editor" id="chapterEditor" hidden aria-labelledby="chapterEditorTitle">
+          <div class="chapter-editor-head">
+            <div>
+              <span class="chapter-editor-kicker" id="chapterEditorKicker">补救章节</span>
+              <h3 id="chapterEditorTitle"></h3>
+              <p class="chapter-editor-meta" id="chapterEditorMeta"></p>
+            </div>
+          </div>
+          <div class="chapter-mode-tabs" role="tablist" aria-label="正文输入方式">
+            <button type="button" class="chapter-mode-btn is-active" data-chapter-mode="paste" role="tab" aria-selected="true" aria-controls="chapterPastePane">粘贴正文</button>
+            <button type="button" class="chapter-mode-btn" data-chapter-mode="file" role="tab" aria-selected="false" aria-controls="chapterFilePane">上传 TXT 文件</button>
+          </div>
+          <div class="chapter-editor-pane" id="chapterPastePane">
+            <textarea id="chapterTextInput" class="chapter-textarea" placeholder="在此粘贴这一章的正文内容……只粘贴正文即可，章节标题会保留。" spellcheck="false"></textarea>
+          </div>
+          <div class="chapter-editor-pane" id="chapterFilePane" hidden>
+            <label class="chapter-file-drop" for="chapterFileInput">
+              <span class="chapter-file-icon" aria-hidden="true">
+                <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <use href="#i-upload"></use>
+                </svg>
+              </span>
+              <strong>选择 TXT 文件</strong>
+              <span class="chapter-file-hint">自动识别 UTF-8 / GBK / Big5，单个文件不超过 2 MB</span>
+              <input type="file" id="chapterFileInput" accept=".txt,text/plain" class="sr-only">
+            </label>
+            <p class="chapter-file-note" id="chapterFileNote">尚未选择文件</p>
+          </div>
+          <p class="modal-error chapter-editor-error" id="chapterEditorError" hidden></p>
+          <p class="chapter-editor-tip" id="chapterEditorTip">保存后会重新生成原文 TXT；已经生成的简体版会被清除，需要重新转换。</p>
+        </section>
+      </div>
+      <footer class="modal-foot chapters-foot">
+        <span class="modal-foot-note" id="chaptersFootNote">保存后会重新生成原文 TXT，并清除已生成的简体版。</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="chapterEditorCancelBtn" hidden>取消</button>
+          <button type="button" class="btn btn-ghost" id="chaptersCloseBtn" data-close-modal="chaptersModal">关闭</button>
+          <button type="button" class="btn btn-primary" id="chapterEditorSaveBtn" hidden>
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-check"></use>
+            </svg>
+            <span id="chapterEditorSaveLabel">保存替换</span>
+          </button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="keywordModal" hidden>
+    <section class="modal modal-lg keyword-modal" role="dialog" aria-modal="true" aria-labelledby="keywordTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker">KEYWORDS</span>
+          <h2 id="keywordTitle">屏蔽关键词</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="keywordModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="keyword-body">
+        <label class="keyword-switch" for="keywordDownloadToggle">
+          <input type="checkbox" id="keywordDownloadToggle">
+          <span class="keyword-switch-track" aria-hidden="true"></span>
+          <span class="keyword-switch-copy">
+            <strong>下载章节时自动应用</strong>
+            <span>新下载的章节会自动移除这些字符串；已经应用过的书，之后连载新增的章节也会继续应用。</span>
+          </span>
+        </label>
+        <form class="keyword-add-form" id="keywordForm" autocomplete="off">
+          <div class="keyword-add-field">
+            <label class="sr-only" for="keywordInput">屏蔽关键词</label>
+            <input id="keywordInput" type="text" maxlength="200" placeholder="输入要移除的关键词或字符串" spellcheck="false">
+            <button type="submit" class="btn btn-primary btn-sm" id="keywordAddBtn">添加关键词</button>
+          </div>
+          <p class="keyword-hint">按原样匹配并替换为空，只作用于章节正文；手动替换章节时也会自动应用。</p>
+        </form>
+        <p class="modal-error" id="keywordError" hidden></p>
+        <div class="keyword-list-head">
+          <span>当前关键词</span>
+          <span class="keyword-count" id="keywordCount">0 个</span>
+        </div>
+        <div class="keyword-list" id="keywordList" role="list" aria-label="屏蔽关键词列表"></div>
+        <section class="keyword-apply-panel" aria-label="历史书籍套用">
+          <div class="keyword-apply-copy">
+            <strong>对历史书籍套用</strong>
+            <p>处理还没有应用记录的章节并保存记录；已经处理过的书籍和章节不会重复检索替换。</p>
+            <p class="keyword-apply-stats" id="keywordApplyStats"></p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="keywordApplyBtn">套用到历史书籍</button>
+        </section>
+        <p class="keyword-apply-result" id="keywordApplyResult" hidden aria-live="polite"></p>
+      </div>
+      <footer class="modal-foot">
+        <span class="modal-foot-note">应用记录保存在本地书库中。</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal="keywordModal">关闭</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="confirmModal" hidden>
+    <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker modal-kicker-danger">删除确认</span>
+          <h2 id="confirmTitle">删除电子书</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="confirmModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="confirm-body">
+        <span class="confirm-icon" aria-hidden="true">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <use href="#i-alert"></use>
+          </svg>
+        </span>
+        <p>确定要从书库中删除《<strong id="confirmBookTitle"></strong>》吗？</p>
+        <p class="modal-warning">本地 TXT 文件、章节记录和简体版本会一并删除，且无法恢复。</p>
+      </div>
+      <p class="modal-error" id="confirmError" hidden></p>
+      <footer class="modal-foot">
+        <span class="modal-foot-note"></span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="confirmCancelBtn">取消</button>
+          <button type="button" class="btn btn-danger" id="confirmDeleteBtn">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-trash"></use>
+            </svg>
+            <span id="confirmDeleteLabel">删除</span>
+          </button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="false"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
