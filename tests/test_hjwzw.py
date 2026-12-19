@@ -161,6 +161,7 @@ class HjwzwServiceTests(unittest.TestCase):
             allowed_hosts=("127.0.0.1", "tw.hjwzw.com"),
             crawl_workers=2,
             request_delay=0.0,
+            request_interval=0.0,
             connect_timeout=5.0,
             read_timeout=10.0,
             request_retries=0,

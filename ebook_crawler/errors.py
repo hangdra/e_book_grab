@@ -19,6 +19,10 @@ class FetchError(Exception):
         self.status_code = status_code
 
 
+class ProxyUnavailableError(FetchError):
+    """代理连接失败，等待后重试仍不可用。"""
+
+
 class ParseError(Exception):
     """页面结构解析失败。"""
 

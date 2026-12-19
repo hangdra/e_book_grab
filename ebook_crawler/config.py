@@ -49,6 +49,7 @@ class Settings:
     )
     crawl_workers: int = 2
     request_delay: float = 0.35
+    request_interval: float = 3.0
     connect_timeout: float = 10.0
     read_timeout: float = 30.0
     request_retries: int = 2
@@ -75,6 +76,8 @@ class Settings:
         workers = _int_env("EBOOK_WORKERS", 2)
         workers = max(1, min(workers, 8))
         delay = max(0.0, _float_env("EBOOK_REQUEST_DELAY", 0.35))
+        interval = max(0.0, _float_env("EBOOK_REQUEST_INTERVAL", 3.0))
+        interval = min(interval, 24 * 60 * 60.0)
         chunk_size = max(500, _int_env("EBOOK_TRANSLATION_CHUNK_SIZE", 2000))
         browse_url = (
             os.environ.get("EBOOK_BROWSE_URL", "").strip()
@@ -106,6 +109,7 @@ class Settings:
             allowed_hosts=allowed_hosts,
             crawl_workers=workers,
             request_delay=delay,
+            request_interval=interval,
             proxy_url=proxy_url,
             translation_chunk_size=chunk_size,
             translation_delay=max(0.0, _float_env("EBOOK_TRANSLATION_DELAY", 0.05)),

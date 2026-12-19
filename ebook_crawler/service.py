@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import logging
+import math
 import os
 import queue
 import re
@@ -24,6 +26,7 @@ from .errors import (
     ChapterNotReadyError,
     FetchError,
     ParseError,
+    ProxyUnavailableError,
     TranslationError,
 )
 from .fetcher import Fetcher
@@ -38,7 +41,24 @@ from .parser import (
     parse_search_results,
     resolve_book_directory,
 )
-from .translator import BmcxTranslator
+from .rate_limit import (
+    DEFAULT_REQUEST_INTERVAL,
+    MAX_REQUEST_INTERVAL,
+    DomainRateLimiter,
+    normalize_domain,
+)
+from .translator import (
+    DEFAULT_TRANSLATION_PROVIDER,
+    PROVIDER_BAIDU,
+    PROVIDER_BMCX,
+    PROVIDER_LOCAL,
+    TRANSLATION_PROVIDER_IDS,
+    TRANSLATION_PROVIDER_LABELS,
+    BaiduTranslator,
+    BmcxTranslator,
+    FallbackTranslator,
+    LocalTranslator,
+)
 from .urls import (
     build_hjwzw_search_url,
     build_paged_url,
@@ -78,6 +98,15 @@ _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _CHAPTER_READY_RETRY_DELAY = 1.0
 _MAX_MANUAL_CHAPTER_BYTES = 2 * 1024 * 1024
 _MAX_KEYWORD_LENGTH = 200
+_BLOCKING_CHAPTER_STATUSES = {401, 403, 407, 429}
+_REQUEST_INTERVAL_DEFAULT_KEY = "request_interval_default"
+_REQUEST_INTERVAL_OVERRIDES_KEY = "request_interval_overrides"
+_TRANSLATION_REQUEST_HOSTS = (
+    "fanyi.baidu.com",
+    "www.baidu.com",
+    "hector.baidu.com",
+    "fanjianhuzhuan.bmcx.com",
+)
 _WINDOWS_RESERVED = {
     "CON",
     "PRN",
@@ -132,6 +161,29 @@ class TaskStopped(Exception):
     pass
 
 
+class TaskPaused(Exception):
+    pass
+
+
+class TaskCancelled(Exception):
+    pass
+
+
+def _chapter_failure_blocks_task(exc: Exception) -> bool:
+    """判断章节失败是否必须立即停下任务，而不是按失败章节跳过。"""
+    if isinstance(exc, ProxyUnavailableError):
+        return True
+    return (
+        isinstance(exc, FetchError)
+        and exc.status_code in _BLOCKING_CHAPTER_STATUSES
+    )
+
+
+def _blocking_chapter_error_message(exc: Exception) -> str:
+    text = str(exc).strip() or "章节访问失败。"
+    return f"{text}已停止当前任务，未继续尝试后续章节。"
+
+
 def safe_filename(name: str, *, max_length: int = 80) -> str:
     cleaned = _INVALID_FILENAME_RE.sub("_", name or "")
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
@@ -148,6 +200,20 @@ def _truncate(text: str, limit: int = 500) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 1] + "…"
+
+
+def _validate_interval_seconds(value: Any, label: str = "请求间隔") -> float:
+    if isinstance(value, bool) or value is None:
+        raise ApiError(f"{label}必须是数字（单位：秒）。", 400)
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ApiError(f"{label}必须是数字（单位：秒）。", 400) from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ApiError(f"{label}必须是大于等于 0 的数字（单位：秒）。", 400)
+    if seconds > MAX_REQUEST_INTERVAL:
+        raise ApiError(f"{label}不能超过 {int(MAX_REQUEST_INTERVAL)} 秒。", 400)
+    return seconds
 
 
 def _local_time_text(value: str | None = None) -> str:
@@ -179,6 +245,13 @@ class LibraryService:
         self.books_dir.mkdir(parents=True, exist_ok=True)
         self.db = db or Database(self.data_dir / "library.sqlite3")
         self.db.recover_interrupted()
+        self._request_interval_default, self._request_interval_overrides = (
+            self._load_request_interval_settings()
+        )
+        self.rate_limiter = DomainRateLimiter(
+            default_interval=self._request_interval_default,
+            intervals=self._request_interval_overrides,
+        )
         self.fetcher = fetcher or Fetcher(
             settings.allowed_hosts,
             settings.user_agent,
@@ -187,13 +260,42 @@ class LibraryService:
             retries=settings.request_retries,
             delay=settings.request_delay,
             proxy_url=settings.proxy_url,
+            rate_limiter=self.rate_limiter,
         )
-        self.translator = translator or BmcxTranslator(
-            chunk_size=settings.translation_chunk_size,
-            delay=settings.translation_delay,
-            proxy_url=settings.proxy_url,
-            user_agent=settings.user_agent,
+        saved_provider = self.db.get_app_setting("translation_provider")
+        self._translation_provider = (
+            saved_provider
+            if saved_provider in TRANSLATION_PROVIDER_IDS
+            else DEFAULT_TRANSLATION_PROVIDER
         )
+        if translator is not None:
+            self.translator = translator
+        else:
+            self.translator = FallbackTranslator(
+                {
+                    PROVIDER_BAIDU: BaiduTranslator(
+                        chunk_size=settings.translation_chunk_size,
+                        delay=settings.translation_delay,
+                        proxy_url=settings.proxy_url,
+                        user_agent=settings.user_agent,
+                        rate_limiter=self.rate_limiter,
+                    ),
+                    PROVIDER_BMCX: BmcxTranslator(
+                        chunk_size=settings.translation_chunk_size,
+                        delay=settings.translation_delay,
+                        proxy_url=settings.proxy_url,
+                        user_agent=settings.user_agent,
+                        rate_limiter=self.rate_limiter,
+                    ),
+                    PROVIDER_LOCAL: LocalTranslator(
+                        chunk_size=settings.translation_chunk_size,
+                    ),
+                },
+                primary=self._translation_provider,
+                chunk_size=settings.translation_chunk_size,
+                delay=settings.translation_delay,
+            )
+        self._attach_rate_limiter(self.translator)
         self._stop_event = threading.Event()
         self._crawl_queue: queue.Queue[str | None] = queue.Queue()
         self._convert_queue: queue.Queue[str | None] = queue.Queue()
@@ -208,6 +310,155 @@ class LibraryService:
         self._rank_types_ttl = 300.0
         if start_workers:
             self._start_workers()
+
+    # ------------------------------------------------------------------ 请求间隔
+    def _load_request_interval_settings(self) -> tuple[float, dict[str, float]]:
+        default = float(self.settings.request_interval)
+        if not math.isfinite(default) or default < 0:
+            default = 0.0
+        default = min(default, MAX_REQUEST_INTERVAL)
+        raw_default = self.db.get_app_setting(_REQUEST_INTERVAL_DEFAULT_KEY)
+        if raw_default is not None:
+            try:
+                parsed_default = float(raw_default)
+            except (TypeError, ValueError):
+                parsed_default = None
+            if (
+                parsed_default is not None
+                and math.isfinite(parsed_default)
+                and 0 <= parsed_default <= MAX_REQUEST_INTERVAL
+            ):
+                default = parsed_default
+            else:
+                logger.warning("数据库中的默认请求间隔设置无效，改用 %.2f 秒。", default)
+
+        overrides: dict[str, float] = {}
+        raw_overrides = self.db.get_app_setting(_REQUEST_INTERVAL_OVERRIDES_KEY)
+        if raw_overrides:
+            try:
+                parsed = json.loads(raw_overrides)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                for raw_domain, raw_seconds in parsed.items():
+                    domain = normalize_domain(raw_domain)
+                    if not domain:
+                        continue
+                    try:
+                        seconds = float(raw_seconds)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(seconds) or seconds < 0:
+                        continue
+                    overrides[domain] = min(seconds, MAX_REQUEST_INTERVAL)
+            else:
+                logger.warning("数据库中的域名请求间隔设置无效，已忽略。")
+        return default, overrides
+
+    def _attach_rate_limiter(self, translator: Any) -> None:
+        providers = (
+            list(translator.providers.values())
+            if isinstance(translator, FallbackTranslator)
+            else [translator]
+        )
+        for provider in providers:
+            if (
+                isinstance(provider, (BaiduTranslator, BmcxTranslator))
+                and provider.rate_limiter is None
+            ):
+                provider.rate_limiter = self.rate_limiter
+
+    def request_interval_settings(self) -> dict[str, Any]:
+        with self._state_lock:
+            default = self._request_interval_default
+            overrides = dict(self._request_interval_overrides)
+        known_hosts: list[str] = []
+        for raw_host in (*self.settings.allowed_hosts, *_TRANSLATION_REQUEST_HOSTS):
+            host = normalize_domain(raw_host)
+            if host and host not in known_hosts:
+                known_hosts.append(host)
+        ordered = list(known_hosts)
+        for host in sorted(overrides):
+            if host not in known_hosts:
+                ordered.append(host)
+        return {
+            "default_seconds": default,
+            "domains": [
+                {
+                    "domain": host,
+                    "seconds": overrides.get(host, default),
+                    "override": host in overrides,
+                    "known": host in known_hosts,
+                }
+                for host in ordered
+            ],
+        }
+
+    def set_request_intervals(self, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ApiError("请求内容格式不正确。", 400)
+        with self._state_lock:
+            default = self._request_interval_default
+            if "default_seconds" in payload:
+                default = _validate_interval_seconds(
+                    payload.get("default_seconds"), "默认请求间隔"
+                )
+            overrides = dict(self._request_interval_overrides)
+            raw_overrides = payload.get("overrides")
+            if raw_overrides is None:
+                raw_overrides = payload.get("domains")
+            if raw_overrides is None:
+                raw_overrides = payload.get("intervals")
+            if raw_overrides is not None:
+                overrides = self._parse_request_interval_overrides(raw_overrides)
+            self.db.set_app_setting(
+                _REQUEST_INTERVAL_DEFAULT_KEY, json.dumps(default)
+            )
+            self.db.set_app_setting(
+                _REQUEST_INTERVAL_OVERRIDES_KEY,
+                json.dumps(overrides, ensure_ascii=False, sort_keys=True),
+            )
+            self._request_interval_default = default
+            self._request_interval_overrides = overrides
+            self.rate_limiter.update(
+                default_interval=default,
+                intervals=overrides,
+            )
+            logger.info(
+                "请求间隔已更新：默认 %.2f 秒，%d 个域名单独设置",
+                default,
+                len(overrides),
+            )
+            return self.request_interval_settings()
+
+    @staticmethod
+    def _parse_request_interval_overrides(raw: Any) -> dict[str, float]:
+        pairs: list[tuple[Any, Any]] = []
+        if isinstance(raw, dict):
+            pairs = list(raw.items())
+        elif isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    raise ApiError("域名规则格式不正确。", 400)
+                pairs.append(
+                    (
+                        item.get("domain"),
+                        item.get("seconds", item.get("interval")),
+                    )
+                )
+        else:
+            raise ApiError("域名规则格式不正确。", 400)
+        overrides: dict[str, float] = {}
+        for raw_domain, raw_seconds in pairs:
+            domain = normalize_domain(raw_domain)
+            if not domain:
+                raise ApiError(f"域名格式不正确：{raw_domain!r}", 400)
+            if domain in overrides:
+                raise ApiError(f"域名重复：{domain}", 400)
+            overrides[domain] = _validate_interval_seconds(
+                raw_seconds, f"域名 {domain} 的请求间隔"
+            )
+        return overrides
 
     # ------------------------------------------------------------------ 生命周期
     def _start_workers(self) -> None:
@@ -271,6 +522,29 @@ class LibraryService:
                 logger.exception("转换任务 %s 发生未捕获异常", task_id)
             finally:
                 self._convert_queue.task_done()
+
+    # ------------------------------------------------------------------ 任务控制
+    def _task_control(self, task_id: str) -> None:
+        """在安全点检查任务状态，暂停/停止/服务关闭时抛出对应异常。"""
+        if self._stop_event.is_set():
+            raise TaskStopped()
+        task = self.db.get_task(task_id)
+        if task is None:
+            raise TaskCancelled()
+        if task["status"] == "paused":
+            raise TaskPaused()
+        if task["status"] == "cancelled":
+            raise TaskCancelled()
+
+    def _wait_task_control(self, task_id: str, seconds: float) -> None:
+        """可被暂停、停止或服务关闭打断的等待。"""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            self._task_control(task_id)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._stop_event.wait(min(0.1, remaining))
 
     # ------------------------------------------------------------------ 路径工具
     def _abs_path(self, relative: str) -> Path:
@@ -494,12 +768,15 @@ class LibraryService:
         if not task or task["kind"] != "crawl":
             return
         book_id: str | None = task.get("book_id")
+        if not self.db.claim_task(
+            task_id, "正在解析书籍目录" if not book_id else "准备继续爬取"
+        ):
+            # 排队时被暂停、停止，或同一任务被重复入队时，只允许领取一次。
+            return
         try:
             if self._stop_event.is_set():
                 raise TaskStopped()
-            self.db.set_task_running(
-                task_id, "正在解析书籍目录" if not book_id else "准备继续爬取"
-            )
+            self._task_control(task_id)
 
             if book_id:
                 book = self.db.get_book(book_id)
@@ -523,15 +800,13 @@ class LibraryService:
                     self.fetcher,
                     book.get("directory_url") or book.get("source_url") or "",
                 )
-                if self._stop_event.is_set():
-                    raise TaskStopped()
+                self._task_control(task_id)
                 self._resume_existing_book(task_id, book, directory)
                 return
 
             source_url = task.get("source_url") or ""
             directory = resolve_book_directory(self.fetcher, source_url)
-            if self._stop_event.is_set():
-                raise TaskStopped()
+            self._task_control(task_id)
 
             existing_found = False
             with self._state_lock:
@@ -588,6 +863,10 @@ class LibraryService:
                 self._resume_existing_book(task_id, book, directory)
             else:
                 self._crawl_book(task_id, book)
+        except TaskPaused:
+            self._handle_crawl_paused(task_id, book_id)
+        except TaskCancelled:
+            self._handle_crawl_cancelled(task_id, book_id)
         except TaskStopped:
             self._handle_crawl_failure(task_id, book_id, "服务已停止，任务已中断，可点击「继续爬取」。")
         except (FetchError, ParseError) as exc:
@@ -629,8 +908,7 @@ class LibraryService:
         logger.info("开始爬取《%s》，待爬 %d 章", book["title"], len(pending_rows))
 
         while pending_by_url:
-            if self._stop_event.is_set():
-                raise TaskStopped()
+            self._task_control(task_id)
             row = pending_by_url.pop(current_url, None)
             if row is None:
                 current_url = min(pending_by_url, key=lambda url: pending_by_url[url]["idx"])
@@ -640,10 +918,11 @@ class LibraryService:
             crawled_before = int(fresh_book.get("crawled_chapters") or 0)
             total = max(1, int(fresh_book.get("total_chapters") or total))
             short_title = _truncate(row["title"], 42)
+            failed_note = f"（已失败 {len(failures)} 章）" if failures else ""
             self.db.update_task(
                 task_id,
                 progress=min(1.0, crawled_before / total),
-                message=f"正在爬取 {min(crawled_before + 1, total)}/{total} 章：{short_title}",
+                message=f"正在爬取 {min(crawled_before + 1, total)}/{total} 章：{short_title}{failed_note}",
             )
             try:
                 page = None
@@ -661,8 +940,7 @@ class LibraryService:
                         )
                         break
                     except ChapterNotReadyError:
-                        if self._stop_event.is_set():
-                            raise TaskStopped()
+                        self._task_control(task_id)
                         if attempt + 1 >= attempts:
                             raise
                         delay = _CHAPTER_READY_RETRY_DELAY * (attempt + 1)
@@ -680,19 +958,26 @@ class LibraryService:
                                 f"{short_title}"
                             ),
                         )
-                        if self._stop_event.wait(delay):
-                            raise TaskStopped()
+                        self._wait_task_control(task_id, delay)
             except (FetchError, ParseError) as exc:
-                if self._stop_event.is_set():
-                    raise TaskStopped() from exc
-                logger.warning("章节爬取失败：%s %s", row["url"], exc)
+                self._task_control(task_id)
+                if _chapter_failure_blocks_task(exc):
+                    logger.warning(
+                        "章节访问失败，停止当前任务（不再跳过后续章节）：%s %s",
+                        row["url"],
+                        exc,
+                    )
+                    raise FetchError(
+                        _blocking_chapter_error_message(exc),
+                        status_code=getattr(exc, "status_code", None),
+                    ) from exc
+                logger.warning("章节爬取失败，跳过本章：%s %s", row["url"], exc)
                 failures.append((row, str(exc)))
                 if not pending_by_url:
                     break
                 current_url = min(pending_by_url, key=lambda url: pending_by_url[url]["idx"])
                 continue
-            if self._stop_event.is_set():
-                raise TaskStopped()
+            self._task_control(task_id)
 
             with self._state_lock:
                 keywords, keyword_enabled = self.db.keyword_filter_context(book_id)
@@ -716,7 +1001,8 @@ class LibraryService:
             self.db.update_task(
                 task_id,
                 progress=progress,
-                message=f"已爬取 {crawled}/{total} 章",
+                message=f"已爬取 {crawled}/{total} 章"
+                + (f"，{len(failures)} 章失败" if failures else ""),
             )
             logger.debug(
                 "已保存《%s》第 %s 章，累计 %d/%d 章，%d 字",
@@ -731,8 +1017,7 @@ class LibraryService:
             elif pending_by_url:
                 current_url = min(pending_by_url, key=lambda url: pending_by_url[url]["idx"])
 
-        if self._stop_event.is_set():
-            raise TaskStopped()
+        self._task_control(task_id)
         self._finalize_crawl(task_id, book_id, failures)
 
     def _finalize_crawl(
@@ -835,10 +1120,60 @@ class LibraryService:
             error=error,
         )
 
+    def _settle_crawl_after_cancel(self, book_id: str, error: str) -> None:
+        book = self.db.get_book(book_id)
+        if not book or book["status"] == "completed":
+            return
+        remaining = self.db.get_pending_chapters(book_id)
+        crawled = int(book.get("crawled_chapters") or 0)
+        total = int(book.get("total_chapters") or 0)
+        if remaining:
+            status = "partial" if crawled > 0 else "failed"
+        elif total > 0 and crawled >= total:
+            status = "completed"
+        else:
+            status = "failed"
+        try:
+            self._write_book_txt(book_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("停止任务时生成 TXT 失败：%s", book_id)
+        self.db.update_book(
+            book_id,
+            status=status,
+            error=None if status == "completed" else error,
+        )
+
+    def _handle_crawl_paused(self, task_id: str, book_id: str | None) -> None:
+        task = self.db.get_task(task_id)
+        if not task or task["status"] != "paused":
+            return
+        self.db.update_task(task_id, message="已暂停，可随时继续")
+        if book_id:
+            book = self.db.get_book(book_id)
+            if book and book.get("status") in ("crawling", "paused"):
+                self.db.update_book(book_id, status="paused")
+                try:
+                    self._write_book_txt(book_id)
+                except Exception:  # noqa: BLE001
+                    logger.exception("暂停任务时生成 TXT 失败：%s", book_id)
+        logger.info("爬取任务 %s 已暂停", task_id)
+
+    def _handle_crawl_cancelled(self, task_id: str, book_id: str | None) -> None:
+        task = self.db.get_task(task_id)
+        if not task or task["status"] != "cancelled":
+            return
+        error = _truncate("任务已停止，未完成章节可点击「继续爬取」补齐。")
+        if book_id:
+            self._settle_crawl_after_cancel(book_id, error)
+        self.db.finish_task(task_id, status="cancelled", message="已停止", error=error)
+        logger.info("爬取任务 %s 已停止", task_id)
+
     # ------------------------------------------------------------------ 后台转换
     def _run_convert_task(self, task_id: str) -> None:
         task = self.db.get_task(task_id)
         if not task or task["kind"] != "convert":
+            return
+        if not self.db.claim_task(task_id, "正在准备转换"):
             return
         book_id = task.get("book_id")
         book = self.db.get_book(book_id) if book_id else None
@@ -846,9 +1181,7 @@ class LibraryService:
             self.db.finish_task(task_id, status="failed", message="转换失败", error="书籍记录不存在。")
             return
         try:
-            if self._stop_event.is_set():
-                raise TaskStopped()
-            self.db.set_task_running(task_id, "正在准备转换")
+            self._task_control(task_id)
             others = [
                 item
                 for item in self.db.active_tasks_for_book(book_id)
@@ -887,8 +1220,7 @@ class LibraryService:
             state = {"last_time": 0.0, "last_ratio": -1.0}
 
             def on_progress(done: int, total: int) -> None:
-                if self._stop_event.is_set():
-                    return
+                self._task_control(task_id)
                 ratio = 1.0 if total <= 0 else min(1.0, done / total)
                 now = time.monotonic()
                 if (
@@ -908,8 +1240,7 @@ class LibraryService:
             converted = self.translator.convert(
                 original_text, "简", progress_callback=on_progress
             )
-            if self._stop_event.is_set():
-                raise TaskStopped()
+            self._task_control(task_id)
             if not isinstance(converted, str) or not converted.strip():
                 raise TranslationError("转换服务返回了空内容。")
             self._atomic_write(self._abs_path(simplified_relative), converted)
@@ -924,6 +1255,10 @@ class LibraryService:
             self.db.update_task(task_id, progress=1.0, message=message)
             self.db.finish_task(task_id, status="completed", message=message)
             logger.info(message)
+        except TaskPaused:
+            self._handle_convert_paused(task_id, book_id)
+        except TaskCancelled:
+            self._handle_convert_cancelled(task_id, book_id)
         except TaskStopped:
             self._handle_convert_failure(task_id, book_id, "服务已停止，转换任务已中断，请重试。")
         except TranslationError as exc:
@@ -941,6 +1276,32 @@ class LibraryService:
                 simplified_error=error,
             )
         self.db.finish_task(task_id, status="failed", message="转换失败", error=error)
+
+    def _handle_convert_paused(self, task_id: str, book_id: str | None) -> None:
+        task = self.db.get_task(task_id)
+        if not task or task["status"] != "paused":
+            return
+        self.db.update_task(task_id, message="转换已暂停，可随时继续")
+        if book_id:
+            book = self.db.get_book(book_id)
+            if book and book.get("simplified_status") in ("converting", "paused"):
+                self.db.update_book(book_id, simplified_status="paused")
+        logger.info("转换任务 %s 已暂停", task_id)
+
+    def _handle_convert_cancelled(self, task_id: str, book_id: str | None) -> None:
+        task = self.db.get_task(task_id)
+        if not task or task["status"] != "cancelled":
+            return
+        error = _truncate("转换已停止，可点击「重试转换」重新开始。")
+        if book_id:
+            self.db.update_book(
+                book_id,
+                simplified_status="failed",
+                simplified_error=error,
+                simplified_progress=0,
+            )
+        self.db.finish_task(task_id, status="cancelled", message="已停止", error=error)
+        logger.info("转换任务 %s 已停止", task_id)
 
     # ------------------------------------------------------------------ 分类浏览
     def _store_browse_categories(
@@ -1432,6 +1793,99 @@ class LibraryService:
                 "update_check": book["status"] == "completed",
             }
 
+    # ------------------------------------------------------------------ 任务暂停 / 继续 / 停止
+    def pause_task(self, task_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            task = self.db.get_task(task_id)
+            if not task:
+                raise ApiError("任务不存在。", 404)
+            status = task["status"]
+            if status == "paused":
+                return {"ok": True, "task": self._public_task(task)}
+            if status not in ("queued", "running"):
+                raise ApiError("任务已结束，无法暂停。", 409)
+            message = (
+                "已暂停，可随时继续"
+                if status == "queued"
+                else "正在暂停，等待当前请求结束…"
+            )
+            self.db.update_task(task_id, status="paused", message=message)
+            book_id = task.get("book_id")
+            if book_id:
+                book = self.db.get_book(book_id)
+                if book:
+                    if task["kind"] == "convert" and book.get("simplified_status") == "converting":
+                        self.db.update_book(book_id, simplified_status="paused")
+                    elif task["kind"] == "crawl" and book.get("status") == "crawling":
+                        self.db.update_book(book_id, status="paused")
+            refreshed = self.db.get_task(task_id) or task
+            return {"ok": True, "task": self._public_task(refreshed)}
+
+    def resume_task(self, task_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            task = self.db.get_task(task_id)
+            if not task:
+                raise ApiError("任务不存在。", 404)
+            if task["status"] != "paused":
+                raise ApiError("只有已暂停的任务可以继续。", 409)
+            book_id = task.get("book_id")
+            if task["kind"] == "crawl":
+                self.db.update_task(
+                    task_id,
+                    status="queued",
+                    message="准备继续爬取",
+                    error=None,
+                )
+                if book_id:
+                    book = self.db.get_book(book_id)
+                    if book and book.get("status") == "paused":
+                        self.db.update_book(book_id, status="crawling", error=None)
+            else:
+                self.db.update_task(
+                    task_id,
+                    status="queued",
+                    message="准备继续转换",
+                    error=None,
+                    progress=0,
+                )
+                if book_id:
+                    book = self.db.get_book(book_id)
+                    if book and book.get("simplified_status") == "paused":
+                        self.db.update_book(
+                            book_id,
+                            simplified_status="converting",
+                            simplified_error=None,
+                            simplified_progress=0,
+                        )
+            # 先取回「已排队」的状态再唤醒工作线程，避免工作线程抢先领取后
+            # 让接口误报任务已经在运行。
+            refreshed = self.db.get_task(task_id) or task
+            if task["kind"] == "crawl":
+                self._crawl_queue.put(task_id)
+            else:
+                self._convert_queue.put(task_id)
+            return {"ok": True, "task": self._public_task(refreshed)}
+
+    def stop_task(self, task_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            task = self.db.get_task(task_id)
+            if not task:
+                raise ApiError("任务不存在。", 404)
+            status = task["status"]
+            if status == "cancelled":
+                return {"ok": True, "task": self._public_task(task)}
+            if status not in ("queued", "running", "paused"):
+                raise ApiError("任务已结束，无法停止。", 409)
+            self.db.update_task(task_id, status="cancelled", message="正在停止…", error=None)
+            finish_now = status != "running"
+        if finish_now:
+            if task["kind"] == "crawl":
+                self._handle_crawl_cancelled(task_id, task.get("book_id"))
+            else:
+                self._handle_convert_cancelled(task_id, task.get("book_id"))
+        refreshed = self.db.get_task(task_id) or task
+        return {"ok": True, "task": self._public_task(refreshed)}
+
     def delete_book(self, book_id: str) -> None:
         with self._state_lock:
             book = self.db.get_book(book_id)
@@ -1468,9 +1922,8 @@ class LibraryService:
         ]
         downloaded_count = sum(1 for chapter in chapters if chapter["crawled"])
         active = self.db.active_tasks_for_book(book_id)
-        active_kind = active[0]["kind"] if active else None
         return {
-            "book": self._public_book(book, active_kind),
+            "book": self._public_book(book, active[0] if active else None),
             "failed_count": len(chapters) - downloaded_count,
             "downloaded_count": downloaded_count,
             "chapters": chapters,
@@ -1626,7 +2079,9 @@ class LibraryService:
         raise ApiError("不支持的下载格式。", 400)
 
     # ------------------------------------------------------------------ 查询
-    def _public_book(self, book: dict[str, Any], active_kind: str | None) -> dict[str, Any]:
+    def _public_book(
+        self, book: dict[str, Any], active_task: dict[str, Any] | None
+    ) -> dict[str, Any]:
         simplified_file = book.get("simplified_file")
         has_simplified = bool(
             book.get("simplified_status") == "done"
@@ -1652,7 +2107,9 @@ class LibraryService:
             "completed_at": book.get("completed_at"),
             "has_original": int(book.get("crawled_chapters") or 0) > 0,
             "has_simplified": has_simplified,
-            "active_task_kind": active_kind,
+            "active_task_kind": active_task["kind"] if active_task else None,
+            "active_task_status": active_task["status"] if active_task else None,
+            "active_task_id": active_task["id"] if active_task else None,
         }
 
     @staticmethod
@@ -1703,11 +2160,11 @@ class LibraryService:
     def dashboard(self) -> dict[str, Any]:
         books = self.db.list_books()
         active_tasks = self.db.list_active_tasks()
-        active_by_book: dict[str, str] = {}
+        active_by_book: dict[str, dict[str, Any]] = {}
         for task in active_tasks:
             book_id = task.get("book_id")
             if book_id and book_id not in active_by_book:
-                active_by_book[book_id] = task["kind"]
+                active_by_book[book_id] = task
 
         public_books = [
             self._public_book(book, active_by_book.get(book["id"])) for book in books
@@ -1718,5 +2175,27 @@ class LibraryService:
             "books": public_books,
             "tasks": tasks,
             "stats": self.db.stats(),
+            "translation": self.translation_settings(),
+            "request_intervals": self.request_interval_settings(),
             "server_time": now_utc(),
         }
+
+    # ------------------------------------------------------------------ 翻译接口设置
+    def translation_settings(self) -> dict[str, Any]:
+        return {
+            "default_provider": self._translation_provider,
+            "providers": [
+                {"id": provider_id, "label": TRANSLATION_PROVIDER_LABELS[provider_id]}
+                for provider_id in TRANSLATION_PROVIDER_IDS
+            ],
+        }
+
+    def set_translation_provider(self, provider: Any) -> dict[str, Any]:
+        if not isinstance(provider, str) or provider not in TRANSLATION_PROVIDER_IDS:
+            raise ApiError("未知的翻译接口。", 400)
+        with self._state_lock:
+            self.db.set_app_setting("translation_provider", provider)
+            self._translation_provider = provider
+            if isinstance(self.translator, FallbackTranslator):
+                self.translator.primary = provider
+            return self.translation_settings()

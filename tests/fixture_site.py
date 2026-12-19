@@ -532,6 +532,7 @@ class FixtureState:
     ) -> None:
         self.fail_once = set(fail_once or set())
         self.not_ready_once = set(not_ready_once or set())
+        self.status_overrides: dict[str, int] = {}
         self.requests: list[str] = []
         self.lock = threading.Lock()
 
@@ -655,6 +656,13 @@ class FixtureHandler(BaseHTTPRequestHandler):
             book = BOOKS.get(chapter_match.group(2))
             if book and book.cat == chapter_match.group(1):
                 chapter_id = chapter_match.group(3)
+                override_status = self.server.state.status_overrides.get(chapter_id)
+                if override_status is not None:
+                    self._send_html(
+                        f"<html><body>模擬 HTTP {override_status}</body></html>",
+                        status=override_status,
+                    )
+                    return
                 if self.server.state.should_fail(chapter_id):
                     self._send_html("<html><body>服務暫時不可用</body></html>", status=503)
                     return

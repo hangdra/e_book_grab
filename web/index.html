@@ -17,6 +17,12 @@
     <symbol id="i-play" viewBox="0 0 24 24">
       <path d="M7.5 4.8v14.4L19 12z"/>
     </symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24">
+      <path d="M9 5v14M15 5v14"/>
+    </symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24">
+      <rect x="6" y="6" width="12" height="12" rx="2"/>
+    </symbol>
     <symbol id="i-link" viewBox="0 0 24 24">
       <path d="M10.5 13.5a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.4 1.4"/>
       <path d="M13.5 10.5a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.4-1.4"/>
@@ -106,6 +112,10 @@
     <symbol id="i-filter" viewBox="0 0 24 24">
       <path d="M3 5h18l-7 8v6l-4 1v-7z"/>
     </symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24">
+      <path d="M18 9a6 6 0 0 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9z"/>
+      <path d="M10 20a2.5 2.5 0 0 0 4 0"/>
+    </symbol>
   </svg>
 
   <div class="app-shell">
@@ -168,11 +178,32 @@
           <h1>电子书工作台</h1>
         </div>
         <div class="topbar-actions">
+          <label class="translation-engine-picker" for="translationEngineSelect" title="转为简体时优先使用的翻译接口，失败后会自动切换其他接口">
+            <span class="translation-engine-label">默认翻译</span>
+            <select id="translationEngineSelect" aria-label="选择默认翻译接口">
+              <option value="baidu">百度翻译</option>
+              <option value="bmcx">便民查询</option>
+              <option value="local">本地简繁</option>
+            </select>
+          </label>
+          <button type="button" class="keyword-top-btn" id="rateLimitTopBtn" aria-label="请求间隔设置" title="按域名设置请求间隔">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-clock"></use>
+            </svg>
+            <span>请求间隔</span>
+          </button>
           <button type="button" class="keyword-top-btn" id="keywordTopBtn" aria-label="屏蔽关键词" title="屏蔽关键词">
             <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <use href="#i-filter"></use>
             </svg>
             <span>屏蔽词</span>
+          </button>
+          <button type="button" class="keyword-top-btn notification-top-btn" id="notificationTopBtn" aria-label="通知消息" title="通知消息">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-bell"></use>
+            </svg>
+            <span>通知</span>
+            <span class="notification-badge" id="notificationBadge" hidden>0</span>
           </button>
           <div class="connection-chip is-connecting" id="connectionChip" role="status">
             <span class="chip-dot"></span>
@@ -656,6 +687,93 @@
     </section>
   </div>
 
+  <div class="modal-backdrop" id="rateLimitModal" hidden>
+    <section class="modal modal-lg rate-limit-modal" role="dialog" aria-modal="true" aria-labelledby="rateLimitTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker">NETWORK PACING</span>
+          <h2 id="rateLimitTitle">请求间隔</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="rateLimitModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="rate-limit-body">
+        <p class="rate-limit-desc">
+          同一域名两次请求至少间隔设定的秒数：抓取小说正文、搜索目录、调用翻译接口都会生效；多个爬取线程也会统一排队。
+        </p>
+        <label class="rate-limit-default" for="rateLimitDefaultInput">
+          <span class="rate-limit-default-copy">
+            <strong>默认间隔</strong>
+            <span>没有单独设置的域名使用这个间隔</span>
+          </span>
+          <span class="rate-limit-seconds-field">
+            <input id="rateLimitDefaultInput" type="number" min="0" max="86400" step="0.1" inputmode="decimal" aria-label="默认请求间隔（秒）">
+            <span>秒</span>
+          </span>
+        </label>
+        <div class="rate-limit-list-head">
+          <span>按域名设置</span>
+          <span class="rate-limit-count" id="rateLimitCount"></span>
+        </div>
+        <div class="rate-limit-list" id="rateLimitList" role="list" aria-label="域名请求间隔列表"></div>
+        <form class="rate-limit-add-form" id="rateLimitAddForm" autocomplete="off">
+          <input id="rateLimitDomainInput" type="text" spellcheck="false" placeholder="添加域名，如 example.com" aria-label="要添加的域名">
+          <span class="rate-limit-seconds-field">
+            <input id="rateLimitAddSeconds" type="number" min="0" max="86400" step="0.1" inputmode="decimal" placeholder="默认" aria-label="新域名的请求间隔（秒）">
+            <span>秒</span>
+          </span>
+          <button type="submit" class="btn btn-secondary btn-sm" id="rateLimitAddBtn">添加</button>
+        </form>
+        <p class="rate-limit-hint">
+          填写主域名时规则会覆盖它的子域名（例如 example.com 也适用于 www.example.com），单独列出的域名优先。自定义域名删除后恢复使用默认间隔。
+        </p>
+        <p class="modal-error" id="rateLimitError" hidden></p>
+      </div>
+      <footer class="modal-foot">
+        <span class="modal-foot-note">保存后对新的请求立即生效。</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal="rateLimitModal">取消</button>
+          <button type="button" class="btn btn-primary" id="rateLimitSaveBtn">保存设置</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="notificationModal" hidden>
+    <section class="modal modal-lg notification-modal" role="dialog" aria-modal="true" aria-labelledby="notificationTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker">NOTIFICATIONS</span>
+          <h2 id="notificationTitle">通知消息</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="notificationModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="notification-body">
+        <p class="notification-desc">页面上的提示、错误和任务结果都会记在这里，保存在当前浏览器中。</p>
+        <div class="notification-summary">
+          <span>最近的通知</span>
+          <span class="notification-count" id="notificationCount">共 0 条</span>
+        </div>
+        <div class="notification-list" id="notificationList" role="list" aria-label="通知消息列表"></div>
+        <p class="notification-empty" id="notificationEmpty">还没有通知消息。</p>
+      </div>
+      <footer class="modal-foot">
+        <span class="modal-foot-note">最多保留最近 200 条通知。</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="notificationClearBtn">清空全部</button>
+          <button type="button" class="btn btn-secondary" data-close-modal="notificationModal">关闭</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
   <div class="modal-backdrop" id="confirmModal" hidden>
     <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" tabindex="-1">
       <header class="modal-head">
@@ -688,6 +806,44 @@
               <use href="#i-trash"></use>
             </svg>
             <span id="confirmDeleteLabel">删除</span>
+          </button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="stopTaskModal" hidden>
+    <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="stopTaskTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker modal-kicker-danger">停止确认</span>
+          <h2 id="stopTaskTitle">停止任务</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="stopTaskModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="confirm-body">
+        <span class="confirm-icon" aria-hidden="true">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <use href="#i-alert"></use>
+          </svg>
+        </span>
+        <p>确定要停止这个任务吗？</p>
+        <p class="modal-warning" id="stopTaskDetail"></p>
+      </div>
+      <p class="modal-error" id="stopTaskError" hidden></p>
+      <footer class="modal-foot">
+        <span class="modal-foot-note"></span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="stopTaskCancelBtn">取消</button>
+          <button type="button" class="btn btn-danger" id="stopTaskConfirmBtn">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-stop"></use>
+            </svg>
+            <span>停止</span>
           </button>
         </div>
       </footer>

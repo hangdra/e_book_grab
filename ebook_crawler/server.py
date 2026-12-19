@@ -153,6 +153,12 @@ class AdminHandler(BaseHTTPRequestHandler):
             if path == "/api/sites":
                 self._send_json(200, self.server.service.sites())
                 return
+            if path == "/api/translation/settings":
+                self._send_json(200, self.server.service.translation_settings())
+                return
+            if path == "/api/request-intervals":
+                self._send_json(200, self.server.service.request_interval_settings())
+                return
             if path == "/api/search":
                 query = parse_qs(urlsplit(self.path).query)
                 site = (query.get("site") or [""])[0]
@@ -263,9 +269,33 @@ class AdminHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(200, result)
                 return
+            if path == "/api/translation/settings":
+                payload = self._read_json()
+                result = self.server.service.set_translation_provider(
+                    payload.get("default_provider")
+                )
+                self._send_json(200, result)
+                return
+            if path == "/api/request-intervals":
+                payload = self._read_json()
+                result = self.server.service.set_request_intervals(payload)
+                self._send_json(200, result)
+                return
             if path == "/api/keywords/apply":
                 self._read_json()
                 result = self.server.service.apply_keywords_to_history()
+                self._send_json(200, result)
+                return
+
+            match = re.fullmatch(r"/api/tasks/([0-9a-f]+)/(pause|resume|stop)", path)
+            if match:
+                self._read_json()
+                action = {
+                    "pause": self.server.service.pause_task,
+                    "resume": self.server.service.resume_task,
+                    "stop": self.server.service.stop_task,
+                }[match.group(2)]
+                result = action(match.group(1))
                 self._send_json(200, result)
                 return
 

@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import requests
 
 from ebook_crawler.config import Settings
+from ebook_crawler.errors import ProxyUnavailableError
 from ebook_crawler.server import create_server
 from ebook_crawler.service import LibraryService
 from tests.fixture_site import (
@@ -38,6 +39,22 @@ class FakeTranslator:
         return text.translate(_FAKE_TRANSLATION)
 
 
+class SlowTranslator:
+    """分多步上报进度的转换器，方便在转换中途测试暂停/停止。"""
+
+    def __init__(self, steps: int = 30, delay: float = 0.05) -> None:
+        self.steps = steps
+        self.delay = delay
+
+    def convert(self, text: str, target: str = "简", *, progress_callback=None) -> str:
+        total = len(text)
+        for step in range(1, self.steps + 1):
+            time.sleep(self.delay)
+            if progress_callback is not None:
+                progress_callback(total * step // self.steps, total)
+        return text.translate(_FAKE_TRANSLATION)
+
+
 class ApiTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self._start_environment()
@@ -50,6 +67,10 @@ class ApiTestBase(unittest.TestCase):
         fail_once: set[str] | None = None,
         not_ready_once: set[str] | None = None,
         request_retries: int = 0,
+        *,
+        request_delay: float = 0.0,
+        crawl_workers: int = 2,
+        translator=None,
     ) -> None:
         self.tempdir = TemporaryDirectory()
         self.fixture = FixtureSite(
@@ -64,8 +85,9 @@ class ApiTestBase(unittest.TestCase):
             browse_url=f"{self.fixture.base_url}/toplist/class_all.htm",
             rank_url=f"{self.fixture.base_url}/toplist/allvisit.htm",
             allowed_hosts=("127.0.0.1",),
-            crawl_workers=2,
-            request_delay=0.0,
+            crawl_workers=crawl_workers,
+            request_delay=request_delay,
+            request_interval=0.0,
             connect_timeout=5.0,
             read_timeout=10.0,
             request_retries=request_retries,
@@ -73,7 +95,7 @@ class ApiTestBase(unittest.TestCase):
             translation_chunk_size=500,
             translation_delay=0.0,
         )
-        self.service = LibraryService(settings, translator=FakeTranslator())
+        self.service = LibraryService(settings, translator=translator or FakeTranslator())
         self.admin_server = create_server(
             self.service, host="127.0.0.1", port=0, web_dir=WEB_DIR
         )
@@ -116,12 +138,19 @@ class ApiTestBase(unittest.TestCase):
         fail_once: set[str] | None = None,
         not_ready_once: set[str] | None = None,
         request_retries: int = 0,
+        *,
+        request_delay: float = 0.0,
+        crawl_workers: int = 2,
+        translator=None,
     ) -> None:
         self._stop_environment()
         self._start_environment(
             fail_once=fail_once,
             not_ready_once=not_ready_once,
             request_retries=request_retries,
+            request_delay=request_delay,
+            crawl_workers=crawl_workers,
+            translator=translator,
         )
 
     def append_fixture_chapter(
@@ -249,9 +278,106 @@ class AdminApiTests(ApiTestBase):
         self.assertIn("屏蔽关键词", response.text)
         self.assertIn("下载章节时自动应用", response.text)
         self.assertIn("套用到历史书籍", response.text)
+        self.assertIn('id="translationEngineSelect"', response.text)
+        self.assertIn("默认翻译", response.text)
+        self.assertIn('id="stopTaskModal"', response.text)
+        self.assertIn('id="i-pause"', response.text)
+        self.assertIn('id="i-stop"', response.text)
+        self.assertIn("停止确认", response.text)
         script = self.get("/static/app.js")
         self.assertEqual(script.status_code, 200)
         self.assertIn("javascript", script.headers.get("Content-Type", ""))
+        self.assertIn("/api/translation/settings", script.text)
+        self.assertIn("/api/tasks/", script.text)
+        self.assertIn("stopTaskModal", script.text)
+
+    def test_poll_snapshot_remembers_book_error(self) -> None:
+        """轮询快照必须带上 error，否则同一个「检查更新失败」会反复弹窗。"""
+        script = self.get("/static/app.js").text
+        snapshot_start = script.index("state.snapshot = new Map(")
+        snapshot_end = script.index("state.noticeIds", snapshot_start)
+        snapshot_source = script[snapshot_start:snapshot_end]
+        self.assertIn("error: book.error", snapshot_source)
+
+    def test_notification_center_assets(self) -> None:
+        page = self.get("/").text
+        self.assertIn('id="notificationTopBtn"', page)
+        self.assertIn('id="notificationBadge"', page)
+        self.assertIn('id="notificationModal"', page)
+        self.assertIn('id="notificationList"', page)
+        self.assertIn('id="notificationClearBtn"', page)
+        self.assertIn('id="i-bell"', page)
+        script = self.get("/static/app.js").text
+        self.assertIn("NOTIFICATION_STORAGE_KEY", script)
+        self.assertIn("data-notification-delete", script)
+        self.assertIn(
+            'els.notificationTopBtn.addEventListener("click", openNotificationModal)',
+            script,
+        )
+        toast_start = script.index("function showToast(")
+        toast_source = script[toast_start:script.index("function showModalError", toast_start)]
+        self.assertIn("addNotification(message, { type, title })", toast_source)
+        notify_start = script.index("function notifyUpdates(")
+        notify_source = script[notify_start:script.index("function schedulePoll", notify_start)]
+        self.assertIn("addNotification(toast.message", notify_source)
+        self.assertLess(
+            notify_source.index("addNotification(toast.message"),
+            notify_source.index("const visible = toasts.slice(0, 3)"),
+        )
+        style = self.get("/static/style.css").text
+        self.assertIn(".notification-item", style)
+        self.assertIn(".notification-badge", style)
+
+    def test_translation_provider_settings_api(self) -> None:
+        initial = self.get("/api/translation/settings")
+        self.assertEqual(initial.status_code, 200, initial.text)
+        initial_data = initial.json()
+        self.assertEqual(initial_data["default_provider"], "baidu")
+        self.assertEqual(
+            [item["id"] for item in initial_data["providers"]],
+            ["baidu", "bmcx", "local"],
+        )
+        dashboard = self.get("/api/dashboard").json()
+        self.assertEqual(
+            dashboard["translation"]["default_provider"], "baidu"
+        )
+
+        switched = self.post(
+            "/api/translation/settings", {"default_provider": "bmcx"}
+        )
+        self.assertEqual(switched.status_code, 200, switched.text)
+        self.assertEqual(switched.json()["default_provider"], "bmcx")
+        self.assertEqual(
+            self.service.db.get_app_setting("translation_provider"), "bmcx"
+        )
+
+        invalid = self.post(
+            "/api/translation/settings", {"default_provider": "unknown"}
+        )
+        self.assertEqual(invalid.status_code, 400)
+        missing = self.post("/api/translation/settings", {})
+        self.assertEqual(missing.status_code, 400)
+
+        restarted = LibraryService(
+            self.service.settings,
+            translator=FakeTranslator(),
+            start_workers=False,
+        )
+        try:
+            self.assertEqual(
+                restarted.translation_settings()["default_provider"], "bmcx"
+            )
+        finally:
+            restarted.shutdown(wait=False)
+
+        builtin = LibraryService(self.service.settings, start_workers=False)
+        try:
+            self.assertEqual(builtin.translator.primary, "bmcx")
+            self.assertIn("local", builtin.translator.providers)
+            builtin.set_translation_provider("baidu")
+            self.assertEqual(builtin.translator.primary, "baidu")
+        finally:
+            builtin.shutdown(wait=False)
 
     def test_keyword_management_api(self) -> None:
         initial = self.get("/api/keywords")
@@ -1042,6 +1168,307 @@ class AdminApiTests(ApiTestBase):
         failed = self.wait_for(check)
         self.assertTrue(failed["error"])
         self.assertEqual(self.dashboard()["books"], [])
+
+
+class TaskControlTests(ApiTestBase):
+    def _find_task(self, task_id: str) -> dict | None:
+        for task in self.dashboard()["tasks"]:
+            if task["id"] == task_id:
+                return task
+        return None
+
+    def _find_book(self, book_id: str) -> dict | None:
+        for book in self.dashboard()["books"]:
+            if book["id"] == book_id:
+                return book
+        return None
+
+    def wait_for_task_status(self, task_id: str, status: str, timeout: float = 10.0) -> dict:
+        def check():
+            task = self._find_task(task_id)
+            return task if task and task["status"] == status else None
+
+        return self.wait_for(check, timeout=timeout)
+
+    def start_slow_crawl(self) -> dict:
+        self._stop_environment()
+        self._start_environment(request_delay=0.4)
+        response = self.post("/api/crawl", {"url": f"{self.book_url}/book/1001.html"})
+        self.assertEqual(response.status_code, 202, response.text)
+        task = response.json()["task"]
+        self.wait_for(
+            lambda: any(
+                book["crawled_chapters"] >= 1 for book in self.dashboard()["books"]
+            )
+        )
+        return task
+
+    def test_pause_and_resume_running_crawl_task(self) -> None:
+        task = self.start_slow_crawl()
+        paused = self.post(f"/api/tasks/{task['id']}/pause")
+        self.assertEqual(paused.status_code, 200, paused.text)
+        self.assertEqual(paused.json()["task"]["status"], "paused")
+        self.wait_for_task_status(task["id"], "paused")
+
+        book = self.wait_for(
+            lambda: next(
+                (item for item in self.dashboard()["books"] if item["status"] == "paused"),
+                None,
+            )
+        )
+        self.assertLess(book["crawled_chapters"], book["total_chapters"])
+        self.assertEqual(book["active_task_status"], "paused")
+        before = book["crawled_chapters"]
+        time.sleep(0.8)
+        after = self._find_book(book["id"])
+        self.assertEqual(after["crawled_chapters"], before)
+        self.assertEqual(after["status"], "paused")
+
+        resumed = self.post(f"/api/tasks/{task['id']}/resume")
+        self.assertEqual(resumed.status_code, 200, resumed.text)
+        self.assertEqual(resumed.json()["task"]["status"], "queued")
+        completed = self.wait_for_book()
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["crawled_chapters"], 3)
+
+    def test_stop_running_crawl_task_keeps_chapters_and_can_resume(self) -> None:
+        task = self.start_slow_crawl()
+        stopped = self.post(f"/api/tasks/{task['id']}/stop")
+        self.assertEqual(stopped.status_code, 200, stopped.text)
+        self.assertEqual(stopped.json()["task"]["status"], "cancelled")
+
+        book = self.wait_for(
+            lambda: next(
+                (
+                    item
+                    for item in self.dashboard()["books"]
+                    if item["status"] in ("partial", "failed")
+                ),
+                None,
+            )
+        )
+        self.assertLess(book["crawled_chapters"], book["total_chapters"])
+        self.assertIn("停止", book["error"])
+        self.assertIsNone(self._find_task(task["id"]))
+
+        resume = self.post(f"/api/books/{book['id']}/resume")
+        self.assertEqual(resume.status_code, 202, resume.text)
+        completed = self.wait_for_book()
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["crawled_chapters"], 3)
+
+    def test_stop_paused_crawl_task(self) -> None:
+        task = self.start_slow_crawl()
+        self.post(f"/api/tasks/{task['id']}/pause")
+        self.wait_for_task_status(task["id"], "paused")
+        time.sleep(0.5)
+
+        stopped = self.post(f"/api/tasks/{task['id']}/stop")
+        self.assertEqual(stopped.status_code, 200, stopped.text)
+        self.assertEqual(stopped.json()["task"]["status"], "cancelled")
+        books = self.dashboard()["books"]
+        self.assertEqual(len(books), 1)
+        self.assertEqual(books[0]["status"], "partial")
+        self.assertIn("停止", books[0]["error"])
+        self.assertIsNone(self._find_task(task["id"]))
+        self.assertEqual(self.dashboard()["tasks"], [])
+
+    def test_pause_queued_task_and_resume_later(self) -> None:
+        self._stop_environment()
+        self._start_environment(request_delay=0.3, crawl_workers=1)
+        first = self.post("/api/crawl", {"url": f"{self.book_url}/book/1001.html"})
+        self.assertEqual(first.status_code, 202, first.text)
+        self.wait_for_task_status(first.json()["task"]["id"], "running")
+        second = self.post("/api/crawl", {"url": f"{self.book_url}/book/1002.html"})
+        self.assertEqual(second.status_code, 202, second.text)
+        queued_task = second.json()["task"]
+        self.assertEqual(queued_task["status"], "queued")
+
+        paused = self.post(f"/api/tasks/{queued_task['id']}/pause")
+        self.assertEqual(paused.status_code, 200, paused.text)
+        self.assertEqual(paused.json()["task"]["status"], "paused")
+        self.wait_for(
+            lambda: any(
+                book["title"] == "測試之書" and book["status"] == "completed"
+                for book in self.dashboard()["books"]
+            )
+        )
+        # 暂停的排队任务不会在轮到它时自己启动。
+        self.assertEqual(len(self.dashboard()["books"]), 1)
+        self.assertEqual(self._find_task(queued_task["id"])["status"], "paused")
+
+        resumed = self.post(f"/api/tasks/{queued_task['id']}/resume")
+        self.assertEqual(resumed.status_code, 200, resumed.text)
+        self.wait_for(
+            lambda: any(
+                book["title"] == "雨夜手記" and book["status"] == "completed"
+                for book in self.dashboard()["books"]
+            )
+        )
+        completed = self.dashboard()["tasks"]
+        self.assertEqual(completed, [])
+        self.assertEqual(
+            self.service.db.get_task(queued_task["id"])["status"], "completed"
+        )
+
+    def test_convert_task_pause_then_resume(self) -> None:
+        self._stop_environment()
+        self._start_environment(translator=SlowTranslator(steps=30, delay=0.05))
+        queued = self.post("/api/crawl", {"url": f"{self.book_url}/book/1001.html"})
+        self.assertEqual(queued.status_code, 202, queued.text)
+        book = self.wait_for_book()
+
+        simplified = self.post(f"/api/books/{book['id']}/simplify")
+        self.assertEqual(simplified.status_code, 202, simplified.text)
+        task = simplified.json()["task"]
+        self.wait_for(
+            lambda: (
+                (self._find_book(book["id"]) or {}).get("simplified_progress") or 0
+            )
+            > 0
+        )
+        paused = self.post(f"/api/tasks/{task['id']}/pause")
+        self.assertEqual(paused.status_code, 200, paused.text)
+        self.wait_for_task_status(task["id"], "paused")
+        paused_book = self.wait_for(
+            lambda: (
+                self._find_book(book["id"])
+                if self._find_book(book["id"])["simplified_status"] == "paused"
+                else None
+            )
+        )
+        self.assertFalse(paused_book["has_simplified"])
+
+        resumed = self.post(f"/api/tasks/{task['id']}/resume")
+        self.assertEqual(resumed.status_code, 200, resumed.text)
+        simplified_book = self.wait_for_simplified(book["id"])
+        self.assertEqual(simplified_book["simplified_status"], "done")
+        self.assertTrue(simplified_book["has_simplified"])
+
+    def test_convert_task_stop_marks_failed_and_can_retry(self) -> None:
+        self._stop_environment()
+        self._start_environment(translator=SlowTranslator(steps=30, delay=0.05))
+        queued = self.post("/api/crawl", {"url": f"{self.book_url}/book/1001.html"})
+        self.assertEqual(queued.status_code, 202, queued.text)
+        book = self.wait_for_book()
+
+        simplified = self.post(f"/api/books/{book['id']}/simplify")
+        self.assertEqual(simplified.status_code, 202, simplified.text)
+        task = simplified.json()["task"]
+        self.wait_for(
+            lambda: (
+                (self._find_book(book["id"]) or {}).get("simplified_progress") or 0
+            )
+            > 0
+        )
+        stopped = self.post(f"/api/tasks/{task['id']}/stop")
+        self.assertEqual(stopped.status_code, 200, stopped.text)
+        self.assertEqual(stopped.json()["task"]["status"], "cancelled")
+        failed_book = self.wait_for(
+            lambda: (
+                self._find_book(book["id"])
+                if self._find_book(book["id"])["simplified_status"] == "failed"
+                else None
+            )
+        )
+        self.assertIn("停止", failed_book["simplified_error"])
+
+        retry = self.post(f"/api/books/{book['id']}/simplify")
+        self.assertEqual(retry.status_code, 202, retry.text)
+        simplified_book = self.wait_for_simplified(book["id"])
+        self.assertEqual(simplified_book["simplified_status"], "done")
+
+    def test_task_control_validation(self) -> None:
+        missing = self.post("/api/tasks/deadbeef/pause")
+        self.assertEqual(missing.status_code, 404)
+        missing = self.post("/api/tasks/deadbeef/resume")
+        self.assertEqual(missing.status_code, 404)
+        missing = self.post("/api/tasks/deadbeef/stop")
+        self.assertEqual(missing.status_code, 404)
+
+        queued = self.post("/api/crawl", {"url": f"{self.book_url}/book/1001.html"})
+        self.assertEqual(queued.status_code, 202, queued.text)
+        book = self.wait_for_book()
+        task_id = queued.json()["task"]["id"]
+        self.assertEqual(self.service.db.get_task(task_id)["status"], "completed")
+        for action in ("pause", "resume", "stop"):
+            response = self.post(f"/api/tasks/{task_id}/{action}")
+            self.assertEqual(response.status_code, 409, response.text)
+
+        resume_running = self.post("/api/tasks/deadbeef/resume")
+        self.assertEqual(resume_running.status_code, 404)
+        self.assertEqual(book["status"], "completed")
+
+
+class ChapterFailurePolicyTests(ApiTestBase):
+    def chapter_requests(self) -> list[str]:
+        return [
+            path
+            for path in self.fixture.state.requests
+            if path.startswith("/novel/1/1001/")
+        ]
+
+    def test_403_stops_task_without_skipping_remaining_chapters(self) -> None:
+        self.fixture.state.status_overrides["10002"] = 403
+        queued = self.post("/api/crawl", {"url": f"{self.book_url}/book/1001.html"})
+        self.assertEqual(queued.status_code, 202, queued.text)
+        task_id = queued.json()["task"]["id"]
+        book = self.wait_for_book()
+        self.assertEqual(book["status"], "partial")
+        self.assertEqual(book["crawled_chapters"], 1)
+        self.assertIn("403", book["error"])
+        self.assertIn("未继续尝试后续章节", book["error"])
+        self.assertNotIn("/novel/1/1001/10003.html", self.chapter_requests())
+        task = self.service.db.get_task(task_id)
+        self.assertEqual(task["status"], "failed")
+        self.assertIn("403", task["error"])
+
+        # 排除 403 后，用户点击「继续爬取」可以从失败的章节接着补齐。
+        self.fixture.state.status_overrides.pop("10002")
+        resumed = self.post(f"/api/books/{book['id']}/resume")
+        self.assertEqual(resumed.status_code, 202, resumed.text)
+        completed = self.wait_for_book()
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["crawled_chapters"], 3)
+
+    def test_404_chapter_is_skipped_and_crawl_continues(self) -> None:
+        self.fixture.state.status_overrides["10002"] = 404
+        queued = self.post("/api/crawl", {"url": f"{self.book_url}/book/1001.html"})
+        self.assertEqual(queued.status_code, 202, queued.text)
+        book = self.wait_for_book()
+        self.assertEqual(book["status"], "partial")
+        self.assertEqual(book["crawled_chapters"], 2)
+        self.assertIn("10003", " ".join(self.chapter_requests()))
+
+    def test_429_stops_task_without_skipping_remaining_chapters(self) -> None:
+        self.fixture.state.status_overrides["10002"] = 429
+        queued = self.post("/api/crawl", {"url": f"{self.book_url}/book/1001.html"})
+        self.assertEqual(queued.status_code, 202, queued.text)
+        book = self.wait_for_book()
+        self.assertEqual(book["status"], "partial")
+        self.assertEqual(book["crawled_chapters"], 1)
+        self.assertIn("429", book["error"])
+        self.assertNotIn("/novel/1/1001/10003.html", self.chapter_requests())
+
+    def test_proxy_unavailable_stops_task_without_skipping_remaining_chapters(self) -> None:
+        original_get = self.service.fetcher.get
+
+        def fake_get(url, **kwargs):
+            if url.endswith("/novel/1/1001/10002.html"):
+                raise ProxyUnavailableError(
+                    "代理 http://127.0.0.1:1080 不可用，等待 30 秒重试后仍然失败。"
+                )
+            return original_get(url, **kwargs)
+
+        self.service.fetcher.get = fake_get
+        queued = self.post("/api/crawl", {"url": f"{self.book_url}/book/1001.html"})
+        self.assertEqual(queued.status_code, 202, queued.text)
+        book = self.wait_for_book()
+        self.assertEqual(book["status"], "partial")
+        self.assertEqual(book["crawled_chapters"], 1)
+        self.assertIn("代理", book["error"])
+        self.assertIn("未继续尝试后续章节", book["error"])
+        self.assertNotIn("/novel/1/1001/10003.html", self.chapter_requests())
 
 
 if __name__ == "__main__":

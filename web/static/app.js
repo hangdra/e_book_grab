@@ -4,6 +4,7 @@
   const STATUS_LABELS = {
     queued: "排队中",
     crawling: "爬取中",
+    paused: "已暂停",
     completed: "已完成",
     partial: "部分完成",
     failed: "失败",
@@ -14,6 +15,15 @@
   const BROWSE_SELECT_LIMIT = 100;
   const CHAPTER_PAGE_SIZE = 20;
   const CHAPTER_FILE_LIMIT = 2 * 1024 * 1024;
+  const NOTIFICATION_STORAGE_KEY = "ebook-crawler-notifications-v1";
+  const NOTIFICATION_LIMIT = 200;
+  const NOTIFICATION_TYPES = new Set(["info", "success", "warning", "error"]);
+  const NOTIFICATION_TYPE_LABELS = {
+    info: "提示",
+    success: "成功",
+    warning: "注意",
+    error: "错误",
+  };
 
   function createEmptyBrowseState(overrides = {}) {
     return {
@@ -65,6 +75,17 @@
       error: "",
       applyResult: "",
       applyWarning: false,
+      requestId: 0,
+    };
+  }
+
+  function createEmptyRateLimitState() {
+    return {
+      loaded: false,
+      loading: false,
+      saving: false,
+      defaultSeconds: "3",
+      rows: [],
       requestId: 0,
     };
   }
@@ -184,11 +205,35 @@
     keywordApplyStats: $("#keywordApplyStats"),
     keywordApplyBtn: $("#keywordApplyBtn"),
     keywordApplyResult: $("#keywordApplyResult"),
+    translationEngineSelect: $("#translationEngineSelect"),
+    rateLimitTopBtn: $("#rateLimitTopBtn"),
+    rateLimitModal: $("#rateLimitModal"),
+    rateLimitDefaultInput: $("#rateLimitDefaultInput"),
+    rateLimitCount: $("#rateLimitCount"),
+    rateLimitList: $("#rateLimitList"),
+    rateLimitAddForm: $("#rateLimitAddForm"),
+    rateLimitDomainInput: $("#rateLimitDomainInput"),
+    rateLimitAddSeconds: $("#rateLimitAddSeconds"),
+    rateLimitAddBtn: $("#rateLimitAddBtn"),
+    rateLimitError: $("#rateLimitError"),
+    rateLimitSaveBtn: $("#rateLimitSaveBtn"),
     confirmModal: $("#confirmModal"),
     confirmBookTitle: $("#confirmBookTitle"),
     confirmError: $("#confirmError"),
     confirmCancelBtn: $("#confirmCancelBtn"),
     confirmDeleteBtn: $("#confirmDeleteBtn"),
+    stopTaskModal: $("#stopTaskModal"),
+    stopTaskDetail: $("#stopTaskDetail"),
+    stopTaskError: $("#stopTaskError"),
+    stopTaskCancelBtn: $("#stopTaskCancelBtn"),
+    stopTaskConfirmBtn: $("#stopTaskConfirmBtn"),
+    notificationTopBtn: $("#notificationTopBtn"),
+    notificationBadge: $("#notificationBadge"),
+    notificationModal: $("#notificationModal"),
+    notificationCount: $("#notificationCount"),
+    notificationList: $("#notificationList"),
+    notificationEmpty: $("#notificationEmpty"),
+    notificationClearBtn: $("#notificationClearBtn"),
     toastRegion: $("#toastRegion"),
   };
 
@@ -196,6 +241,7 @@
     loaded: false,
     offline: false,
     offlineToastShown: false,
+    notifications: loadNotifications(),
     books: [],
     tasks: [],
     stats: {},
@@ -213,7 +259,16 @@
     browse: createEmptyBrowseState(),
     chapters: createEmptyChaptersState(),
     keywords: createEmptyKeywordState(),
+    rateLimits: null,
+    translation: {
+      defaultProvider: "baidu",
+      providers: [],
+      saving: false,
+      loaded: false,
+    },
     confirm: null,
+    stopTask: null,
+    taskBusy: new Set(),
     actionBusy: new Set(),
     lastFocused: null,
   };
@@ -356,9 +411,170 @@
   }
 
   // ------------------------------------------------------------------ 提示
+  function formatNotificationTime(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    const pad = (part) => String(part).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function notificationIconName(type) {
+    return type === "error" || type === "warning" ? "alert" : type === "success" ? "check" : "sparkles";
+  }
+
+  function makeNotificationId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    return `notification-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function loadNotifications() {
+    try {
+      const stored = window.localStorage.getItem(NOTIFICATION_STORAGE_KEY);
+      if (!stored) return [];
+      const parsed = JSON.parse(stored);
+      if (!Array.isArray(parsed)) return [];
+      const notifications = [];
+      for (const item of parsed) {
+        if (!item || typeof item.message !== "string" || !item.message) continue;
+        notifications.push({
+          id: typeof item.id === "string" && item.id ? item.id : makeNotificationId(),
+          type: NOTIFICATION_TYPES.has(item.type) ? item.type : "info",
+          title: typeof item.title === "string" ? item.title : "",
+          message: item.message,
+          createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString(),
+          read: Boolean(item.read),
+        });
+        if (notifications.length >= NOTIFICATION_LIMIT) break;
+      }
+      return notifications;
+    } catch (error) {
+      return [];
+    }
+  }
+
+  function saveNotifications() {
+    try {
+      window.localStorage.setItem(
+        NOTIFICATION_STORAGE_KEY,
+        JSON.stringify(state.notifications)
+      );
+    } catch (error) {
+      // 本地存储不可用时仍然保留当前页面里的通知。
+    }
+  }
+
+  function addNotification(message, options = {}) {
+    if (!message) return null;
+    const type = NOTIFICATION_TYPES.has(options.type) ? options.type : "info";
+    const item = {
+      id: makeNotificationId(),
+      type,
+      title: typeof options.title === "string" ? options.title : "",
+      message: String(message),
+      createdAt: new Date().toISOString(),
+      read: Boolean(els.notificationModal && !els.notificationModal.hidden),
+    };
+    state.notifications.unshift(item);
+    if (state.notifications.length > NOTIFICATION_LIMIT) {
+      state.notifications.length = NOTIFICATION_LIMIT;
+    }
+    saveNotifications();
+    renderNotifications();
+    return item;
+  }
+
+  function renderNotificationItem(item) {
+    const title = item.title || NOTIFICATION_TYPE_LABELS[item.type] || "提示";
+    const time = formatNotificationTime(item.createdAt);
+    return `
+      <article class="notification-item notification-item--${item.type}" role="listitem">
+        <span class="notification-icon">${icon(notificationIconName(item.type))}</span>
+        <div class="notification-content">
+          <div class="notification-item-head">
+            <strong class="notification-item-title">${escapeHtml(title)}</strong>
+            <time class="notification-time" datetime="${escapeHtml(item.createdAt)}">${escapeHtml(time)}</time>
+          </div>
+          <p class="notification-message">${escapeHtml(item.message)}</p>
+        </div>
+        <button type="button" class="icon-btn notification-delete" data-notification-delete="${escapeHtml(item.id)}" aria-label="删除通知" title="删除通知">
+          ${icon("trash")}
+        </button>
+      </article>
+    `;
+  }
+
+  function renderNotifications() {
+    const notifications = state.notifications;
+    const unread = notifications.filter((item) => !item.read).length;
+    if (els.notificationBadge) {
+      els.notificationBadge.textContent = unread > 99 ? "99+" : String(unread);
+      els.notificationBadge.hidden = unread === 0;
+    }
+    if (els.notificationTopBtn) {
+      els.notificationTopBtn.setAttribute(
+        "aria-label",
+        unread ? `通知消息，${unread} 条未读` : "通知消息"
+      );
+      els.notificationTopBtn.title = unread ? `通知消息（${unread} 条未读）` : "通知消息";
+    }
+    if (els.notificationCount) {
+      els.notificationCount.textContent = `共 ${notifications.length} 条`;
+    }
+    if (els.notificationClearBtn) {
+      els.notificationClearBtn.disabled = notifications.length === 0;
+    }
+    if (els.notificationEmpty) {
+      els.notificationEmpty.hidden = notifications.length > 0;
+    }
+    if (els.notificationList) {
+      els.notificationList.innerHTML = notifications.map(renderNotificationItem).join("");
+    }
+  }
+
+  function markNotificationsRead() {
+    let changed = false;
+    for (const item of state.notifications) {
+      if (!item.read) {
+        item.read = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      saveNotifications();
+      renderNotifications();
+    }
+  }
+
+  function openNotificationModal() {
+    markNotificationsRead();
+    renderNotifications();
+    openModal(els.notificationModal, $("[data-close-modal]", els.notificationModal));
+  }
+
+  function handleNotificationListClick(event) {
+    const button = event.target.closest("[data-notification-delete]");
+    if (!button) return;
+    const id = button.dataset.notificationDelete;
+    const next = state.notifications.filter((item) => item.id !== id);
+    if (next.length === state.notifications.length) return;
+    state.notifications = next;
+    saveNotifications();
+    renderNotifications();
+  }
+
+  function clearNotifications() {
+    if (state.notifications.length === 0) return;
+    state.notifications = [];
+    saveNotifications();
+    renderNotifications();
+  }
+
   function showToast(message, options = {}) {
     if (!message) return;
-    const { type = "info", title = "", timeout = 4800 } = options;
+    const { type = "info", title = "", timeout = 4800, record = true } = options;
+    if (record) addNotification(message, { type, title });
     const region = els.toastRegion;
 
     while (region.children.length >= 4) {
@@ -430,6 +646,7 @@
     state.books = nextBooks;
     state.tasks = nextTasks;
     state.stats = data.stats || {};
+    if (data.translation) applyTranslationSettings(data.translation);
     state.loaded = true;
     state.snapshot = new Map(
       nextBooks.map((book) => [
@@ -438,6 +655,8 @@
           title: book.title,
           status: book.status,
           simplified_status: book.simplified_status,
+          // 需要记住上一次的错误，否则轮询时同一个错误会被当成新事件反复弹出提示。
+          error: book.error,
         },
       ])
     );
@@ -448,6 +667,81 @@
     renderTasks();
     renderBooks();
     if (!firstLoad) notifyUpdates(events, newNoticeToasts);
+  }
+
+  // ------------------------------------------------------------------ 默认翻译接口
+  function applyTranslationSettings(data) {
+    const translation = state.translation;
+    if (!translation || !data || !els.translationEngineSelect) return;
+    if (Array.isArray(data.providers) && data.providers.length > 0) {
+      translation.providers = data.providers;
+      const select = els.translationEngineSelect;
+      const wanted = data.providers
+        .map((provider) => `${provider.id}:${provider.label}`)
+        .join("|");
+      const current = Array.from(select.options)
+        .map((option) => `${option.value}:${option.textContent}`)
+        .join("|");
+      if (wanted !== current) {
+        select.innerHTML = data.providers
+          .map(
+            (provider) =>
+              `<option value="${escapeHtml(provider.id)}">${escapeHtml(provider.label)}</option>`
+          )
+          .join("");
+      }
+    }
+    if (typeof data.default_provider === "string") {
+      translation.defaultProvider = data.default_provider;
+    }
+    translation.loaded = true;
+    els.translationEngineSelect.disabled = translation.saving;
+    if (!translation.saving) {
+      els.translationEngineSelect.value = translation.defaultProvider;
+    }
+  }
+
+  async function changeTranslationProvider() {
+    const translation = state.translation;
+    const select = els.translationEngineSelect;
+    if (!translation || !select) return;
+    const previous = translation.defaultProvider;
+    const selected = select.value;
+    if (translation.saving || selected === previous) {
+      select.value = previous;
+      return;
+    }
+    const provider = (translation.providers || []).find((item) => item.id === selected);
+    const labelText =
+      (provider && provider.label) ||
+      (select.selectedOptions && select.selectedOptions[0]
+        ? select.selectedOptions[0].textContent
+        : selected);
+    translation.saving = true;
+    select.disabled = true;
+    translation.defaultProvider = selected;
+    try {
+      const data = await requestJson("/api/translation/settings", {
+        method: "POST",
+        body: JSON.stringify({ default_provider: selected }),
+      });
+      translation.saving = false;
+      applyTranslationSettings(data);
+      showToast(
+        `之后所有「转为简体」会优先使用${labelText}，失败时自动切换其他接口。`,
+        { type: "success", title: "默认翻译已切换" }
+      );
+    } catch (error) {
+      translation.saving = false;
+      translation.defaultProvider = previous;
+      select.disabled = false;
+      select.value = previous;
+      showToast(error.message || "保存默认翻译失败，请稍后重试。", {
+        type: "error",
+        title: "保存失败",
+        timeout: 6500,
+      });
+    }
   }
 
   function detectBookEvents(previous, books) {
@@ -513,15 +807,20 @@
       });
     }
     toasts.push(...events);
+    // 通知中心要保留全部事件，页面气泡只展示前三条，避免同时刷屏。
+    for (const toast of toasts) {
+      addNotification(toast.message, { type: toast.type, title: toast.title });
+    }
     toasts.sort((a, b) => (a.type === "error" ? 0 : 1) - (b.type === "error" ? 0 : 1));
     const visible = toasts.slice(0, 3);
     for (const toast of visible) {
-      showToast(toast.message, { type: toast.type, title: toast.title, timeout: toast.type === "error" ? 6500 : 5000 });
+      showToast(toast.message, { type: toast.type, title: toast.title, timeout: toast.type === "error" ? 6500 : 5000, record: false });
     }
     if (toasts.length > visible.length) {
       showToast(`另有 ${toasts.length - visible.length} 个任务有新进展，请查看书库。`, {
         type: "info",
         title: "更多更新",
+        record: false,
       });
     }
   }
@@ -594,21 +893,41 @@
   }
 
   // ------------------------------------------------------------------ 任务动态
-  function activeTaskCount() {
-    return state.tasks.filter((task) => task.status === "queued" || task.status === "running").length;
+  function taskCounts() {
+    let running = 0;
+    let paused = 0;
+    for (const task of state.tasks) {
+      if (task.status === "queued" || task.status === "running") running += 1;
+      else if (task.status === "paused") paused += 1;
+    }
+    return { running, paused, open: running + paused };
   }
 
   function taskCardHtml(task) {
     const failed = task.status === "failed";
     const queued = task.status === "queued";
+    const paused = task.status === "paused";
+    const open = queued || task.status === "running" || paused;
     const kindLabel =
       task.kind === "convert"
         ? "转换为简体"
         : task.book_id
           ? "爬取电子书"
           : "解析目录并爬取";
-    const stateIcon = failed ? icon("alert") : queued ? icon("clock") : icon("loader", "spin");
-    const statusChip = failed ? "任务失败" : queued ? "排队中" : "进行中";
+    const stateIcon = failed
+      ? icon("alert")
+      : paused
+        ? icon("pause")
+        : queued
+          ? icon("clock")
+          : icon("loader", "spin");
+    const statusChip = failed
+      ? "任务失败"
+      : paused
+        ? "已暂停"
+        : queued
+          ? "排队中"
+          : "进行中";
 
     if (failed) {
       return `
@@ -628,8 +947,25 @@
 
     const progress = percent(task.progress || 0);
     const progressClass = task.kind === "convert" ? " is-amber" : "";
+    let actions = "";
+    if (open) {
+      const toggleAction = paused ? "resume" : "pause";
+      const toggleBusy = state.taskBusy.has(`${task.id}:${toggleAction}`);
+      const stopBusy = state.taskBusy.has(`${task.id}:stop`);
+      const locked = toggleBusy || stopBusy;
+      actions = `
+        <div class="task-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-task-action="${toggleAction}" data-task-id="${escapeHtml(task.id)}" ${locked ? "disabled" : ""}>
+            ${toggleBusy ? icon("loader", "spin") : icon(paused ? "play" : "pause")}<span>${toggleBusy ? "处理中…" : paused ? "继续" : "暂停"}</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm task-stop-btn" data-task-action="stop" data-task-id="${escapeHtml(task.id)}" ${locked ? "disabled" : ""}>
+            ${stopBusy ? icon("loader", "spin") : icon("stop")}<span>${stopBusy ? "停止中…" : "停止"}</span>
+          </button>
+        </div>
+      `;
+    }
     return `
-      <article class="task-card">
+      <article class="task-card${paused ? " is-paused" : ""}" data-task-id="${escapeHtml(task.id)}">
         <span class="task-state-icon">${stateIcon}</span>
         <div class="task-main">
           <div class="task-topline">
@@ -643,23 +979,116 @@
             </div>
             <span class="progress-label">${progress}%</span>
           </div>
+          ${actions}
         </div>
       </article>
     `;
   }
 
   function renderTasks() {
-    const active = activeTaskCount();
+    const counts = taskCounts();
     const hasTasks = state.tasks.length > 0;
     els.taskSection.hidden = !hasTasks;
-    els.taskSummary.textContent = active > 0 ? `${active} 个任务进行中` : "最近没有新任务";
+    if (counts.running > 0) {
+      els.taskSummary.textContent = `${counts.running} 个任务进行中${
+        counts.paused > 0 ? ` · ${counts.paused} 个已暂停` : ""
+      }`;
+    } else if (counts.paused > 0) {
+      els.taskSummary.textContent = `${counts.paused} 个任务已暂停`;
+    } else {
+      els.taskSummary.textContent = "最近没有新任务";
+    }
     els.taskList.innerHTML = state.tasks.map(taskCardHtml).join("");
-    if (active > 0) {
-      els.navTaskCount.textContent = String(active);
+    if (counts.open > 0) {
+      els.navTaskCount.textContent = String(counts.open);
       els.navTaskCount.hidden = false;
     } else {
       els.navTaskCount.hidden = true;
       els.navTaskCount.textContent = "";
+    }
+  }
+
+  async function handleTaskAction(action, task) {
+    if (!task) return;
+    if (action === "stop") {
+      openStopTaskModal(task);
+      return;
+    }
+    const key = `${task.id}:${action}`;
+    if (state.taskBusy.has(key)) return;
+    state.taskBusy.add(key);
+    renderTasks();
+    try {
+      await requestJson(`/api/tasks/${encodeURIComponent(task.id)}/${action}`, {
+        method: "POST",
+        body: "{}",
+      });
+      showToast(
+        action === "pause"
+          ? "已请求暂停，当前章节或转换分块处理完后会停下。"
+          : "任务已继续，进度会自动刷新。",
+        {
+          type: "success",
+          title: action === "pause" ? "正在暂停" : "已继续",
+        }
+      );
+      await refreshDashboard();
+    } catch (error) {
+      showToast(error.message || "任务操作失败，请稍后重试。", {
+        type: "error",
+        title: "操作失败",
+        timeout: 6500,
+      });
+    } finally {
+      state.taskBusy.delete(key);
+      renderTasks();
+    }
+  }
+
+  function setStopTaskBusy(busy) {
+    if (!state.stopTask) return;
+    state.stopTask.busy = busy;
+    els.stopTaskCancelBtn.disabled = busy;
+    $$("[data-close-modal]", els.stopTaskModal).forEach((button) => {
+      button.disabled = busy;
+    });
+    els.stopTaskConfirmBtn.disabled = busy;
+    els.stopTaskConfirmBtn.innerHTML = busy
+      ? `${icon("loader", "spin")}<span>正在停止…</span>`
+      : `${icon("stop")}<span>停止</span>`;
+  }
+
+  function openStopTaskModal(task) {
+    state.stopTask = { task, busy: false };
+    els.stopTaskDetail.textContent =
+      task.kind === "convert"
+        ? "停止后本次转换会取消，已转换的部分不会保存，之后可以重新转换。"
+        : "停止后不会删除已经爬取的章节，之后可以在书库中点击「继续爬取」补齐。";
+    showModalError(els.stopTaskError, "");
+    setStopTaskBusy(false);
+    openModal(els.stopTaskModal, els.stopTaskCancelBtn);
+  }
+
+  async function confirmStopTask() {
+    if (!state.stopTask || state.stopTask.busy) return;
+    const task = state.stopTask.task;
+    showModalError(els.stopTaskError, "");
+    setStopTaskBusy(true);
+    state.taskBusy.add(`${task.id}:stop`);
+    try {
+      await requestJson(`/api/tasks/${encodeURIComponent(task.id)}/stop`, {
+        method: "POST",
+        body: "{}",
+      });
+      closeModal("stopTaskModal", true);
+      showToast("任务已停止。", { type: "success", title: "已停止" });
+      await refreshDashboard();
+    } catch (error) {
+      setStopTaskBusy(false);
+      showModalError(els.stopTaskError, error.message || "停止失败，请稍后重试。");
+    } finally {
+      state.taskBusy.delete(`${task.id}:stop`);
+      renderTasks();
     }
   }
 
@@ -669,13 +1098,29 @@
     const total = Number(book.total_chapters || 0);
     const crawled = Number(book.crawled_chapters || 0);
     const crawlBusy =
-      book.active_task_kind === "crawl" || book.status === "crawling" || book.status === "queued";
+      book.active_task_kind === "crawl" ||
+      book.status === "crawling" ||
+      book.status === "queued" ||
+      book.status === "paused";
     const convertBusy =
-      book.active_task_kind === "convert" || book.simplified_status === "converting";
+      book.active_task_kind === "convert" ||
+      book.simplified_status === "converting" ||
+      book.simplified_status === "paused";
+    const crawlPaused =
+      book.status === "paused" ||
+      (book.active_task_kind === "crawl" && book.active_task_status === "paused");
+    const convertPaused =
+      book.simplified_status === "paused" ||
+      (book.active_task_kind === "convert" && book.active_task_status === "paused");
 
     if (crawlBusy && total > 0) {
       const value = percent(crawled / total);
-      const label = book.status === "queued" ? "排队中…" : `正在爬取 · ${value}%`;
+      const label =
+        book.status === "queued"
+          ? "排队中…"
+          : crawlPaused
+            ? `已暂停 · ${value}%`
+            : `正在爬取 · ${value}%`;
       html += `
         <div class="book-progress">
           <div class="progress-track"><div class="progress-fill" style="width: ${value}%"></div></div>
@@ -685,10 +1130,13 @@
     }
     if (convertBusy) {
       const value = percent(book.simplified_progress || 0);
+      const label = convertPaused
+        ? `转换已暂停 · ${value}%`
+        : `正在转换 · ${value}%`;
       html += `
         <div class="book-progress">
           <div class="progress-track"><div class="progress-fill is-amber" style="width: ${value}%"></div></div>
-          <span class="book-progress-label is-convert">正在转换 · ${value}%</span>
+          <span class="book-progress-label is-convert">${label}</span>
         </div>
       `;
     }
@@ -705,9 +1153,11 @@
           ? "status-partial"
           : status === "failed"
             ? "status-failed"
-            : status === "queued"
-              ? "status-queued"
-              : "status-crawling";
+            : status === "paused"
+              ? "status-paused"
+              : status === "queued"
+                ? "status-queued"
+                : "status-crawling";
     const sourceUrl = safeHttpUrl(book.source_url);
     const titleHtml = sourceUrl
       ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(book.title)}${icon("external", "title-external")}</a>`
@@ -715,9 +1165,17 @@
     const total = Number(book.total_chapters || 0);
     const crawled = Number(book.crawled_chapters || 0);
     const crawlBusy =
-      book.active_task_kind === "crawl" || status === "crawling" || status === "queued";
+      book.active_task_kind === "crawl" ||
+      status === "crawling" ||
+      status === "queued" ||
+      status === "paused";
     const convertBusy =
-      book.active_task_kind === "convert" || book.simplified_status === "converting";
+      book.active_task_kind === "convert" ||
+      book.simplified_status === "converting" ||
+      book.simplified_status === "paused";
+    const convertPaused =
+      book.simplified_status === "paused" ||
+      (book.active_task_kind === "convert" && book.active_task_status === "paused");
     const activeTaskBusy = crawlBusy || convertBusy;
     const actionBusy = (action) => state.actionBusy.has(`${book.id}:${action}`);
 
@@ -770,9 +1228,15 @@
       );
     }
 
-    if (book.simplified_status === "converting" || (convertBusy && book.simplified_status !== "done")) {
+    if (
+      book.simplified_status === "converting" ||
+      book.simplified_status === "paused" ||
+      (convertBusy && book.simplified_status !== "done")
+    ) {
       actions.push(
-        `<button type="button" class="btn btn-secondary btn-sm" disabled>${icon("loader", "spin")}转换中 ${percent(book.simplified_progress || 0)}%</button>`
+        `<button type="button" class="btn btn-secondary btn-sm" disabled>${
+          convertPaused ? icon("pause") : icon("loader", "spin")
+        }${convertPaused ? "转换已暂停" : "转换中"} ${percent(book.simplified_progress || 0)}%</button>`
       );
     } else if (book.simplified_status === "done" && book.has_simplified) {
       const busy = actionBusy("download-simplified");
@@ -1043,7 +1507,11 @@
       if (modalId === "keywordModal" && state.keywords) {
         if (state.keywords.busy || state.keywords.applying) return;
       }
+      if (modalId === "rateLimitModal" && state.rateLimits) {
+        if (state.rateLimits.saving) return;
+      }
       if (modalId === "confirmModal" && state.confirm && state.confirm.busy) return;
+      if (modalId === "stopTaskModal" && state.stopTask && state.stopTask.busy) return;
     }
     modal.hidden = true;
     if (modalId === "rankingModal") state.ranking = null;
@@ -1067,7 +1535,12 @@
       els.keywordInput.value = "";
       showModalError(els.keywordError, "");
     }
+    if (modalId === "rateLimitModal") {
+      state.rateLimits = null;
+      showModalError(els.rateLimitError, "");
+    }
     if (modalId === "confirmModal") state.confirm = null;
+    if (modalId === "stopTaskModal") state.stopTask = null;
     if (!document.querySelector(".modal-backdrop:not([hidden])")) {
       document.body.classList.remove("modal-open");
     }
@@ -3220,6 +3693,295 @@
     }
   }
 
+  // ------------------------------------------------------------------ 请求间隔
+  function rateLimitNumber(value) {
+    const text = String(value ?? "").trim();
+    if (!text) return null;
+    const number = Number(text);
+    return Number.isFinite(number) ? number : null;
+  }
+
+  function normalizeRateLimitDomain(value) {
+    let text = String(value || "").trim();
+    if (!text) return "";
+    text = text.replace(/^\*\./, "");
+    if (text.includes("://")) {
+      try {
+        text = new URL(text).hostname;
+      } catch (error) {
+        return "";
+      }
+    } else {
+      text = text.split("/")[0].split("?")[0].split("#")[0];
+      if (text.includes("@")) text = text.slice(text.lastIndexOf("@") + 1);
+      text = text.replace(/:\d+$/, "");
+    }
+    return text.trim().replace(/\.$/, "").toLowerCase();
+  }
+
+  function clearRateLimitError() {
+    showModalError(els.rateLimitError, "");
+  }
+
+  function renderRateLimitList() {
+    const rl = state.rateLimits;
+    if (!rl) return;
+    if (rl.loading && !rl.loaded) {
+      els.rateLimitCount.textContent = "";
+      els.rateLimitList.innerHTML = '<div class="rate-limit-loading">正在加载…</div>';
+      return;
+    }
+    els.rateLimitCount.textContent = `${rl.rows.length} 个域名`;
+    if (!rl.rows.length) {
+      els.rateLimitList.innerHTML =
+        '<div class="rate-limit-empty">还没有域名规则，未列出的域名都会使用默认间隔。</div>';
+      return;
+    }
+    const disabled = rl.saving || rl.loading ? " disabled" : "";
+    els.rateLimitList.innerHTML = rl.rows
+      .map(
+        (row, index) => `
+          <div class="rate-limit-row" role="listitem">
+            <span class="rate-limit-domain">${escapeHtml(row.domain)}${
+              row.known ? '<span class="rate-limit-domain-tag">常用</span>' : ""
+            }</span>
+            <label class="rate-limit-seconds-field">
+              <input
+                type="number"
+                min="0"
+                max="86400"
+                step="0.1"
+                inputmode="decimal"
+                value="${escapeHtml(row.seconds)}"
+                data-rate-seconds="${index}"
+                aria-label="${escapeHtml(row.domain)} 请求间隔（秒）"
+                ${disabled}
+              >
+              <span>秒</span>
+            </label>
+            ${
+              row.known
+                ? ""
+                : `<button type="button" class="icon-btn is-danger rate-limit-remove" data-rate-remove="${index}" aria-label="删除域名 ${escapeHtml(row.domain)}">${icon("x")}</button>`
+            }
+          </div>
+        `
+      )
+      .join("");
+  }
+
+  function setRateLimitBusy() {
+    const rl = state.rateLimits;
+    if (!rl) return;
+    const busy = rl.loading || rl.saving;
+    els.rateLimitDefaultInput.disabled = busy;
+    els.rateLimitDomainInput.disabled = busy;
+    els.rateLimitAddSeconds.disabled = busy;
+    els.rateLimitAddBtn.disabled = busy;
+    els.rateLimitSaveBtn.disabled = busy || !rl.loaded;
+    els.rateLimitSaveBtn.textContent = rl.saving ? "保存中…" : "保存设置";
+    renderRateLimitList();
+  }
+
+  function applyRateLimitSettings(data) {
+    const rl = state.rateLimits;
+    if (!rl || !data) return;
+    rl.defaultSeconds = String(
+      data.default_seconds === undefined || data.default_seconds === null
+        ? 3
+        : data.default_seconds
+    );
+    rl.rows = (Array.isArray(data.domains) ? data.domains : []).map((item) => ({
+      domain: String(item.domain || ""),
+      seconds: String(item.seconds ?? rl.defaultSeconds),
+      known: Boolean(item.known),
+    }));
+    rl.loaded = true;
+    rl.loading = false;
+    els.rateLimitDefaultInput.value = rl.defaultSeconds;
+  }
+
+  async function loadRateLimits() {
+    const rl = state.rateLimits;
+    if (!rl) return;
+    const token = ++rl.requestId;
+    rl.loading = true;
+    setRateLimitBusy();
+    try {
+      const data = await requestJson("/api/request-intervals");
+      if (
+        state.rateLimits !== rl ||
+        token !== rl.requestId ||
+        els.rateLimitModal.hidden
+      ) {
+        return;
+      }
+      applyRateLimitSettings(data);
+      setRateLimitBusy();
+    } catch (error) {
+      if (
+        state.rateLimits !== rl ||
+        token !== rl.requestId ||
+        els.rateLimitModal.hidden
+      ) {
+        return;
+      }
+      rl.loading = false;
+      rl.loaded = false;
+      setRateLimitBusy();
+      showModalError(
+        els.rateLimitError,
+        error.message || "加载请求间隔设置失败，请稍后重试。"
+      );
+    }
+  }
+
+  function openRateLimitModal() {
+    if (!els.rateLimitModal.hidden) return;
+    state.rateLimits = createEmptyRateLimitState();
+    els.rateLimitDefaultInput.value = state.rateLimits.defaultSeconds;
+    els.rateLimitDomainInput.value = "";
+    els.rateLimitAddSeconds.value = "";
+    clearRateLimitError();
+    setRateLimitBusy();
+    openModal(els.rateLimitModal, $(".modal-close", els.rateLimitModal));
+    loadRateLimits();
+  }
+
+  function handleRateLimitDefaultInput() {
+    const rl = state.rateLimits;
+    if (!rl) return;
+    const previous = rateLimitNumber(rl.defaultSeconds);
+    const nextText = els.rateLimitDefaultInput.value;
+    const nextNumber = rateLimitNumber(nextText);
+    rl.defaultSeconds = nextText;
+    if (previous !== null && nextNumber !== null) {
+      rl.rows.forEach((row, index) => {
+        if (rateLimitNumber(row.seconds) === previous) {
+          row.seconds = nextText;
+          const input = els.rateLimitList.querySelector(
+            `[data-rate-seconds="${index}"]`
+          );
+          if (input) input.value = nextText;
+        }
+      });
+    }
+    clearRateLimitError();
+  }
+
+  function handleRateLimitRowInput(event) {
+    const input = event.target.closest("[data-rate-seconds]");
+    if (!input) return;
+    const rl = state.rateLimits;
+    const index = Number(input.dataset.rateSeconds);
+    if (!rl || !Number.isInteger(index) || !rl.rows[index]) return;
+    rl.rows[index].seconds = input.value;
+    clearRateLimitError();
+  }
+
+  function handleRateLimitListClick(event) {
+    const button = event.target.closest("[data-rate-remove]");
+    if (!button) return;
+    const rl = state.rateLimits;
+    const index = Number(button.dataset.rateRemove);
+    if (!rl || !Number.isInteger(index) || !rl.rows[index]) return;
+    rl.rows.splice(index, 1);
+    renderRateLimitList();
+    clearRateLimitError();
+  }
+
+  function addRateLimitDomain(event) {
+    event.preventDefault();
+    const rl = state.rateLimits;
+    if (!rl || rl.loading || rl.saving) return;
+    const domain = normalizeRateLimitDomain(els.rateLimitDomainInput.value);
+    if (!domain) {
+      showModalError(els.rateLimitError, "请输入有效的域名，例如 tw.hjwzw.com。");
+      els.rateLimitDomainInput.focus();
+      return;
+    }
+    if (rl.rows.some((row) => row.domain === domain)) {
+      showModalError(els.rateLimitError, `域名 ${domain} 已在列表中。`);
+      els.rateLimitDomainInput.focus();
+      return;
+    }
+    const rawSeconds = els.rateLimitAddSeconds.value.trim();
+    const seconds =
+      rawSeconds === ""
+        ? rateLimitNumber(rl.defaultSeconds)
+        : rateLimitNumber(rawSeconds);
+    if (seconds === null || seconds < 0 || seconds > 86400) {
+      showModalError(els.rateLimitError, "请输入 0 到 86400 之间的间隔秒数。");
+      els.rateLimitAddSeconds.focus();
+      return;
+    }
+    rl.rows.push({ domain, seconds: String(seconds), known: false });
+    els.rateLimitDomainInput.value = "";
+    els.rateLimitAddSeconds.value = "";
+    clearRateLimitError();
+    renderRateLimitList();
+    els.rateLimitDomainInput.focus();
+  }
+
+  function rateLimitValidationError(message, focusTarget) {
+    showModalError(els.rateLimitError, message);
+    if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
+  }
+
+  async function saveRateLimitSettings() {
+    const rl = state.rateLimits;
+    if (!rl || rl.loading || rl.saving) return;
+    const defaultSeconds = rateLimitNumber(rl.defaultSeconds);
+    if (defaultSeconds === null || defaultSeconds < 0 || defaultSeconds > 86400) {
+      rateLimitValidationError(
+        "请输入 0 到 86400 之间的默认间隔秒数。",
+        els.rateLimitDefaultInput
+      );
+      return;
+    }
+    const overrides = {};
+    for (const row of rl.rows) {
+      const seconds = rateLimitNumber(row.seconds);
+      if (seconds === null || seconds < 0 || seconds > 86400) {
+        rateLimitValidationError(
+          `请输入 ${row.domain} 的 0 到 86400 之间的间隔秒数。`,
+          null
+        );
+        return;
+      }
+      if (seconds !== defaultSeconds) overrides[row.domain] = seconds;
+    }
+    rl.saving = true;
+    clearRateLimitError();
+    setRateLimitBusy();
+    try {
+      const data = await requestJson("/api/request-intervals", {
+        method: "POST",
+        body: JSON.stringify({
+          default_seconds: defaultSeconds,
+          overrides,
+        }),
+      });
+      if (state.rateLimits !== rl) return;
+      rl.saving = false;
+      applyRateLimitSettings(data);
+      setRateLimitBusy();
+      showToast("请求间隔设置已保存，新的请求会立即按此间隔执行。", {
+        type: "success",
+        title: "请求间隔已保存",
+      });
+      closeModal("rateLimitModal", true);
+    } catch (error) {
+      if (state.rateLimits !== rl) return;
+      rl.saving = false;
+      setRateLimitBusy();
+      showModalError(
+        els.rateLimitError,
+        error.message || "保存请求间隔失败，请稍后重试。"
+      );
+    }
+  }
+
   // ------------------------------------------------------------------ 事件绑定
   function bindEvents() {
     els.urlForm.addEventListener("submit", handleCrawlFormSubmit);
@@ -3238,6 +4000,16 @@
     els.rankNavBtn.addEventListener("click", () => openBrowseModal("ranking"));
     els.rankHeroBtn.addEventListener("click", () => openBrowseModal("ranking"));
     els.keywordTopBtn.addEventListener("click", openKeywordModal);
+    els.rateLimitTopBtn.addEventListener("click", openRateLimitModal);
+    els.notificationTopBtn.addEventListener("click", openNotificationModal);
+    els.notificationList.addEventListener("click", handleNotificationListClick);
+    els.notificationClearBtn.addEventListener("click", clearNotifications);
+    els.rateLimitDefaultInput.addEventListener("input", handleRateLimitDefaultInput);
+    els.rateLimitList.addEventListener("input", handleRateLimitRowInput);
+    els.rateLimitList.addEventListener("click", handleRateLimitListClick);
+    els.rateLimitAddForm.addEventListener("submit", addRateLimitDomain);
+    els.rateLimitSaveBtn.addEventListener("click", saveRateLimitSettings);
+    els.translationEngineSelect.addEventListener("change", changeTranslationProvider);
     els.keywordForm.addEventListener("submit", submitKeywordForm);
     els.keywordDownloadToggle.addEventListener("change", toggleKeywordDownload);
     els.keywordApplyBtn.addEventListener("click", applyKeywordsToHistory);
@@ -3276,6 +4048,13 @@
       if (!card) return;
       const book = state.books.find((item) => item.id === card.dataset.id);
       if (book) handleBookAction(button.dataset.action, book);
+    });
+
+    els.taskList.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-task-action]");
+      if (!button) return;
+      const task = state.tasks.find((item) => item.id === button.dataset.taskId);
+      if (task) handleTaskAction(button.dataset.taskAction, task);
     });
 
     $$("[data-close-modal]").forEach((button) => {
@@ -3325,6 +4104,8 @@
     els.chaptersModal.addEventListener("keydown", handleChaptersKeydown);
     els.confirmCancelBtn.addEventListener("click", () => closeModal("confirmModal"));
     els.confirmDeleteBtn.addEventListener("click", confirmDelete);
+    els.stopTaskCancelBtn.addEventListener("click", () => closeModal("stopTaskModal"));
+    els.stopTaskConfirmBtn.addEventListener("click", confirmStopTask);
 
     $$(".nav-item:not(.nav-action)").forEach((item) => {
       item.addEventListener("click", () => {
@@ -3341,6 +4122,7 @@
 
   function init() {
     setActiveSite("b111");
+    renderNotifications();
     bindEvents();
     refreshDashboard();
   }

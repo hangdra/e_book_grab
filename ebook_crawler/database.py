@@ -135,6 +135,11 @@ class Database:
                     value TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS book_keyword_applications (
                     book_id TEXT PRIMARY KEY,
                     applied_at TEXT NOT NULL,
@@ -189,7 +194,24 @@ class Database:
                 "SELECT id, total_chapters, crawled_chapters FROM books "
                 "WHERE status IN ('queued', 'crawling')"
             ).fetchall()
+            paused_crawl_books = {
+                row["book_id"]
+                for row in connection.execute(
+                    """
+                    SELECT DISTINCT book_id FROM tasks
+                     WHERE status = 'paused' AND kind = 'crawl'
+                       AND book_id IS NOT NULL
+                    """
+                ).fetchall()
+            }
             for book in books:
+                if book["id"] in paused_crawl_books:
+                    # 用户主动暂停的任务跨重启仍保持暂停，交给用户决定何时继续。
+                    connection.execute(
+                        "UPDATE books SET status = 'paused', updated_at = ? WHERE id = ?",
+                        (now, book["id"]),
+                    )
+                    continue
                 total = int(book["total_chapters"] or 0)
                 crawled = int(book["crawled_chapters"] or 0)
                 if total > 0 and crawled >= total:
@@ -217,17 +239,41 @@ class Database:
                         ),
                     )
 
-            connection.execute(
-                """
-                UPDATE books
-                   SET simplified_status = 'failed',
-                       simplified_error = COALESCE(simplified_error, ?),
-                       simplified_progress = 0,
-                       updated_at = ?
-                 WHERE simplified_status = 'converting'
-                """,
-                ("上次转换被中断，请重试。", now),
-            )
+            paused_convert_books = {
+                row["book_id"]
+                for row in connection.execute(
+                    """
+                    SELECT DISTINCT book_id FROM tasks
+                     WHERE status = 'paused' AND kind = 'convert'
+                       AND book_id IS NOT NULL
+                    """
+                ).fetchall()
+            }
+            converting = connection.execute(
+                "SELECT id FROM books WHERE simplified_status = 'converting'"
+            ).fetchall()
+            for book in converting:
+                if book["id"] in paused_convert_books:
+                    connection.execute(
+                        """
+                        UPDATE books
+                           SET simplified_status = 'paused', updated_at = ?
+                         WHERE id = ?
+                        """,
+                        (now, book["id"]),
+                    )
+                    continue
+                connection.execute(
+                    """
+                    UPDATE books
+                       SET simplified_status = 'failed',
+                           simplified_error = COALESCE(simplified_error, ?),
+                           simplified_progress = 0,
+                           updated_at = ?
+                     WHERE id = ?
+                    """,
+                    ("上次转换被中断，请重试。", now, book["id"]),
+                )
 
     # ------------------------------------------------------------------ 任务
     def create_task(
@@ -271,6 +317,20 @@ class Database:
     def set_task_running(self, task_id: str, message: str = "正在执行") -> None:
         self.update_task(task_id, status="running", message=message)
 
+    def claim_task(self, task_id: str, message: str = "正在执行") -> bool:
+        """原子地把排队任务领为运行中；重复入队或已暂停/停止的任务会领取失败。"""
+        now = now_utc()
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE tasks
+                   SET status = 'running', message = ?, updated_at = ?
+                 WHERE id = ? AND status = 'queued'
+                """,
+                (message, now, task_id),
+            )
+            return cursor.rowcount > 0
+
     def finish_task(self, task_id: str, *, status: str, message: str, error: str | None = None) -> None:
         self.update_task(
             task_id,
@@ -285,8 +345,12 @@ class Database:
             rows = connection.execute(
                 """
                 SELECT * FROM tasks
-                 WHERE status IN ('queued', 'running')
-                 ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, created_at ASC
+                 WHERE status IN ('queued', 'running', 'paused')
+                 ORDER BY CASE status
+                            WHEN 'running' THEN 0
+                            WHEN 'queued' THEN 1
+                            ELSE 2
+                          END, created_at ASC
                 """
             ).fetchall()
         return [dict(row) for row in rows]
@@ -317,7 +381,7 @@ class Database:
             rows = connection.execute(
                 """
                 SELECT * FROM tasks
-                 WHERE book_id = ? AND status IN ('queued', 'running')
+                 WHERE book_id = ? AND status IN ('queued', 'running', 'paused')
                  ORDER BY created_at ASC
                 """,
                 (book_id,),
@@ -329,7 +393,7 @@ class Database:
             rows = connection.execute(
                 """
                 SELECT * FROM tasks
-                 WHERE source_url = ? AND status IN ('queued', 'running')
+                 WHERE source_url = ? AND status IN ('queued', 'running', 'paused')
                  ORDER BY created_at ASC
                 """,
                 (source_url,),
@@ -647,6 +711,25 @@ class Database:
                 ("download_enabled",),
             ).fetchone()
         return bool(row and row["value"] == "1")
+
+    def get_app_setting(self, key: str) -> str | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_app_setting(self, key: str, value: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO app_settings (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
 
     def set_keyword_download_enabled(self, enabled: bool) -> None:
         with self._connection() as connection:

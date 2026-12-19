@@ -5,10 +5,12 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from .errors import FetchError
+from .errors import FetchError, ProxyUnavailableError
+from .rate_limit import DomainRateLimiter
 from .urls import is_host_allowed, strip_fragment
 
 
@@ -106,7 +108,9 @@ class Fetcher:
         retry_backoff: float = 0.8,
         delay: float = 0.35,
         proxy_url: str | None = None,
+        proxy_retry_cooldown: float = 30.0,
         allow_http_fallback: bool = True,
+        rate_limiter: DomainRateLimiter | None = None,
     ) -> None:
         self.allowed_hosts = tuple(allowed_hosts)
         self.user_agent = user_agent
@@ -115,10 +119,10 @@ class Fetcher:
         self.retry_backoff = max(0.0, retry_backoff)
         self.delay = max(0.0, delay)
         self.proxy_url = proxy_url
+        self.proxy_retry_cooldown = max(0.0, proxy_retry_cooldown)
         self.allow_http_fallback = allow_http_fallback
+        self.rate_limiter = rate_limiter
         self._local = threading.local()
-        self._state_lock = threading.Lock()
-        self._proxy_broken = False
 
     # ---------- 会话与限速 ----------
     def _session(self) -> requests.Session:
@@ -136,10 +140,36 @@ class Fetcher:
                     "Connection": "keep-alive",
                 }
             )
+            self._register_redirect_throttle(session)
             self._local.session = session
+        elif self.rate_limiter is not None and not getattr(
+            self._local, "redirect_throttle_registered", False
+        ):
+            self._register_redirect_throttle(session)
         return session
 
-    def _throttle(self) -> None:
+    def _register_redirect_throttle(self, session: requests.Session) -> None:
+        """让 requests 自动跟随重定向时，每一跳也遵守域名间隔。"""
+        if self.rate_limiter is None:
+            return
+        hooks = getattr(session, "hooks", None)
+        if isinstance(hooks, dict):
+            hooks.setdefault("response", []).append(self._throttle_redirect)
+            self._local.redirect_throttle_registered = True
+
+    def _throttle_redirect(self, response, *args, **kwargs):
+        try:
+            if self.rate_limiter is not None and getattr(response, "is_redirect", False):
+                location = response.headers.get("Location")
+                if location:
+                    self.rate_limiter.wait(urljoin(response.url, location))
+        except Exception:  # noqa: BLE001 - 限速失败不应影响正常抓取
+            logger.debug("重定向请求间隔处理失败", exc_info=True)
+        return response
+
+    def _throttle(self, url: str | None = None) -> None:
+        if self.rate_limiter is not None and url:
+            self.rate_limiter.wait(url)
         if self.delay <= 0:
             return
         next_allowed = getattr(self._local, "next_allowed", 0.0)
@@ -150,21 +180,10 @@ class Fetcher:
     def _mark_request_done(self) -> None:
         self._local.next_allowed = time.monotonic() + self.delay
 
-    def _proxy_usable(self) -> bool:
-        if not self.proxy_url:
-            return False
-        with self._state_lock:
-            return not self._proxy_broken
-
-    def _disable_proxy(self, reason: str) -> None:
-        with self._state_lock:
-            if self._proxy_broken:
-                return
-            self._proxy_broken = True
-        logger.warning("代理 %s 不可用（%s），本次改为直连尝试。", self.proxy_url, reason)
-
     def _proxies(self) -> dict[str, str] | None:
-        return {"http": self.proxy_url, "https": self.proxy_url} if self._proxy_usable() else None
+        if not self.proxy_url:
+            return None
+        return {"http": self.proxy_url, "https": self.proxy_url}
 
     # ---------- 校验 ----------
     def is_allowed_url(self, url: str) -> bool:
@@ -197,7 +216,7 @@ class Fetcher:
 
     # ---------- 请求 ----------
     def get(self, url: str, *, referer: str | None = None, retries: int | None = None) -> FetchResult:
-        """抓取 HTML 页面。遇到 403/404 不重试，遇到网络错误或 5xx 会重试。"""
+        """抓取 HTML 页面。代理失败时等待后重试一次；403/404 不重试。"""
         url = strip_fragment(url)
         self._validate_url(url)
         max_attempts = (self.retries if retries is None else max(0, retries)) + 1
@@ -205,13 +224,14 @@ class Fetcher:
         current_url = url
         downgraded = False
         last_error = ""
+        proxy_retried = False
 
         while attempts_left > 0:
             proxies = self._proxies()
             headers: dict[str, str] = {}
             if referer:
                 headers["Referer"] = referer
-            self._throttle()
+            self._throttle(current_url)
             response: requests.Response | None = None
             try:
                 response = self._session().get(
@@ -222,9 +242,21 @@ class Fetcher:
                     allow_redirects=True,
                 )
             except requests.exceptions.ProxyError as exc:
-                self._disable_proxy(str(exc))
                 last_error = str(exc)
-                # 代理故障不消耗重试次数，立即尝试直连。
+                if proxy_retried:
+                    raise ProxyUnavailableError(
+                        f"代理 {self.proxy_url} 不可用（{last_error}），"
+                        f"等待 {self.proxy_retry_cooldown:g} 秒重试后仍然失败。"
+                    ) from exc
+                proxy_retried = True
+                logger.warning(
+                    "代理 %s 不可用（%s），等待 %g 秒后重试。",
+                    self.proxy_url,
+                    last_error,
+                    self.proxy_retry_cooldown,
+                )
+                if self.proxy_retry_cooldown > 0:
+                    time.sleep(self.proxy_retry_cooldown)
                 continue
             except (requests.exceptions.SSLError, requests.exceptions.ConnectionError) as exc:
                 last_error = str(exc)
