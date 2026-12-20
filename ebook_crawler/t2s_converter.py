@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections import Counter
 from pathlib import Path
 
 OPENCC_DATA_VERSION = "1.4.2"
@@ -246,3 +247,71 @@ def traditional_to_simplified(text: str) -> str:
     if not text:
         return text
     return get_default_converter().convert(text)
+
+
+_DETECTION_SAMPLE_CHARS = 120_000
+# 简体正文里偶尔会出现被 tw2sp 词库改写的词（例如台湾用语），占比很低；
+# 繁体正文的改动比例通常远高于这个阈值。
+_TRADITIONAL_RATIO_THRESHOLD = 0.01
+
+
+def _sample_text_for_detection(text: str) -> str:
+    """正文很长时只取开头、中间、结尾三段，避免一次性转换整本大书。"""
+    if len(text) <= _DETECTION_SAMPLE_CHARS:
+        return text
+    chunk = _DETECTION_SAMPLE_CHARS // 3
+    middle_start = max(0, len(text) // 2 - chunk // 2)
+    return (
+        text[:chunk]
+        + text[middle_start : middle_start + chunk]
+        + text[-chunk:]
+    )
+
+
+def _is_cjk(character: str) -> bool:
+    code = ord(character)
+    return (
+        0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x20000 <= code <= 0x2FA1F
+    )
+
+
+def is_simplified_text(text: str) -> bool:
+    """判断正文是否已经是简体中文。
+
+    用同一个 OpenCC ``tw2sp`` 词库把抽样文本转成简体：转换后几乎没有变化
+    就说明原文已经是简体。只统计汉字位置的差异，标点、数字不会影响判断。
+
+    注意不能把原文和译文按位置 ``zip`` 后逐字比较：tw2sp 会把部分台湾
+    用语改写成大陆用语（如「使用者」→「用户」），长度会变化，后面的字符
+    全体错位，简体正文也会被误判成繁体。这里按汉字计数，只看有多少汉字
+    在转换中消失/改写，不受长度变化影响。
+    """
+    if not text or not text.strip():
+        return True
+    sample = _sample_text_for_detection(text)
+    converted = traditional_to_simplified(sample)
+    if converted == sample:
+        return True
+    original_counts = Counter(character for character in sample if _is_cjk(character))
+    converted_counts = Counter(
+        character for character in converted if _is_cjk(character)
+    )
+    total = sum(original_counts.values())
+    if total == 0:
+        return True
+    unchanged = sum((original_counts & converted_counts).values())
+    changed = total - unchanged
+    # 很短的正文只要出现一处繁体写法就按繁体处理。
+    if total < 50:
+        return changed == 0
+    return changed / total < _TRADITIONAL_RATIO_THRESHOLD
+
+
+def is_simplified_title(title: str) -> bool:
+    """用内置引擎翻译标题；翻译后和原文一致说明标题本来就是简体。"""
+    if not title or not title.strip():
+        return True
+    return traditional_to_simplified(title) == title

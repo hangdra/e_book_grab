@@ -9,6 +9,11 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
+try:  # HTTP/2 只在抓取强制要求 HTTP/2 的站点（爱下电子书）时使用。
+    import httpx
+except ImportError:  # pragma: no cover - 缺依赖时退回 requests
+    httpx = None  # type: ignore[assignment]
+
 from .errors import FetchError, ProxyUnavailableError
 from .rate_limit import DomainRateLimiter
 from .urls import is_host_allowed, strip_fragment
@@ -40,6 +45,57 @@ class FetchResult:
     text: str
     status_code: int
     encoding: str
+
+
+@dataclass(frozen=True)
+class FetchBytes:
+    url: str
+    content: bytes
+    status_code: int
+    content_type: str = ""
+
+
+_COOKIE_CHALLENGE_SIZE_LIMIT = 20000
+
+
+def _to_base36(value: int) -> str:
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    digits: list[str] = []
+    if value <= 0:
+        return "0"
+    while value:
+        value, remainder = divmod(value, 36)
+        digits.append(alphabet[remainder])
+    return "".join(reversed(digits))
+
+
+def solve_cookie_challenge(content: bytes) -> tuple[str, str] | None:
+    """识别爱下电子书的 JS Cookie 校验页，返回需要设置的 (Cookie 名, 值)。
+
+    站点对作品页会先返回一段 ``document.cookie=...; location.reload()`` 的
+    小页面；把里面的 36 进制种子算出来并写回 Cookie 后，再次请求就能拿到
+    正常页面。没有这类校验页时返回 None。
+    """
+    if len(content) > _COOKIE_CHALLENGE_SIZE_LIMIT:
+        return None
+    if b"document.cookie" not in content or b".toString(36)" not in content:
+        return None
+    text = content.decode("utf-8", errors="ignore")
+    cookie_match = re.search(
+        r'document\.cookie\s*=\s*"([A-Za-z0-9_]+)=([^"]*)"\s*\+\s*"_"\s*\+\s*s',
+        text,
+    )
+    seed_match = re.search(
+        r"var\s+s\s*=\s*\((\d+)\)\s*\.toString\(36\)\s*\+\s*"
+        r"\((\d+)\)\s*\.toString\(36\)",
+        text,
+    )
+    if not cookie_match or not seed_match:
+        return None
+    name = cookie_match.group(1)
+    prefix = cookie_match.group(2)
+    seed = _to_base36(int(seed_match.group(1))) + _to_base36(int(seed_match.group(2)))
+    return name, f"{prefix}_{seed}"
 
 
 def _normalize_encoding(name: str | None) -> str | None:
@@ -111,6 +167,7 @@ class Fetcher:
         proxy_retry_cooldown: float = 30.0,
         allow_http_fallback: bool = True,
         rate_limiter: DomainRateLimiter | None = None,
+        http2_hosts: tuple[str, ...] | list[str] = ("ixdzs8.com",),
     ) -> None:
         self.allowed_hosts = tuple(allowed_hosts)
         self.user_agent = user_agent
@@ -122,6 +179,7 @@ class Fetcher:
         self.proxy_retry_cooldown = max(0.0, proxy_retry_cooldown)
         self.allow_http_fallback = allow_http_fallback
         self.rate_limiter = rate_limiter
+        self.http2_hosts = tuple(http2_hosts)
         self._local = threading.local()
 
     # ---------- 会话与限速 ----------
@@ -185,6 +243,57 @@ class Fetcher:
             return None
         return {"http": self.proxy_url, "https": self.proxy_url}
 
+    # ---------- HTTP/2 ----------
+    def _use_http2(self, url: str) -> bool:
+        """爱下电子书会拒绝 HTTP/1.1 请求，这些域名改走 HTTP/2 客户端。"""
+        if httpx is None or not self.http2_hosts:
+            return False
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        for candidate in self.http2_hosts:
+            allowed = candidate.strip().lower().rstrip(".")
+            if allowed and (host == allowed or host.endswith("." + allowed)):
+                return True
+        return False
+
+    def _http2_client(self):
+        client = getattr(self._local, "http2_client", None)
+        if client is None:
+            client = httpx.Client(
+                http2=True,
+                follow_redirects=True,
+                timeout=httpx.Timeout(
+                    connect=self.timeout[0],
+                    read=self.timeout[1],
+                    write=self.timeout[1],
+                    pool=self.timeout[0],
+                ),
+                proxy=self.proxy_url,
+                trust_env=False,
+            )
+            client.headers.update(
+                {
+                    "User-Agent": self.user_agent,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "zh-CN,zh;q=0.9,zh-TW;q=0.8,en;q=0.6",
+                }
+            )
+            self._local.http2_client = client
+        return client
+
+    def _http2_get(self, url: str, headers: dict[str, str]):
+        try:
+            return self._http2_client().get(url, headers=headers)
+        except httpx.ProxyError as exc:
+            raise requests.exceptions.ProxyError(str(exc)) from exc
+        except httpx.ConnectError as exc:
+            if self.proxy_url:
+                raise requests.exceptions.ProxyError(str(exc)) from exc
+            raise requests.exceptions.ConnectionError(str(exc)) from exc
+        except httpx.TimeoutException as exc:
+            raise requests.exceptions.Timeout(str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise requests.exceptions.RequestException(str(exc)) from exc
+
     # ---------- 校验 ----------
     def is_allowed_url(self, url: str) -> bool:
         try:
@@ -217,6 +326,32 @@ class Fetcher:
     # ---------- 请求 ----------
     def get(self, url: str, *, referer: str | None = None, retries: int | None = None) -> FetchResult:
         """抓取 HTML 页面。代理失败时等待后重试一次；403/404 不重试。"""
+        response = self._get_response(url, referer=referer, retries=retries)
+        text, encoding = decode_html(
+            response.content, response.headers.get("Content-Type")
+        )
+        return FetchResult(
+            url=strip_fragment(str(response.url)),
+            text=text,
+            status_code=response.status_code,
+            encoding=encoding,
+        )
+
+    def get_bytes(
+        self, url: str, *, referer: str | None = None, retries: int | None = None
+    ) -> FetchBytes:
+        """抓取二进制内容（例如爱下电子书的 TXT 压缩包），不按 HTML 解码。"""
+        response = self._get_response(url, referer=referer, retries=retries)
+        return FetchBytes(
+            url=strip_fragment(str(response.url)),
+            content=response.content,
+            status_code=response.status_code,
+            content_type=response.headers.get("Content-Type") or "",
+        )
+
+    def _get_response(
+        self, url: str, *, referer: str | None = None, retries: int | None = None
+    ):
         url = strip_fragment(url)
         self._validate_url(url)
         max_attempts = (self.retries if retries is None else max(0, retries)) + 1
@@ -225,6 +360,7 @@ class Fetcher:
         downgraded = False
         last_error = ""
         proxy_retried = False
+        challenge_count = 0
 
         while attempts_left > 0:
             proxies = self._proxies()
@@ -234,13 +370,16 @@ class Fetcher:
             self._throttle(current_url)
             response: requests.Response | None = None
             try:
-                response = self._session().get(
-                    current_url,
-                    headers=headers,
-                    proxies=proxies or {},
-                    timeout=self.timeout,
-                    allow_redirects=True,
-                )
+                if self._use_http2(current_url):
+                    response = self._http2_get(current_url, headers)
+                else:
+                    response = self._session().get(
+                        current_url,
+                        headers=headers,
+                        proxies=proxies or {},
+                        timeout=self.timeout,
+                        allow_redirects=True,
+                    )
             except requests.exceptions.ProxyError as exc:
                 last_error = str(exc)
                 if proxy_retried:
@@ -294,7 +433,7 @@ class Fetcher:
             if response is None:  # pragma: no cover - 上面的异常分支都会 continue 或 raise
                 attempts_left -= 1
                 continue
-            final_url = strip_fragment(response.url)
+            final_url = strip_fragment(str(response.url))
             if not self.is_allowed_url(final_url):
                 raise FetchError("目标页面重定向到了不受支持的域名。")
 
@@ -310,7 +449,23 @@ class Fetcher:
             if status >= 400:
                 raise FetchError(_http_error_message(status), status_code=status)
 
-            text, encoding = decode_html(response.content, response.headers.get("Content-Type"))
-            return FetchResult(url=final_url, text=text, status_code=status, encoding=encoding)
+            challenge = solve_cookie_challenge(response.content)
+            if challenge is not None and challenge_count < 2:
+                name, value = challenge
+                host = urlsplit(final_url).hostname or ""
+                if self._use_http2(final_url):
+                    self._http2_client().cookies.set(
+                        name, value, domain=host, path="/"
+                    )
+                else:
+                    self._session().cookies.set(
+                        name, value, domain=host, path="/"
+                    )
+                challenge_count += 1
+                logger.info(
+                    "遇到站点 JS Cookie 校验，已设置 %s 后重试：%s", name, final_url
+                )
+                continue
+            return response
 
         raise FetchError(f"网络连接失败：{last_error or '未知错误'}")

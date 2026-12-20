@@ -99,6 +99,25 @@ class AdminHandler(BaseHTTPRequestHandler):
             )
         self._send_bytes(body, content_type=content_type, headers=headers)
 
+    def _send_text_download(self, text: str, download_name: str) -> None:
+        """下载内容由数据库组装后直接返回，不再经过磁盘上的 TXT 文件。"""
+        body = text.encode("utf-8-sig")
+        fallback = re.sub(r"[^A-Za-z0-9._-]", "_", download_name)
+        if not fallback.lower().endswith(".txt"):
+            fallback += ".txt"
+        headers = {
+            "Cache-Control": "no-cache",
+            "Content-Disposition": (
+                f"attachment; filename=\"{fallback}\"; "
+                f"filename*=UTF-8''{quote(download_name, safe='')}"
+            ),
+        }
+        self._send_bytes(
+            body,
+            content_type="text/plain; charset=utf-8",
+            headers=headers,
+        )
+
     def _send_api_error(self, status: int, message: str) -> None:
         try:
             self._send_json(status, {"error": message})
@@ -159,11 +178,24 @@ class AdminHandler(BaseHTTPRequestHandler):
             if path == "/api/request-intervals":
                 self._send_json(200, self.server.service.request_interval_settings())
                 return
+            if path == "/api/chapter-settings":
+                self._send_json(200, self.server.service.chapter_settings())
+                return
+            if path == "/api/preprocess-settings":
+                self._send_json(200, self.server.service.preprocess_settings())
+                return
             if path == "/api/search":
                 query = parse_qs(urlsplit(self.path).query)
                 site = (query.get("site") or [""])[0]
                 keyword = (query.get("q") or query.get("query") or [""])[0]
-                self._send_json(200, self.server.service.search_books(site, keyword))
+                page_raw = (query.get("page") or ["1"])[0]
+                try:
+                    page = int(page_raw)
+                except (TypeError, ValueError) as exc:
+                    raise ApiError("页码必须是正整数。", 400) from exc
+                self._send_json(
+                    200, self.server.service.search_books(site, keyword, page)
+                )
                 return
             if path == "/api/browse/categories":
                 self._send_json(200, self.server.service.browse_categories())
@@ -200,14 +232,26 @@ class AdminHandler(BaseHTTPRequestHandler):
             if match:
                 query = parse_qs(urlsplit(self.path).query)
                 fmt = (query.get("format") or ["original"])[0]
-                file_path, download_name = self.server.service.download_info(match.group(1), fmt)
-                self._send_file(file_path, download_name=download_name)
+                text, download_name = self.server.service.download_info(
+                    match.group(1), fmt
+                )
+                self._send_text_download(text, download_name)
                 return
 
             match = re.fullmatch(r"/api/books/([0-9a-f]+)/chapters", path)
             if match:
                 self._send_json(
                     200, self.server.service.chapter_list(match.group(1))
+                )
+                return
+
+            match = re.fullmatch(r"/api/books/([0-9a-f]+)/chapters/(\d+)", path)
+            if match:
+                self._send_json(
+                    200,
+                    self.server.service.chapter_detail(
+                        match.group(1), int(match.group(2))
+                    ),
                 )
                 return
 
@@ -234,16 +278,32 @@ class AdminHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         try:
             path = self._route_path()
+            if path == "/api/library/upload":
+                payload = self._read_json(max_bytes=80 * 1024 * 1024)
+                result = self.server.service.import_txt_book(
+                    payload.get("filename"),
+                    payload.get("file_base64"),
+                    title=payload.get("title"),
+                    author=payload.get("author"),
+                )
+                self._send_json(201, result)
+                return
             if path == "/api/crawl":
                 payload = self._read_json()
                 if "urls" in payload:
-                    result = self.server.service.submit_crawl_batch(payload.get("urls"))
+                    result = self.server.service.submit_crawl_batch(
+                        payload.get("urls"), payload.get("statuses")
+                    )
                     self._send_json(202, result)
                     return
                 raw_url = payload.get("url")
                 if not isinstance(raw_url, str) or not raw_url.strip():
                     raise ApiError("请输入目录页、作品详情页或排行榜链接。", 400)
-                result = self.server.service.submit_crawl(raw_url)
+                result = self.server.service.submit_crawl(
+                    raw_url,
+                    title=payload.get("title"),
+                    serial_status=payload.get("serial_status"),
+                )
                 status = 202 if result.get("type") == "queued" else 200
                 self._send_json(status, result)
                 return
@@ -252,9 +312,25 @@ class AdminHandler(BaseHTTPRequestHandler):
             if match:
                 payload = self._read_json()
                 force = bool(payload.get("force"))
-                result = self.server.service.request_simplify(match.group(1), force=force)
+                result = self.server.service.request_simplify(
+                    match.group(1),
+                    force=force,
+                    provider=payload.get("provider"),
+                )
                 status = 202 if result.get("type") == "queued" else 200
                 self._send_json(status, result)
+                return
+
+            match = re.fullmatch(
+                r"/api/books/([0-9a-f]+)/serial[-_]?status", path
+            )
+            if match:
+                payload = self._read_json()
+                value = payload.get("serial_status", payload.get("status"))
+                result = self.server.service.set_serial_status(
+                    match.group(1), value
+                )
+                self._send_json(200, result)
                 return
 
             if path == "/api/keywords":
@@ -281,6 +357,21 @@ class AdminHandler(BaseHTTPRequestHandler):
                 result = self.server.service.set_request_intervals(payload)
                 self._send_json(200, result)
                 return
+            if path == "/api/chapter-settings":
+                payload = self._read_json()
+                result = self.server.service.set_chapter_settings(payload)
+                self._send_json(200, result)
+                return
+            if path == "/api/preprocess-settings":
+                payload = self._read_json()
+                result = self.server.service.set_preprocess_settings(payload)
+                self._send_json(200, result)
+                return
+            if path == "/api/preprocess/clean":
+                payload = self._read_json()
+                result = self.server.service.clean_books_with_preprocess(payload)
+                self._send_json(200, result)
+                return
             if path == "/api/keywords/apply":
                 self._read_json()
                 result = self.server.service.apply_keywords_to_history()
@@ -304,11 +395,39 @@ class AdminHandler(BaseHTTPRequestHandler):
             )
             if match:
                 payload = self._read_json(max_bytes=4 * 1024 * 1024)
+                title = payload.get("title")
+                if title is None:
+                    title = payload.get("chapter_title")
+                volume_title = payload.get("volume_title")
+                if volume_title is None:
+                    volume_title = payload.get("volume")
                 result = self.server.service.replace_chapter(
                     match.group(1),
                     int(match.group(2)),
                     content=payload.get("content"),
                     file_base64=payload.get("file_base64"),
+                    title=title,
+                    volume_title=volume_title,
+                )
+                self._send_json(200, result)
+                return
+
+            match = re.fullmatch(
+                r"/api/books/([0-9a-f]+)/chapters/(\d+)/insert", path
+            )
+            if match:
+                payload = self._read_json(max_bytes=4 * 1024 * 1024)
+                text = payload.get("text")
+                if text is None:
+                    text = payload.get("content")
+                position = payload.get("position")
+                if position is None:
+                    position = payload.get("where")
+                result = self.server.service.insert_chapter(
+                    match.group(1),
+                    int(match.group(2)),
+                    position=position,
+                    text=text,
                 )
                 self._send_json(200, result)
                 return
@@ -329,6 +448,30 @@ class AdminHandler(BaseHTTPRequestHandler):
             logger.exception("POST %s 处理失败", self.path)
             self._send_api_error(500, "服务器内部错误，请查看服务端日志。")
 
+    # ------------------------------------------------------------------ PATCH
+    def do_PATCH(self) -> None:  # noqa: N802
+        try:
+            path = self._route_path()
+            match = re.fullmatch(
+                r"/api/books/([0-9a-f]+)/serial[-_]?status", path
+            )
+            if match:
+                payload = self._read_json()
+                value = payload.get("serial_status", payload.get("status"))
+                result = self.server.service.set_serial_status(
+                    match.group(1), value
+                )
+                self._send_json(200, result)
+                return
+            raise ApiError("页面不存在。", 404)
+        except ApiError as exc:
+            self._send_api_error(exc.status_code, exc.message)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:  # noqa: BLE001
+            logger.exception("PATCH %s 处理失败", self.path)
+            self._send_api_error(500, "服务器内部错误，请查看服务端日志。")
+
     # ------------------------------------------------------------------ DELETE
     def do_DELETE(self) -> None:  # noqa: N802
         try:
@@ -342,6 +485,17 @@ class AdminHandler(BaseHTTPRequestHandler):
             if match:
                 self._send_json(
                     200, self.server.service.delete_keyword(int(match.group(1)))
+                )
+                return
+            match = re.fullmatch(
+                r"/api/books/([0-9a-f]+)/chapters/(\d+)", path
+            )
+            if match:
+                self._send_json(
+                    200,
+                    self.server.service.delete_chapter(
+                        match.group(1), int(match.group(2))
+                    ),
                 )
                 return
             raise ApiError("页面不存在。", 404)

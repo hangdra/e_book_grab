@@ -198,6 +198,30 @@ class FallbackTranslatorTests(unittest.TestCase):
         )
         self.assertEqual(calls[-1], (4, 4))
 
+    def test_records_provider_that_converted_the_text(self) -> None:
+        translator = FallbackTranslator(
+            {"baidu": StubProvider(errors=1), "bmcx": StubProvider()},
+            primary="baidu",
+            delay=0,
+        )
+        translator.convert("繁體測試")
+        self.assertEqual(translator.last_used_provider, "bmcx")
+        self.assertEqual(translator.primary, "baidu")
+
+    def test_with_primary_returns_selector_without_changing_default(self) -> None:
+        baidu = StubProvider()
+        bmcx = StubProvider()
+        translator = FallbackTranslator(
+            {"baidu": baidu, "bmcx": bmcx}, primary="baidu", delay=0
+        )
+        selected = translator.with_primary("bmcx")
+        self.assertIsNot(selected, translator)
+        self.assertEqual(selected.primary, "bmcx")
+        self.assertEqual(translator.primary, "baidu")
+        self.assertEqual(selected.convert("繁體測試"), "繁体测试")
+        self.assertEqual(baidu.calls, [])
+        self.assertEqual(len(bmcx.calls), 1)
+
 
 class LocalTranslatorTests(unittest.TestCase):
     def test_converts_traditional_to_simplified(self) -> None:

@@ -170,6 +170,9 @@ class HjwzwServiceTests(unittest.TestCase):
             translation_delay=0.0,
         )
         self.service = LibraryService(settings)
+        # 这个测试类只覆盖抓取流程，不依赖联网的自动简繁转换；
+        # 关闭后不会因为外部翻译接口变慢而让等待书籍完成的用例超时。
+        self.service.auto_translate_on_complete = False
         self.server = create_server(
             self.service, host="127.0.0.1", port=0, web_dir=WEB_DIR
         )
@@ -308,8 +311,10 @@ class HjwzwServiceTests(unittest.TestCase):
         )
         self.assertEqual(download.status_code, 200, download.text)
         text = download.content.decode("utf-8-sig")
-        self.assertIn("《測試之書》", text)
-        self.assertIn("作者：作者甲", text)
+        self.assertTrue(text.startswith("第一章 初見"))
+        self.assertNotIn("《測試之書》", text)
+        self.assertNotIn("作者：作者甲", text)
+        self.assertNotIn("爬取时间", text)
         self.assertIn("第一章 初見", text)
         self.assertIn("這是一段測試正文。", text)
         self.assertIn("終章內容。", text)

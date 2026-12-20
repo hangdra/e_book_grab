@@ -12,14 +12,17 @@ _DIRECTORY_PAGE_RE = re.compile(
 )
 _B111_HOSTS = {"www.b111.net", "b111.net"}
 _HJWZW_HOSTS = {"tw.hjwzw.com"}
+_IXDZS_HOSTS = {"ixdzs8.com", "www.ixdzs8.com"}
 _HJWZW_DETAIL_RE = re.compile(r"^/Book/(\d+)/?$", re.IGNORECASE)
 _HJWZW_DIRECTORY_RE = re.compile(r"^/Book/Chapter/(\d+)/?$", re.IGNORECASE)
 _HJWZW_READ_RE = re.compile(r"^/Book/Read/(\d+),(\d+)/?$", re.IGNORECASE)
 _HJWZW_SEARCH_RE = re.compile(r"^/List(?:/.*)?$", re.IGNORECASE)
+_IXDZS_READ_RE = re.compile(r"^/read/(\d+)(?:/p\d+\.html)?/?$", re.IGNORECASE)
+_IXDZS_SEARCH_RE = re.compile(r"^/bsearch/?$", re.IGNORECASE)
 
 
 def site_key(url: str) -> str | None:
-    """识别链接所属站点：b111（云台书屋）或 hjwzw（黄金屋中文网）。
+    """识别链接所属站点：b111（云台书屋）、hjwzw（黄金屋中文网）或 ixdzs（爱下电子书）。
 
     已知域名直接按域名判断；本地仿真站点等未知域名再按路径特征推断，
     避免 http://127.0.0.1:xxxx/Book/5416 这类测试地址无法识别。
@@ -30,7 +33,11 @@ def site_key(url: str) -> str | None:
         return "b111"
     if host in _HJWZW_HOSTS:
         return "hjwzw"
+    if host in _IXDZS_HOSTS:
+        return "ixdzs"
     path = parts.path or "/"
+    if _IXDZS_READ_RE.fullmatch(path) or _IXDZS_SEARCH_RE.fullmatch(path):
+        return "ixdzs"
     if _HJWZW_DETAIL_RE.fullmatch(path) or _HJWZW_DIRECTORY_RE.fullmatch(path):
         return "hjwzw"
     if _HJWZW_READ_RE.fullmatch(path) or _HJWZW_SEARCH_RE.fullmatch(path):
@@ -100,6 +107,56 @@ def build_hjwzw_search_url(
     return f"{scheme}://{netloc}/List/{quote(keyword.strip(), safe='')}"
 
 
+def is_ixdzs_url(url: str) -> bool:
+    return site_key(url) == "ixdzs"
+
+
+def ixdzs_book_id(url: str) -> str | None:
+    """识别爱下电子书的作品 ID：/read/<ID>/ 或 /read/<ID>/p<页码>.html。"""
+    if site_key(url) != "ixdzs":
+        return None
+    match = _IXDZS_READ_RE.fullmatch(urlsplit(url).path)
+    return match.group(1) if match else None
+
+
+def is_ixdzs_search_url(url: str) -> bool:
+    return site_key(url) == "ixdzs" and bool(
+        _IXDZS_SEARCH_RE.fullmatch(urlsplit(url).path)
+    )
+
+
+def ixdzs_read_url(url: str, book_id: str) -> str:
+    """根据作品 ID 构造爱下电子书的作品页地址。"""
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower() or "https"
+    netloc = parts.netloc or "ixdzs8.com"
+    return f"{scheme}://{netloc}/read/{book_id}/"
+
+
+def ixdzs_chapter_url(read_url: str, index: int) -> str:
+    """根据作品页地址和章节序号构造爱下电子书的章节页地址。"""
+    book_id = ixdzs_book_id(read_url)
+    if not book_id:
+        return read_url
+    parts = urlsplit(read_url)
+    return f"{parts.scheme}://{parts.netloc}/read/{book_id}/p{int(index)}.html"
+
+
+def build_ixdzs_search_url(
+    keyword: str,
+    page: int = 1,
+    *,
+    scheme: str = "https",
+    netloc: str = "ixdzs8.com",
+) -> str:
+    """爱下电子书搜索地址：/bsearch?q=<关键词>&page=<页码>（第 1 页省略 page）。"""
+    base = f"{scheme}://{netloc}/bsearch?q={quote(keyword.strip(), safe='')}"
+    page_number = int(page)
+    if page_number > 1:
+        base += f"&page={page_number}"
+    return base
+
+
 def is_host_allowed(host: str | None, allowed_hosts: tuple[str, ...] | list[str]) -> bool:
     if not host:
         return False
@@ -107,6 +164,9 @@ def is_host_allowed(host: str | None, allowed_hosts: tuple[str, ...] | list[str]
     for allowed in allowed_hosts:
         normalized = allowed.strip().lower().rstrip(".")
         if normalized == "*" or normalized == host:
+            return True
+        # 爱下电子书的 TXT 文件放在 down*.ixdzs8.com 这类子域名上。
+        if normalized == "ixdzs8.com" and host.endswith(".ixdzs8.com"):
             return True
     return False
 
@@ -154,7 +214,7 @@ def book_identity(url: str) -> tuple[str, str] | None:
 
 def book_detail_id(url: str) -> str | None:
     """识别 /book/9337.html 这类作品详情页。"""
-    if site_key(url) == "hjwzw":
+    if site_key(url) in ("hjwzw", "ixdzs"):
         return None
     match = _BOOK_DETAIL_RE.fullmatch(urlsplit(url).path)
     return match.group(1) if match else None
@@ -168,6 +228,8 @@ def is_book_source_url(url: str) -> bool:
     """判断链接是否指向一本书（目录、正文或详情），而不是榜单页面。"""
     if site_key(url) == "hjwzw":
         return hjwzw_book_id(url) is not None
+    if site_key(url) == "ixdzs":
+        return ixdzs_book_id(url) is not None
     return book_scope(url) is not None or is_book_detail_url(url)
 
 
@@ -175,6 +237,10 @@ def is_directory_page_url(url: str) -> bool:
     parts = urlsplit(url)
     if site_key(url) == "hjwzw":
         return is_hjwzw_directory_url(url)
+    if site_key(url) == "ixdzs":
+        return bool(_IXDZS_READ_RE.fullmatch(parts.path)) and not parts.path.lower().endswith(
+            ".html"
+        )
     scope = book_scope(url)
     if not scope:
         return False
@@ -186,6 +252,8 @@ def is_chapter_like_url(url: str) -> bool:
     """判断地址是否像某本书的正文页（而不是目录页或书详情页）。"""
     if site_key(url) == "hjwzw":
         return is_hjwzw_chapter_url(url)
+    if site_key(url) == "ixdzs":
+        return bool((urlsplit(url).path or "").lower().endswith(".html"))
     scope = book_scope(url)
     if not scope:
         return False
@@ -208,6 +276,11 @@ def canonical_book_start_url(url: str) -> str:
         if not book_id:
             return url
         return hjwzw_directory_url(url, book_id)
+    if site_key(url) == "ixdzs":
+        book_id = ixdzs_book_id(url)
+        if not book_id:
+            return url
+        return ixdzs_read_url(url, book_id)
     scope = book_scope(url)
     if not scope:
         return url
@@ -264,6 +337,8 @@ def normalize_user_url(raw_url: str, allowed_hosts: tuple[str, ...] | list[str])
 
     scheme = parts.scheme.lower()
     if not had_scheme and host in _HJWZW_HOSTS:
+        scheme = "https"
+    if not had_scheme and host in _IXDZS_HOSTS:
         scheme = "https"
     default_port = 443 if scheme == "https" else 80
     netloc = host

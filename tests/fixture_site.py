@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import re
 import threading
+import zipfile
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 @dataclass(frozen=True)
@@ -524,6 +526,206 @@ def render_hjwzw_detail(book: FixtureBook) -> str:
 """
 
 
+IXDZS_BOOKS: dict[str, dict[str, object]] = {
+    "9001": {
+        "id": "9001",
+        "title": "測試之書",
+        "author": "作者甲",
+        "status": "已完结",
+        "word_count": "12.34万字",
+        "intro": "這是一本用來測試愛下電子書抓取的書。",
+        "chapters": (
+            ("第1章初見", ("這是一段測試正文。", "窗外下著雨，他翻開書頁。")),
+            ("第2章遠行", ("第二章的內容。", "山間的霧氣慢慢散開。")),
+            ("第3章終章", ("終章內容。", "旅程在這裡結束。")),
+        ),
+    },
+    "9002": {
+        "id": "9002",
+        "title": "測試續篇",
+        "author": "作者乙",
+        "status": "连载中",
+        "word_count": "1.5万字",
+        "intro": "測試用的第二本書。",
+        "chapters": (
+            ("第1章新的開始", ("新的開始。", "故事還在繼續。")),
+            ("第2章未完", ("這一章還在連載。",)),
+        ),
+    },
+    "9003": {
+        "id": "9003",
+        "title": "無關之書",
+        "author": "作者丙",
+        "status": "已完结",
+        "word_count": "3万字",
+        "intro": "不相關的書。",
+        "chapters": (("第1章無關", ("與關鍵詞無關的內容。",)),),
+    },
+    "9004": {
+        "id": "9004",
+        "title": "卷章示例",
+        "author": "卷君",
+        "status": "已完结",
+        "word_count": "2万字",
+        "intro": "這是一本用來測試卷和章結構的書。",
+        "chapters": (),
+        "volumes": (
+            (
+                "楔子",
+                (
+                    ("楔子一", ("楔子一的正文。",)),
+                    ("楔子二", ("楔子二的正文。",)),
+                ),
+            ),
+            (
+                "第一卷 風起",
+                (
+                    ("第一章 起始", ("第一卷第一章正文。",)),
+                    ("第二章 發展", ("第一卷第二章正文。",)),
+                ),
+            ),
+            (
+                "第二卷 雲湧",
+                (("第一章 再起", ("第二卷第一章正文。",)),),
+            ),
+        ),
+    },
+}
+
+
+def render_ixdzs_search(keyword: str, page: int = 1, page_size: int = 2) -> str:
+    matches = [
+        book
+        for book in IXDZS_BOOKS.values()
+        if keyword and (keyword in str(book["title"]) or keyword in str(book["author"]))
+    ]
+    total_pages = max(1, (len(matches) + page_size - 1) // page_size)
+    start = (page - 1) * page_size
+    shown = matches[start : start + page_size]
+    cards = []
+    for book in shown:
+        status_class = "end" if book["status"] == "已完结" else "lz"
+        cards.append(
+            f"""
+<li class="burl" data-url="/read/{book['id']}/">
+  <div class="l-img"><a href="/read/{book['id']}/"><img src="/cover/{book['id']}.jpg" alt="{book['title']}封面" /></a></div>
+  <div class="l-text"><div class="l-info">
+    <h3 class="bname"><a href="/read/{book['id']}/" title="{book['title']}">{book['title']}</a></h3>
+    <p class="l-p1"><span class="bauthor"><a href="/author/{book['author']}">{book['author']}</a></span><span class="size">{book['word_count']}</span><span class="{status_class}">{book['status']}</span></p>
+    <p class="l-p2">{book['intro']}</p>
+    <p class="l-last"><span class="l-nt">最新:</span><a href="/read/{book['id']}/p1.html"><span class="l-chapter">第1章</span></a></p>
+  </div></div>
+</li>
+"""
+        )
+    links = []
+    for number in range(1, total_pages + 1):
+        current = ' current' if number == page else ''
+        links.append(
+            f'<a href="/bsearch?q={keyword}&page={number}" class="num{current}" '
+            f'title="第{number}页">{number}</a>'
+        )
+    if page < total_pages:
+        links.append(
+            f'<a href="/bsearch?q={keyword}&page={page + 1}" title="下一页">&raquo;</a>'
+        )
+    body = "".join(cards) if cards else "<div>沒有找到相關的小說</div>"
+    page_html = (
+        f'<div class="page"><div class="pagei">{"".join(links)}</div></div>'
+        if total_pages > 1
+        else ""
+    )
+    return f"""<!DOCTYPE html>
+<html lang="zh-Hans">
+<head><meta charset="utf-8" /><title>{keyword}_搜索下载-爱下电子书</title></head>
+<body>
+<main>
+  <ul class="u-list">{body}</ul>
+  {page_html}
+</main>
+</body>
+</html>
+"""
+
+
+def render_ixdzs_read(book: dict[str, object], download_url: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8" />
+  <meta property="og:novel:book_name" content="{book['title']}" />
+  <meta property="og:novel:author" content="{book['author']}" />
+  <meta property="og:novel:status" content="{book['status']}" />
+  <title>{book['title']}－{book['author']}｜TXT下载－爱下电子书</title>
+</head>
+<body>
+<main>
+  <div class="novel">
+    <div class="n-text">
+      <h1>{book['title']}</h1>
+      <p>作者：<a href="/author/{book['author']}" class="bauthor">{book['author']}</a></p>
+      <p><span class="end">{book['status']}</span><span class="trend nsize">{book['word_count']}</span></p>
+    </div>
+    <div class="n-btn">
+      <span class="btn-normal"><a href="/read/{book['id']}/p1.html">立即阅读</a></span>
+      <span class="btn-solid"><a href="{download_url}" rel="nofollow noopener">TXT下载</a></span>
+    </div>
+  </div>
+  <p id="intro" class="pintro">{book['intro']}</p>
+</main>
+</body>
+</html>
+"""
+
+
+def render_ixdzs_txt(book: dict[str, object], *, polluted_chapter: int = 0) -> str:
+    lines = [
+        f"『{book['title']}/作者:{book['author']}』",
+        f"『状态:{book['status']}』",
+        "『内容简介:",
+        str(book["intro"]) + "』",
+        "爱下电子书Txt版阅读,下载和分享更多电子书请访问，简体:https://ixdzs8.com",
+        "------章节内容开始-------",
+    ]
+    entries: list[tuple[str, str, tuple[str, ...]]] = []
+    if book.get("volumes"):
+        for volume, volume_chapters in book["volumes"]:
+            entries.append(("volume", str(volume), ()))
+            for title, paragraphs in volume_chapters:
+                entries.append(("chapter", str(title), tuple(paragraphs)))
+    else:
+        for title, paragraphs in book["chapters"]:
+            entries.append(("chapter", str(title), tuple(paragraphs)))
+    chapter_ordinal = 0
+    for kind, title, paragraphs in entries:
+        if kind == "volume":
+            lines.append(title)
+            continue
+        chapter_ordinal += 1
+        heading = title
+        if chapter_ordinal == polluted_chapter:
+            lines.append("\u3000\u3000内容还在处理中,请稍后重" + heading)
+        else:
+            lines.append(heading)
+        for paragraph in paragraphs:
+            lines.append("\u3000\u3000" + paragraph)
+    if book["status"] == "已完结":
+        lines.append("=已完结=")
+        lines.append("更多电子书请访问爱下电子书,简体:https://ixdzs8.com;繁体:https://ixdzs.tw")
+    else:
+        lines.append("『还在连载中...』")
+        lines.append("更多电子书请访问爱下电子书,简体:https://ixdzs8.com;繁体:https://ixdzs.tw")
+    return "\n".join(lines) + "\n"
+
+
+def render_ixdzs_zip(book: dict[str, object], *, polluted_chapter: int = 0) -> bytes:
+    text = render_ixdzs_txt(book, polluted_chapter=polluted_chapter)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(f"{book['title']}.txt", text.encode("gb18030"))
+    return buffer.getvalue()
+
+
 class FixtureState:
     def __init__(
         self,
@@ -585,6 +787,55 @@ class FixtureHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         self.server.state.record(path)
         decoded_path = unquote(path)
+        if path == "/bsearch":
+            query = parse_qs(urlsplit(self.path).query)
+            keyword = (query.get("q") or [""])[0]
+            try:
+                page = int((query.get("page") or ["1"])[0])
+            except (TypeError, ValueError):
+                page = 1
+            self._send_html(
+                render_ixdzs_search(keyword, page), encoding="utf-8"
+            )
+            return
+        ixdzs_zip = re.fullmatch(r"/ixdzs_download/(\d+)\.zip", decoded_path)
+        if ixdzs_zip:
+            book = IXDZS_BOOKS.get(ixdzs_zip.group(1))
+            if book:
+                payload = render_ixdzs_zip(
+                    book,
+                    polluted_chapter={
+                        "9001": 2,
+                        "9004": 3,
+                    }.get(str(book["id"]), 0),
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+        ixdzs_chapter = re.fullmatch(r"/read/(\d+)/p(\d+)\.html", decoded_path)
+        if ixdzs_chapter:
+            book = IXDZS_BOOKS.get(ixdzs_chapter.group(1))
+            if book:
+                self._send_html(
+                    f"<html><head><meta charset='utf-8'></head><body>{book['title']}</body></html>",
+                    encoding="utf-8",
+                )
+                return
+        ixdzs_read = re.fullmatch(r"/read/(\d+)/?", decoded_path)
+        if ixdzs_read:
+            book = IXDZS_BOOKS.get(ixdzs_read.group(1))
+            if book:
+                host = self.headers.get("Host") or "127.0.0.1"
+                self._send_html(
+                    render_ixdzs_read(
+                        book, f"http://{host}/ixdzs_download/{book['id']}.zip"
+                    ),
+                    encoding="utf-8",
+                )
+                return
         search_match = re.fullmatch(r"/List/(.*)", decoded_path)
         if search_match:
             self._send_html(

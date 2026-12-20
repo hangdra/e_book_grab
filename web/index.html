@@ -88,6 +88,10 @@
       <circle cx="12" cy="12" r="8.5"/>
       <path d="M12 7v5.2l3.4 2"/>
     </symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="3"/>
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+    </symbol>
     <symbol id="i-loader" viewBox="0 0 24 24">
       <path d="M12 3a9 9 0 1 0 9 9"/>
     </symbol>
@@ -115,6 +119,14 @@
     <symbol id="i-bell" viewBox="0 0 24 24">
       <path d="M18 9a6 6 0 0 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9z"/>
       <path d="M10 20a2.5 2.5 0 0 0 4 0"/>
+    </symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24">
+      <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/>
+      <circle cx="12" cy="12" r="2.8"/>
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24">
+      <path d="M12 5v14"/>
+      <path d="M5 12h14"/>
     </symbol>
   </svg>
 
@@ -178,25 +190,11 @@
           <h1>电子书工作台</h1>
         </div>
         <div class="topbar-actions">
-          <label class="translation-engine-picker" for="translationEngineSelect" title="转为简体时优先使用的翻译接口，失败后会自动切换其他接口">
-            <span class="translation-engine-label">默认翻译</span>
-            <select id="translationEngineSelect" aria-label="选择默认翻译接口">
-              <option value="baidu">百度翻译</option>
-              <option value="bmcx">便民查询</option>
-              <option value="local">本地简繁</option>
-            </select>
-          </label>
-          <button type="button" class="keyword-top-btn" id="rateLimitTopBtn" aria-label="请求间隔设置" title="按域名设置请求间隔">
+          <button type="button" class="keyword-top-btn" id="settingsTopBtn" aria-label="设置" title="设置">
             <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <use href="#i-clock"></use>
+              <use href="#i-settings"></use>
             </svg>
-            <span>请求间隔</span>
-          </button>
-          <button type="button" class="keyword-top-btn" id="keywordTopBtn" aria-label="屏蔽关键词" title="屏蔽关键词">
-            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <use href="#i-filter"></use>
-            </svg>
-            <span>屏蔽词</span>
+            <span>设置</span>
           </button>
           <button type="button" class="keyword-top-btn notification-top-btn" id="notificationTopBtn" aria-label="通知消息" title="通知消息">
             <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -218,7 +216,7 @@
           <p class="hero-kicker"><span class="kicker-dot"></span>新建采集</p>
           <h2 id="heroTitle">把想读的书，整本搬回本地。</h2>
           <p class="hero-desc">
-            选择站点后开始采集：云台书屋支持链接、排行榜和分类阅读；黄金屋中文网支持按书名搜索，在结果中点击「下载」即可加入爬取。
+            选择站点后开始采集：云台书屋支持链接、排行榜和分类阅读；黄金屋中文网和爱下电子书支持按书名搜索，在结果中点击「下载」即可加入爬取。
           </p>
           <form class="crawl-form" id="crawlForm" autocomplete="off">
             <div class="site-picker" id="sitePicker" role="group" aria-label="选择爬取站点">
@@ -230,6 +228,10 @@
               <button type="button" class="site-option" data-site="hjwzw" aria-pressed="false">
                 <span class="site-option-name">黄金屋中文网</span>
                 <span class="site-option-host">tw.hjwzw.com</span>
+              </button>
+              <button type="button" class="site-option" data-site="ixdzs" aria-pressed="false">
+                <span class="site-option-name">爱下电子书</span>
+                <span class="site-option-host">ixdzs8.com</span>
               </button>
             </div>
             <div id="urlPanel">
@@ -349,7 +351,7 @@
           <div class="stat-body">
             <span class="stat-label">简体版本</span>
             <strong class="stat-value" id="statSimplified">0</strong>
-            <span class="stat-note">一键生成简体 TXT</span>
+            <span class="stat-note">一键生成简体版</span>
           </div>
         </article>
       </section>
@@ -371,12 +373,20 @@
             <p class="eyebrow">LIBRARY</p>
             <h2 id="libraryTitle">我的电子书库 <span class="count-pill" id="libraryCount">0 本</span></h2>
           </div>
-          <label class="search-box">
-            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <use href="#i-search"></use>
-            </svg>
-            <input id="searchInput" type="search" placeholder="搜索书名或作者" aria-label="搜索书名或作者">
-          </label>
+          <div class="library-tools">
+            <button type="button" class="btn btn-primary btn-sm" id="uploadBookBtn">
+              <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <use href="#i-upload"></use>
+              </svg>
+              <span>添加电子书</span>
+            </button>
+            <label class="search-box">
+              <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <use href="#i-search"></use>
+              </svg>
+              <input id="searchInput" type="search" placeholder="搜索书名或作者" aria-label="搜索书名或作者">
+            </label>
+          </div>
         </div>
 
         <div class="loading-state" id="loadingState" aria-hidden="true">
@@ -409,12 +419,20 @@
           </div>
           <h3>书架还是空的</h3>
           <p>从排行榜挑一本，或粘贴目录链接，开始收集第一本电子书。</p>
-          <button type="button" class="btn btn-secondary" id="emptyStartBtn">
-            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <use href="#i-link"></use>
-            </svg>
-            去粘贴链接
-          </button>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-secondary" id="emptyStartBtn">
+              <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <use href="#i-link"></use>
+              </svg>
+              去粘贴链接
+            </button>
+            <button type="button" class="btn btn-primary" id="emptyUploadBtn">
+              <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <use href="#i-upload"></use>
+              </svg>
+              上传 TXT 添加
+            </button>
+          </div>
         </div>
 
         <div class="no-results" id="noResults" hidden>
@@ -543,8 +561,11 @@
       <div class="search-results" id="searchResults" role="list" aria-live="polite"></div>
       <p class="modal-error" id="searchError" hidden></p>
       <footer class="modal-foot">
-        <span class="modal-foot-note">点击「下载」后加入爬取任务，完成后可在电子书库下载 TXT。</span>
+        <span class="modal-foot-note" id="searchFootNote">点击「下载」后加入爬取任务，完成后可在电子书库下载 TXT。</span>
         <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="searchMoreBtn" hidden>
+            <span id="searchMoreLabel">多加载 1 页</span>
+          </button>
           <button type="button" class="btn btn-ghost" data-close-modal="searchModal">关闭</button>
         </div>
       </footer>
@@ -554,9 +575,17 @@
   <div class="modal-backdrop" id="chaptersModal" hidden>
     <section class="modal modal-xl modal-chapters" role="dialog" aria-modal="true" aria-labelledby="chaptersTitle" tabindex="-1">
       <header class="modal-head chapters-head">
-        <div>
+        <div class="chapters-head-main">
           <span class="modal-kicker">CHAPTERS</span>
-          <h2 id="chaptersTitle">章节管理</h2>
+          <div class="chapters-head-title">
+            <h2 id="chaptersTitle">章节管理</h2>
+            <span class="chapters-head-divider" id="chaptersHeadDivider" hidden aria-hidden="true">/</span>
+            <input type="text" id="chapterReaderVolumeInput" class="chapters-head-field chapters-head-volume-field" placeholder="卷名" aria-label="卷名" autocomplete="off" spellcheck="false" hidden>
+            <span class="chapters-reader-volume" id="chapterReaderVolume" hidden></span>
+            <span class="chapters-head-divider" id="chaptersHeadVolumeDivider" hidden aria-hidden="true">/</span>
+            <input type="text" id="chapterReaderTitleInput" class="chapters-head-field chapters-head-title-field" placeholder="章节名" aria-label="章节名" autocomplete="off" spellcheck="false" hidden>
+            <h3 class="chapters-reader-title" id="chapterReaderTitle" hidden></h3>
+          </div>
           <p class="modal-desc chapters-summary" id="chaptersSummary"></p>
         </div>
         <button type="button" class="icon-btn modal-close" data-close-modal="chaptersModal" aria-label="关闭">
@@ -570,7 +599,10 @@
           <button type="button" class="chapter-tab is-active" id="chapterFailedTab" data-chapters-tab="failed" role="tab" aria-selected="true" aria-controls="chaptersList">
             失败章节 <span class="chapter-tab-count" id="chapterFailedCount">0</span>
           </button>
-          <button type="button" class="chapter-tab" id="chapterDownloadedTab" data-chapters-tab="downloaded" role="tab" aria-selected="false" aria-controls="chaptersList">
+          <button type="button" class="chapter-tab" id="chapterNoncompliantTab" data-chapters-tab="noncompliant" role="tab" aria-selected="false" aria-controls="chaptersList">
+            不合规章节 <span class="chapter-tab-count" id="chapterNoncompliantCount">0</span>
+          </button>
+          <button type="button" class="chapter-tab" id="chapterDownloadedTab" data-chapters-tab="downloaded" role="tab" aria-selected="false" aria-controls="chaptersList" title="已下载且字数达到阈值的章节；字数不足的已下载章节在「不合规章节」中">
             已下载章节 <span class="chapter-tab-count" id="chapterDownloadedCount">0</span>
           </button>
         </div>
@@ -613,12 +645,35 @@
             <p class="chapter-file-note" id="chapterFileNote">尚未选择文件</p>
           </div>
           <p class="modal-error chapter-editor-error" id="chapterEditorError" hidden></p>
-          <p class="chapter-editor-tip" id="chapterEditorTip">保存后会重新生成原文 TXT；已经生成的简体版会被清除，需要重新转换。</p>
+          <p class="chapter-editor-tip" id="chapterEditorTip">保存后会更新书库；已经生成的简体版会被清除，需要重新转换。</p>
+        </section>
+        <section class="chapter-reader" id="chapterReader" hidden aria-labelledby="chapterReaderTitle">
+          <div class="chapter-reader-head">
+            <div class="chapter-reader-heading">
+              <div class="chapter-reader-kicker-row">
+                <span class="chapter-reader-kicker" id="chapterReaderKicker">本地阅读</span>
+                <span class="chapter-reader-version-tag" id="chapterReaderVersionTag" hidden>简体版</span>
+              </div>
+              <p class="chapter-reader-meta" id="chapterReaderMeta"></p>
+            </div>
+            <div class="chapter-reader-nav" role="group" aria-label="阅读操作">
+              <button type="button" class="btn btn-secondary btn-sm" id="chapterReaderVersionBtn" hidden>阅读原版</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="chapterReaderEditBtn" hidden>修改</button>
+              <button type="button" class="btn btn-primary btn-sm" id="chapterReaderSaveBtn" hidden>保存</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="chapterReaderUndoBtn" hidden>撤销</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="chapterReaderPrevBtn" disabled>上一章</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="chapterReaderNextBtn" disabled>下一章</button>
+            </div>
+          </div>
+          <p class="chapter-reader-notice" id="chapterReaderNotice" aria-live="polite" hidden></p>
+          <p class="modal-error chapter-reader-error" id="chapterReaderError" role="alert" hidden></p>
+          <div class="chapter-reader-pane" id="chapterReaderPane" tabindex="0" aria-label="章节正文"></div>
         </section>
       </div>
       <footer class="modal-foot chapters-foot">
-        <span class="modal-foot-note" id="chaptersFootNote">保存后会重新生成原文 TXT，并清除已生成的简体版。</span>
+        <span class="modal-foot-note" id="chaptersFootNote">保存后会更新书库，并清除已生成的简体版。</span>
         <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="chapterReaderBackBtn" hidden>返回章节列表</button>
           <button type="button" class="btn btn-ghost" id="chapterEditorCancelBtn" hidden>取消</button>
           <button type="button" class="btn btn-ghost" id="chaptersCloseBtn" data-close-modal="chaptersModal">关闭</button>
           <button type="button" class="btn btn-primary" id="chapterEditorSaveBtn" hidden>
@@ -632,111 +687,282 @@
     </section>
   </div>
 
-  <div class="modal-backdrop" id="keywordModal" hidden>
-    <section class="modal modal-lg keyword-modal" role="dialog" aria-modal="true" aria-labelledby="keywordTitle" tabindex="-1">
+  <div class="modal-backdrop" id="uploadModal" hidden>
+    <section class="modal modal-lg upload-modal" role="dialog" aria-modal="true" aria-labelledby="uploadTitle" tabindex="-1">
       <header class="modal-head">
         <div>
-          <span class="modal-kicker">KEYWORDS</span>
-          <h2 id="keywordTitle">屏蔽关键词</h2>
+          <span class="modal-kicker">ADD EBOOK</span>
+          <h2 id="uploadTitle">添加电子书</h2>
         </div>
-        <button type="button" class="icon-btn modal-close" data-close-modal="keywordModal" aria-label="关闭">
+        <button type="button" class="icon-btn modal-close" data-close-modal="uploadModal" aria-label="关闭">
           <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <use href="#i-x"></use>
           </svg>
         </button>
       </header>
-      <div class="keyword-body">
-        <label class="keyword-switch" for="keywordDownloadToggle">
-          <input type="checkbox" id="keywordDownloadToggle">
-          <span class="keyword-switch-track" aria-hidden="true"></span>
-          <span class="keyword-switch-copy">
-            <strong>下载章节时自动应用</strong>
-            <span>新下载的章节会自动移除这些字符串；已经应用过的书，之后连载新增的章节也会继续应用。</span>
-          </span>
-        </label>
-        <form class="keyword-add-form" id="keywordForm" autocomplete="off">
-          <div class="keyword-add-field">
-            <label class="sr-only" for="keywordInput">屏蔽关键词</label>
-            <input id="keywordInput" type="text" maxlength="200" placeholder="输入要移除的关键词或字符串" spellcheck="false">
-            <button type="submit" class="btn btn-primary btn-sm" id="keywordAddBtn">添加关键词</button>
+      <form class="upload-form" id="uploadForm" autocomplete="off" novalidate>
+        <div class="upload-body">
+          <p class="modal-desc">上传整本 TXT 文件，自动识别编码并按章节拆分后加入书库。已在「设置 → 预处理脚本」勾选的脚本会先清洗卷章标题（拆章前）和正文（逐章）。</p>
+          <label class="chapter-file-drop upload-file-drop" for="uploadFileInput">
+            <span class="chapter-file-icon" aria-hidden="true">
+              <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <use href="#i-upload"></use>
+              </svg>
+            </span>
+            <strong>选择整本 TXT 文件</strong>
+            <span class="chapter-file-hint">自动识别 UTF-8 / GBK / Big5，单个文件不超过 50 MB</span>
+            <input type="file" id="uploadFileInput" accept=".txt,text/plain" class="sr-only">
+          </label>
+          <p class="chapter-file-note" id="uploadFileNote">尚未选择文件</p>
+          <div class="upload-fields">
+            <label class="upload-field" for="uploadTitleInput">
+              <span>书名</span>
+              <input id="uploadTitleInput" type="text" maxlength="120" placeholder="默认使用文件名" spellcheck="false">
+            </label>
+            <label class="upload-field" for="uploadAuthorInput">
+              <span>作者（选填）</span>
+              <input id="uploadAuthorInput" type="text" maxlength="120" placeholder="未知作者" spellcheck="false">
+            </label>
           </div>
-          <p class="keyword-hint">按原样匹配并替换为空，只作用于章节正文；手动替换章节时也会自动应用。</p>
-        </form>
-        <p class="modal-error" id="keywordError" hidden></p>
-        <div class="keyword-list-head">
-          <span>当前关键词</span>
-          <span class="keyword-count" id="keywordCount">0 个</span>
+          <p class="modal-error" id="uploadError" hidden></p>
         </div>
-        <div class="keyword-list" id="keywordList" role="list" aria-label="屏蔽关键词列表"></div>
-        <section class="keyword-apply-panel" aria-label="历史书籍套用">
-          <div class="keyword-apply-copy">
-            <strong>对历史书籍套用</strong>
-            <p>处理还没有应用记录的章节并保存记录；已经处理过的书籍和章节不会重复检索替换。</p>
-            <p class="keyword-apply-stats" id="keywordApplyStats"></p>
+        <footer class="modal-foot">
+          <span class="modal-foot-note">添加后会像爬取完成的电子书一样写入书库，并自动转为简体。</span>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" id="uploadCancelBtn" data-close-modal="uploadModal">取消</button>
+            <button type="submit" class="btn btn-primary" id="uploadSubmitBtn" disabled>
+              <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <use href="#i-upload"></use>
+              </svg>
+              <span id="uploadSubmitLabel">添加到书库</span>
+            </button>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="keywordApplyBtn">套用到历史书籍</button>
-        </section>
-        <p class="keyword-apply-result" id="keywordApplyResult" hidden aria-live="polite"></p>
-      </div>
-      <footer class="modal-foot">
-        <span class="modal-foot-note">应用记录保存在本地书库中。</span>
-        <div class="modal-actions">
-          <button type="button" class="btn btn-ghost" data-close-modal="keywordModal">关闭</button>
-        </div>
-      </footer>
+        </footer>
+      </form>
     </section>
   </div>
 
-  <div class="modal-backdrop" id="rateLimitModal" hidden>
-    <section class="modal modal-lg rate-limit-modal" role="dialog" aria-modal="true" aria-labelledby="rateLimitTitle" tabindex="-1">
+  <div class="modal-backdrop" id="settingsModal" hidden>
+    <section class="modal modal-xl modal-settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" tabindex="-1">
       <header class="modal-head">
         <div>
-          <span class="modal-kicker">NETWORK PACING</span>
-          <h2 id="rateLimitTitle">请求间隔</h2>
+          <span class="modal-kicker">SETTINGS</span>
+          <h2 id="settingsTitle">设置</h2>
         </div>
-        <button type="button" class="icon-btn modal-close" data-close-modal="rateLimitModal" aria-label="关闭">
+        <button type="button" class="icon-btn modal-close" data-close-modal="settingsModal" aria-label="关闭">
           <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <use href="#i-x"></use>
           </svg>
         </button>
       </header>
-      <div class="rate-limit-body">
-        <p class="rate-limit-desc">
-          同一域名两次请求至少间隔设定的秒数：抓取小说正文、搜索目录、调用翻译接口都会生效；多个爬取线程也会统一排队。
-        </p>
-        <label class="rate-limit-default" for="rateLimitDefaultInput">
-          <span class="rate-limit-default-copy">
-            <strong>默认间隔</strong>
-            <span>没有单独设置的域名使用这个间隔</span>
-          </span>
-          <span class="rate-limit-seconds-field">
-            <input id="rateLimitDefaultInput" type="number" min="0" max="86400" step="0.1" inputmode="decimal" aria-label="默认请求间隔（秒）">
-            <span>秒</span>
-          </span>
-        </label>
-        <div class="rate-limit-list-head">
-          <span>按域名设置</span>
-          <span class="rate-limit-count" id="rateLimitCount"></span>
+      <div class="settings-layout">
+        <nav class="settings-nav" aria-label="设置分类">
+          <button type="button" class="settings-nav-item is-active" data-settings-tab="translation" aria-pressed="true">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-sparkles"></use>
+            </svg>
+            <span>默认翻译</span>
+          </button>
+          <button type="button" class="settings-nav-item" data-settings-tab="rate" aria-pressed="false">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-clock"></use>
+            </svg>
+            <span>请求间隔</span>
+          </button>
+          <button type="button" class="settings-nav-item" data-settings-tab="keywords" aria-pressed="false">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-filter"></use>
+            </svg>
+            <span>屏蔽词</span>
+          </button>
+          <button type="button" class="settings-nav-item" data-settings-tab="chapter" aria-pressed="false">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-file"></use>
+            </svg>
+            <span>不合规章节</span>
+          </button>
+          <button type="button" class="settings-nav-item" data-settings-tab="preprocess" aria-pressed="false">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-layers"></use>
+            </svg>
+            <span>预处理脚本</span>
+          </button>
+        </nav>
+        <div class="settings-panels">
+          <section class="settings-panel" data-settings-panel="translation" aria-label="默认翻译设置">
+            <div class="settings-panel-head">
+              <h3 id="translationSettingsTitle">默认翻译</h3>
+              <p class="settings-panel-desc">转为简体时优先使用的翻译接口；失败后会自动切换其他接口。</p>
+            </div>
+            <label class="translation-engine-picker settings-engine-picker" for="translationEngineSelect" title="转为简体时优先使用的翻译接口，失败后会自动切换其他接口">
+              <span class="translation-engine-label">默认翻译接口</span>
+              <select id="translationEngineSelect" aria-label="选择默认翻译接口">
+                <option value="baidu">百度翻译</option>
+                <option value="bmcx">便民查询</option>
+                <option value="local">本地简繁</option>
+              </select>
+            </label>
+            <p class="settings-hint">选择「本地简繁」时使用内置 OpenCC 词库离线转换，不访问网络；在线接口失败时也会自动回退到它。</p>
+          </section>
+
+          <section class="settings-panel" data-settings-panel="rate" aria-label="请求间隔设置" hidden>
+            <div class="settings-panel-head">
+              <h3 id="rateLimitTitle">请求间隔</h3>
+              <p class="rate-limit-desc">
+                同一域名两次请求至少间隔设定的秒数：抓取小说正文、搜索目录、调用翻译接口都会生效；多个爬取线程也会统一排队。
+              </p>
+            </div>
+            <div class="rate-limit-body">
+              <label class="rate-limit-default" for="rateLimitDefaultInput">
+                <span class="rate-limit-default-copy">
+                  <strong>默认间隔</strong>
+                  <span>没有单独设置的域名使用这个间隔</span>
+                </span>
+                <span class="rate-limit-seconds-field">
+                  <input id="rateLimitDefaultInput" type="number" min="0" max="86400" step="0.1" inputmode="decimal" aria-label="默认请求间隔（秒）">
+                  <span>秒</span>
+                </span>
+              </label>
+              <div class="rate-limit-list-head">
+                <span>按域名设置</span>
+                <span class="rate-limit-count" id="rateLimitCount"></span>
+              </div>
+              <div class="rate-limit-list" id="rateLimitList" role="list" aria-label="域名请求间隔列表"></div>
+              <form class="rate-limit-add-form" id="rateLimitAddForm" autocomplete="off">
+                <input id="rateLimitDomainInput" type="text" spellcheck="false" placeholder="添加域名，如 example.com" aria-label="要添加的域名">
+                <span class="rate-limit-seconds-field">
+                  <input id="rateLimitAddSeconds" type="number" min="0" max="86400" step="0.1" inputmode="decimal" placeholder="默认" aria-label="新域名的请求间隔（秒）">
+                  <span>秒</span>
+                </span>
+                <button type="submit" class="btn btn-secondary btn-sm" id="rateLimitAddBtn">添加</button>
+              </form>
+              <p class="rate-limit-hint">
+                填写主域名时规则会覆盖它的子域名（例如 example.com 也适用于 www.example.com），单独列出的域名优先。自定义域名删除后恢复使用默认间隔。
+              </p>
+              <p class="modal-error" id="rateLimitError" hidden></p>
+              <div class="settings-panel-actions">
+                <button type="button" class="btn btn-primary" id="rateLimitSaveBtn">保存设置</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-panel" data-settings-panel="keywords" aria-label="屏蔽词设置" hidden>
+            <div class="settings-panel-head">
+              <h3 id="keywordTitle">屏蔽词</h3>
+              <p class="settings-panel-desc">下载章节和手动替换正文时会自动移除这些字符串；也可以一次性套用到历史书籍。</p>
+            </div>
+            <div class="keyword-body">
+              <label class="keyword-switch" for="keywordDownloadToggle">
+                <input type="checkbox" id="keywordDownloadToggle">
+                <span class="keyword-switch-track" aria-hidden="true"></span>
+                <span class="keyword-switch-copy">
+                  <strong>下载章节时自动应用</strong>
+                  <span>新下载的章节会自动移除这些字符串；已经应用过的书，之后连载新增的章节也会继续应用。</span>
+                </span>
+              </label>
+              <form class="keyword-add-form" id="keywordForm" autocomplete="off">
+                <div class="keyword-add-field">
+                  <label class="sr-only" for="keywordInput">屏蔽关键词</label>
+                  <input id="keywordInput" type="text" maxlength="200" placeholder="输入要移除的关键词或字符串" spellcheck="false">
+                  <button type="submit" class="btn btn-primary btn-sm" id="keywordAddBtn">添加关键词</button>
+                </div>
+                <p class="keyword-hint">按原样匹配并替换为空，只作用于章节正文；手动替换章节时也会自动应用。</p>
+              </form>
+              <p class="modal-error" id="keywordError" hidden></p>
+              <div class="keyword-list-head">
+                <span>当前关键词</span>
+                <span class="keyword-count" id="keywordCount">0 个</span>
+              </div>
+              <div class="keyword-list" id="keywordList" role="list" aria-label="屏蔽关键词列表"></div>
+              <section class="keyword-apply-panel" aria-label="历史书籍套用">
+                <div class="keyword-apply-copy">
+                  <strong>对历史书籍套用</strong>
+                  <p>处理还没有应用记录的章节并保存记录；已经处理过的书籍和章节不会重复检索替换。</p>
+                  <p class="keyword-apply-stats" id="keywordApplyStats"></p>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="keywordApplyBtn">套用到历史书籍</button>
+              </section>
+              <p class="keyword-apply-result" id="keywordApplyResult" hidden aria-live="polite"></p>
+            </div>
+          </section>
+
+          <section class="settings-panel" data-settings-panel="chapter" aria-label="不合规章节设置" hidden>
+            <div class="settings-panel-head">
+              <h3 id="chapterThresholdTitle">不合规章节</h3>
+              <p class="settings-panel-desc">已下载章节的字数（不含空白字符）少于这个值时，会归入「不合规章节」，可以在章节管理里阅读、替换或删除。</p>
+            </div>
+            <form class="chapter-threshold-form" id="chapterThresholdForm" autocomplete="off" novalidate>
+              <label class="chapter-threshold-field" for="chapterThresholdInput">
+                <span class="chapter-threshold-label">不合规章节字数小于</span>
+                <span class="chapter-threshold-input-wrap">
+                  <input id="chapterThresholdInput" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 1000" aria-label="不合规章节字数小于" required>
+                  <span>字</span>
+                </span>
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm" id="chapterThresholdSaveBtn">保存</button>
+            </form>
+            <p class="modal-error" id="chapterThresholdError" hidden></p>
+            <p class="settings-hint">请填写一个正整数。字数少于该值的已下载章节会归为不合规章节；修改后重新打开章节管理即可看到新的分类。</p>
+          </section>
+
+          <section class="settings-panel" data-settings-panel="preprocess" aria-label="预处理脚本设置" hidden>
+            <div class="settings-panel-head">
+              <h3 id="preprocessTitle">预处理脚本</h3>
+              <p class="settings-panel-desc">预处理直接使用数据库里的「卷 / 章 / 正文」结构。脚本的 <code>get_target()</code> 返回要清洗的字段列表：<code>title_level_1</code>（卷标题）、<code>title_level_2</code>（章标题）、<code>content</code>（正文，字符串行数组）。<code>do_clean(lines)</code> 收到的每条数据是一个 dict，只含点名字段：只清洗卷时一卷一条；只要包含章标题或正文就一章一条，卷标题在这一卷的每一章里重复，保证章 / 正文 1:1，必须返回同样数量的数据。旧的 <code>get_target()</code> 返回 <code>"title"</code> / <code>"content"</code> 的脚本仍然兼容。脚本放在项目目录的 <code>deal_e_book/</code> 里，每个 <code>.py</code> 文件必须定义一个继承 <code>PreprocessScript</code> 的类，并实现 <code>get_docs()</code>、<code>get_target()</code>、<code>do_clean(lines)</code> 和 <code>get_changed_line_count()</code>（返回本次修改的行数 / 字段数）。</p>
+            </div>
+            <div class="preprocess-toolbar">
+              <span class="preprocess-toolbar-text">左侧点脚本右侧的 + 加入清洗；右侧拖动调整执行顺序，点 − 移回左侧。</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="preprocessReloadBtn">重新读取脚本</button>
+            </div>
+            <p class="modal-error" id="preprocessError" hidden></p>
+            <div class="preprocess-columns">
+              <section class="preprocess-pane" aria-labelledby="preprocessAllLabel">
+                <div class="preprocess-pane-head">
+                  <h4 class="preprocess-group-title" id="preprocessAllLabel">全部清洗脚本 <span class="preprocess-group-count" id="preprocessAllCount"></span></h4>
+                </div>
+                <div class="preprocess-filter-tags" id="preprocessFilterTags" role="group" aria-label="按清洗字段筛选脚本">
+                  <button type="button" class="preprocess-filter-tag is-active" data-preprocess-filter="title_level_1" aria-pressed="true" title="清洗 target 含卷标题的脚本">卷</button>
+                  <button type="button" class="preprocess-filter-tag is-active" data-preprocess-filter="title_level_2" aria-pressed="true" title="清洗 target 含章标题的脚本">章</button>
+                  <button type="button" class="preprocess-filter-tag is-active" data-preprocess-filter="content" aria-pressed="true" title="清洗 target 含正文的脚本">正文</button>
+                </div>
+                <div class="preprocess-list" id="preprocessAllList" role="list" aria-label="全部清洗脚本"></div>
+                <p class="preprocess-empty" id="preprocessAllEmpty" hidden>没有符合筛选条件的清洗脚本。</p>
+              </section>
+              <section class="preprocess-pane" aria-labelledby="preprocessOrderLabel">
+                <div class="preprocess-pane-head">
+                  <h4 class="preprocess-group-title" id="preprocessOrderLabel">执行顺序 <span class="preprocess-group-count" id="preprocessOrderCount"></span></h4>
+                </div>
+                <div class="preprocess-list" id="preprocessOrderList" role="list" aria-label="已选清洗脚本执行顺序"></div>
+                <p class="preprocess-empty" id="preprocessOrderEmpty" hidden>还没有选择清洗脚本，点左侧脚本右边的 + 添加。</p>
+                <p class="settings-hint">右侧从上到下就是执行顺序；点右侧的 − 可以移除。同一次清洗里，后面的脚本能看到前面脚本改完的结果。</p>
+              </section>
+            </div>
+            <p class="preprocess-status" id="preprocessStatus" aria-live="polite"></p>
+            <p class="settings-hint">添加 / 移除脚本、拖动执行顺序后会自动保存；某个脚本报错时，这次导入会停止并提示是哪个脚本出错。</p>
+
+            <section class="preprocess-books" aria-labelledby="preprocessBooksLabel">
+              <div class="preprocess-books-head">
+                <h4 class="preprocess-group-title" id="preprocessBooksLabel">清洗书库中的电子书 <span class="preprocess-group-count" id="preprocessBookCount"></span></h4>
+                <p class="preprocess-group-desc">在下面勾选一本或多本电子书，使用右侧执行顺序中的脚本清洗它们：新协议脚本按 get_target 的作用域一次拿到整本书的数据，旧协议保持原来的调用方式。</p>
+              </div>
+              <div class="preprocess-book-toolbar">
+                <label class="preprocess-select-all"><input type="checkbox" id="preprocessSelectAllBooks"> <span>全选</span></label>
+                <span class="preprocess-clean-hint" id="preprocessCleanHint"></span>
+              </div>
+              <div class="preprocess-book-list" id="preprocessBookList" role="group" aria-label="书库中的电子书"></div>
+              <p class="preprocess-empty" id="preprocessBookEmpty" hidden>书库里还没有电子书。</p>
+              <p class="modal-error" id="preprocessCleanError" hidden></p>
+              <div class="preprocess-clean-actions">
+                <button type="button" class="btn btn-primary" id="preprocessCleanBtn" disabled>清洗所选电子书</button>
+              </div>
+            </section>
+          </section>
         </div>
-        <div class="rate-limit-list" id="rateLimitList" role="list" aria-label="域名请求间隔列表"></div>
-        <form class="rate-limit-add-form" id="rateLimitAddForm" autocomplete="off">
-          <input id="rateLimitDomainInput" type="text" spellcheck="false" placeholder="添加域名，如 example.com" aria-label="要添加的域名">
-          <span class="rate-limit-seconds-field">
-            <input id="rateLimitAddSeconds" type="number" min="0" max="86400" step="0.1" inputmode="decimal" placeholder="默认" aria-label="新域名的请求间隔（秒）">
-            <span>秒</span>
-          </span>
-          <button type="submit" class="btn btn-secondary btn-sm" id="rateLimitAddBtn">添加</button>
-        </form>
-        <p class="rate-limit-hint">
-          填写主域名时规则会覆盖它的子域名（例如 example.com 也适用于 www.example.com），单独列出的域名优先。自定义域名删除后恢复使用默认间隔。
-        </p>
-        <p class="modal-error" id="rateLimitError" hidden></p>
       </div>
-      <footer class="modal-foot">
-        <span class="modal-foot-note">保存后对新的请求立即生效。</span>
+      <footer class="modal-foot settings-foot">
+        <span class="modal-foot-note">设置保存在本地书库，保存后立即生效。</span>
         <div class="modal-actions">
-          <button type="button" class="btn btn-ghost" data-close-modal="rateLimitModal">取消</button>
-          <button type="button" class="btn btn-primary" id="rateLimitSaveBtn">保存设置</button>
+          <button type="button" class="btn btn-ghost" data-close-modal="settingsModal">关闭</button>
         </div>
       </footer>
     </section>
@@ -794,7 +1020,7 @@
           </svg>
         </span>
         <p>确定要从书库中删除《<strong id="confirmBookTitle"></strong>》吗？</p>
-        <p class="modal-warning">本地 TXT 文件、章节记录和简体版本会一并删除，且无法恢复。</p>
+        <p class="modal-warning">电子书记录、章节正文和简体版本会一并删除，且无法恢复。</p>
       </div>
       <p class="modal-error" id="confirmError" hidden></p>
       <footer class="modal-foot">
@@ -806,6 +1032,90 @@
               <use href="#i-trash"></use>
             </svg>
             <span id="confirmDeleteLabel">删除</span>
+          </button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="chapterDeleteModal" hidden>
+    <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="chapterDeleteTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker modal-kicker-danger">删除确认</span>
+          <h2 id="chapterDeleteTitle">删除本章</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="chapterDeleteModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="confirm-body">
+        <span class="confirm-icon" aria-hidden="true">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <use href="#i-alert"></use>
+          </svg>
+        </span>
+        <p>确定要删除第 <strong id="chapterDeleteIndex">0</strong> 章《<strong id="chapterDeleteName"></strong>》吗？</p>
+        <p class="modal-warning">删除后本章会从本地书库中彻底删除（章节、正文和该章及其后的清洗记录都会清空），后续章节会按顺序重新编号。已生成的简体版也会失效，需要重新转换。此操作不可恢复。</p>
+      </div>
+      <p class="modal-error" id="chapterDeleteError" hidden></p>
+      <footer class="modal-foot">
+        <span class="modal-foot-note"></span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="chapterDeleteCancelBtn" data-close-modal="chapterDeleteModal">取消</button>
+          <button type="button" class="btn btn-danger" id="chapterDeleteConfirmBtn">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-trash"></use>
+            </svg>
+            <span id="chapterDeleteConfirmLabel">删除本章</span>
+          </button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="chapterInsertModal" hidden>
+    <section class="modal modal-lg chapter-insert-modal" role="dialog" aria-modal="true" aria-labelledby="chapterInsertTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker">INSERT CHAPTER</span>
+          <h2 id="chapterInsertTitle">插入章节</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="chapterInsertModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="chapter-insert-body">
+        <p class="chapter-insert-anchor" id="chapterInsertAnchor"></p>
+        <fieldset class="chapter-insert-positions">
+          <legend>插入位置</legend>
+          <label class="chapter-insert-position">
+            <input type="radio" name="chapterInsertPosition" value="before">
+            <span>在此章之前</span>
+          </label>
+          <label class="chapter-insert-position">
+            <input type="radio" name="chapterInsertPosition" value="after" checked>
+            <span>在此章之后</span>
+          </label>
+        </fieldset>
+        <label class="sr-only" for="chapterInsertText">粘贴章节标题和正文</label>
+        <textarea id="chapterInsertText" class="chapter-textarea chapter-insert-textarea" placeholder="粘贴包含章节标题和正文的内容，例如：&#10;&#10;第一百二十四章 新的标题&#10;&#10;这里是要插入的正文。" spellcheck="false"></textarea>
+        <p class="chapter-insert-hint" id="chapterInsertHint">粘贴内容需要同时包含章节标题和正文。没有卷信息时继承当前章节所在的卷，有卷信息时以粘贴的卷名为准。没有章节标题时，按当前章节的章号自动命名（在此章之前 −1，之后 +1）。</p>
+        <p class="modal-error chapter-insert-error" id="chapterInsertError" hidden></p>
+      </div>
+      <footer class="modal-foot">
+        <span class="modal-foot-note">插入后会更新书库，并清除旧的简体版。</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="chapterInsertCancelBtn" data-close-modal="chapterInsertModal">取消</button>
+          <button type="button" class="btn btn-primary" id="chapterInsertConfirmBtn">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-plus"></use>
+            </svg>
+            <span id="chapterInsertConfirmLabel">插入章节</span>
           </button>
         </div>
       </footer>
@@ -850,7 +1160,99 @@
     </section>
   </div>
 
+  <div class="modal-backdrop" id="switchEngineModal" hidden>
+    <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="switchEngineTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker">切换翻译引擎</span>
+          <h2 id="switchEngineTitle">切换为其他引擎翻译</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="switchEngineModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <div class="switch-engine-body">
+        <p class="modal-desc" id="switchEngineDesc"></p>
+        <div class="switch-engine-list" id="switchEngineList"></div>
+      </div>
+      <p class="modal-error" id="switchEngineError" hidden></p>
+      <footer class="modal-foot">
+        <span class="modal-foot-note">只会重新转换这本书，默认翻译设置保持不变。</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal="switchEngineModal">取消</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="bookInfoModal" hidden>
+    <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="bookInfoTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker">书籍信息</span>
+          <h2 id="bookInfoTitle">—</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="bookInfoModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <dl class="book-info-list">
+        <div class="book-info-row">
+          <dt>作者</dt>
+          <dd id="bookInfoAuthor">—</dd>
+        </div>
+        <div class="book-info-row">
+          <dt>来源</dt>
+          <dd class="book-info-source"><a id="bookInfoSource" target="_blank" rel="noopener noreferrer">—</a></dd>
+        </div>
+        <div class="book-info-row">
+          <dt>爬取时间</dt>
+          <dd id="bookInfoCrawledAt">—</dd>
+        </div>
+        <div class="book-info-row">
+          <dt>爬取章节</dt>
+          <dd id="bookInfoChapters">—</dd>
+        </div>
+      </dl>
+      <footer class="modal-foot">
+        <span class="modal-foot-note">下载的原文和简体 TXT 只包含章节正文，不包含这些信息。</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal="bookInfoModal">关闭</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
   <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="false"></div>
+
+  <div class="modal-backdrop" id="serialStatusModal" hidden>
+    <section class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="serialStatusTitle" tabindex="-1">
+      <header class="modal-head">
+        <div>
+          <span class="modal-kicker">连载状态</span>
+          <h2 id="serialStatusTitle">修改连载状态</h2>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close-modal="serialStatusModal" aria-label="关闭">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <use href="#i-x"></use>
+          </svg>
+        </button>
+      </header>
+      <p class="modal-desc" id="serialStatusDesc"></p>
+      <div class="serial-status-options" id="serialStatusOptions"></div>
+      <p class="modal-error" id="serialStatusError" hidden></p>
+      <footer class="modal-foot">
+        <span class="modal-foot-note">标记为「已完结」后，卡片上不再显示「检查更新」。</span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal="serialStatusModal">取消</button>
+        </div>
+      </footer>
+    </section>
+  </div>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

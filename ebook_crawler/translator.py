@@ -527,6 +527,19 @@ class FallbackTranslator:
         self.primary = primary
         self.chunk_size = chunk_size
         self.delay = max(0.0, delay)
+        # 最近一次 convert() 中实际转换字符数最多的接口，供书库记录「原转换方式」。
+        self.last_used_provider: str | None = None
+
+    def with_primary(self, provider: str) -> "FallbackTranslator":
+        """返回一个以指定接口为优先的转换器，不改动当前的默认接口。"""
+        if provider not in self.providers:
+            raise ValueError(f"未知的默认翻译接口：{provider!r}")
+        return FallbackTranslator(
+            self.providers,
+            primary=provider,
+            chunk_size=self.chunk_size,
+            delay=self.delay,
+        )
 
     def _order(self, primary: str) -> list[str]:
         order = [primary]
@@ -540,6 +553,7 @@ class FallbackTranslator:
         *,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> str:
+        self.last_used_provider = None
         total = len(text)
         if not text:
             return ""
@@ -548,6 +562,7 @@ class FallbackTranslator:
         order = self._order(self.primary)
         output: list[str] = []
         done = 0
+        used_chars: dict[str, int] = {}
         for index, chunk in enumerate(chunks):
             if not _CJK_RE.search(chunk):
                 output.append(chunk)
@@ -577,6 +592,7 @@ class FallbackTranslator:
                             order.append(name)
                         continue
                     converted = candidate
+                    used_chars[name] = used_chars.get(name, 0) + len(chunk)
                     break
                 if converted is None:
                     raise TranslationError(
@@ -588,6 +604,9 @@ class FallbackTranslator:
                 progress_callback(min(done, total), total)
             if self.delay > 0 and index < len(chunks) - 1:
                 time.sleep(self.delay)
+        self.last_used_provider = (
+            max(used_chars, key=lambda name: used_chars[name]) if used_chars else None
+        )
         return "".join(output)
 
 

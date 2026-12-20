@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup, Tag
 from bs4.element import Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
 
-from .errors import ChapterNotReadyError, ParseError
+from .errors import ChapterNotReadyError, FetchError, ParseError
 from .urls import (
     book_detail_id,
     book_scope,
@@ -19,6 +19,7 @@ from .urls import (
     is_book_detail_url,
     is_directory_page_url,
     is_hjwzw_chapter_url,
+    ixdzs_book_id,
     site_key,
     strip_fragment,
 )
@@ -301,6 +302,35 @@ class BookLink:
     title: str
     url: str
     intro: str = ""
+    author: str = ""
+    word_count: str = ""
+    status: str = ""
+
+
+@dataclass
+class IxdzsSearchPage:
+    books: list[BookLink]
+    page: int
+    total_pages: int
+    has_next: bool
+
+
+@dataclass
+class IxdzsBookPage:
+    title: str
+    author: str
+    intro: str
+    status: str
+    word_count: str
+    download_url: str
+
+
+@dataclass
+class TextChapter:
+    index: int
+    title: str
+    content: str
+    kind: str = "chapter"
 
 
 @dataclass
@@ -308,6 +338,7 @@ class ChapterRef:
     index: int
     title: str
     url: str
+    kind: str = "chapter"
 
 
 @dataclass
@@ -317,6 +348,7 @@ class BookDirectory:
     directory_url: str
     chapters: list[ChapterRef] = field(default_factory=list)
     source_url: str = ""
+    serial_status: str = ""
 
 
 @dataclass
@@ -371,6 +403,66 @@ def _norm(text: str | None) -> str:
 
 def _label_key(text: str | None) -> str:
     return _norm(text).translate(_T2S_TABLE)
+
+
+_SERIAL_UNKNOWN_VALUES = {"unknown", "未知", "不详", "不詳", "未知状态", "未知狀態"}
+_SERIAL_COMPLETED_HINTS = (
+    "已完结",
+    "已完結",
+    "完结",
+    "完結",
+    "完本",
+    "全本",
+    "completed",
+    "finished",
+)
+_SERIAL_ONGOING_HINTS = (
+    "连载中",
+    "連載中",
+    "连载",
+    "連載",
+    "ongoing",
+    "serializing",
+)
+_SERIAL_FIELD_RE = re.compile(
+    r"(?:文章狀態|文章状态|連載狀態|连载状态|小說狀態|小说状态|作品狀態|作品状态)"
+    r"\s*[：:]\s*([^\s<，,。;；|｜]{1,10})"
+)
+
+
+def normalize_serial_status(raw: Any) -> str:
+    """把各站点的连载状态统一成 unknown / ongoing / completed。
+
+    无法识别的值返回空字符串，由调用方决定是否保留原值（默认 unknown）。
+    """
+    if raw is None:
+        return ""
+    candidates = (
+        _norm(str(raw)).strip().lower(),
+        _label_key(str(raw)).strip().lower(),
+    )
+    if not any(candidates):
+        return ""
+    for text in candidates:
+        if text in ("completed", "ongoing", "unknown"):
+            return text
+        if text in _SERIAL_UNKNOWN_VALUES or "未知" in text:
+            return "unknown"
+        if any(hint in text for hint in _SERIAL_COMPLETED_HINTS):
+            return "completed"
+        if any(hint in text for hint in _SERIAL_ONGOING_HINTS):
+            return "ongoing"
+    return ""
+
+
+def extract_serial_status(html: str) -> str:
+    """从作品详情页的文字里读取「文章狀態：已完結 / 連載中」。"""
+    soup = _make_soup(html)
+    text = soup.get_text(" ", strip=True)
+    match = _SERIAL_FIELD_RE.search(text)
+    if not match:
+        return ""
+    return normalize_serial_status(match.group(1))
 
 
 def _make_soup(html: str) -> BeautifulSoup:
@@ -710,9 +802,607 @@ def parse_hjwzw_search_results(
     return books
 
 
+def _parse_ixdzs_pagination(
+    soup: BeautifulSoup, url: str
+) -> tuple[int, int, bool]:
+    """读取爱下电子书搜索页的翻页信息，返回 (当前页, 总页数, 是否有下一页)。"""
+    from urllib.parse import parse_qs
+
+    query_page = 1
+    try:
+        raw = (parse_qs(urlsplit(url).query).get("page") or ["1"])[0]
+        query_page = max(1, int(raw))
+    except (TypeError, ValueError):
+        query_page = 1
+
+    current = 1
+    numbers: list[int] = []
+    next_href = ""
+    for anchor in soup.select(".pagei a[href]"):
+        classes = " ".join(anchor.get("class") or [])
+        text = _norm(anchor.get_text(" ", strip=True))
+        if text.isdigit():
+            numbers.append(int(text))
+            if "current" in classes.split():
+                current = int(text)
+        title = _norm(anchor.get("title"))
+        if "下一页" in title or text in ("下一页", "»", "›", ">"):
+            next_href = str(anchor.get("href") or "")
+    if not numbers and current == 1 and query_page > 1:
+        current = query_page
+    elif current == 1 and query_page > 1 and query_page not in numbers:
+        current = query_page
+    total_pages = max(numbers) if numbers else current
+    has_next = current < total_pages or bool(next_href)
+    return current, max(total_pages, current), has_next
+
+
+def parse_ixdzs_search_page(
+    html: str, url: str, *, limit: int = 200
+) -> IxdzsSearchPage:
+    """解析爱下电子书搜索结果页（/bsearch?q=...&page=N）。"""
+    soup = _make_soup(html)
+    books: list[BookLink] = []
+    seen: set[str] = set()
+    for card in soup.select("li.burl"):
+        anchor = card.select_one("h3.bname a[href]") or card.select_one(
+            ".bname a[href]"
+        )
+        if anchor is None:
+            continue
+        target = clean_href(url, str(anchor.get("href")))
+        if not target or site_key(target) != "ixdzs":
+            continue
+        book_id = ixdzs_book_id(target)
+        if not book_id or book_id in seen:
+            continue
+        title = _norm(anchor.get("title")) or _norm(_anchor_title(anchor))
+        if not title:
+            continue
+        intro_tag = card.select_one(".l-p2")
+        intro = _plain_text(intro_tag) if intro_tag is not None else ""
+        if len(intro) > 300:
+            intro = intro[:299] + "…"
+        author = _plain_text(card.select_one(".bauthor"))
+        word_count = _plain_text(card.select_one(".size"))
+        status = _plain_text(card.select_one(".end")) or _plain_text(
+            card.select_one(".lz")
+        )
+        seen.add(book_id)
+        books.append(
+            BookLink(
+                title=title,
+                url=strip_fragment(target),
+                intro=intro,
+                author=_clean_author(author) or author,
+                word_count=word_count,
+                status=status,
+            )
+        )
+        if len(books) >= limit:
+            break
+    page, total_pages, has_next = _parse_ixdzs_pagination(soup, url)
+    return IxdzsSearchPage(
+        books=books,
+        page=page,
+        total_pages=total_pages,
+        has_next=has_next,
+    )
+
+
+def parse_ixdzs_search_results(
+    html: str, url: str, *, limit: int = 200
+) -> list[BookLink]:
+    return parse_ixdzs_search_page(html, url, limit=limit).books
+
+
+def parse_ixdzs_book_page(html: str, url: str) -> IxdzsBookPage:
+    """解析爱下电子书作品页，找出标题、作者、简介和 TXT 下载按钮。"""
+    soup = _make_soup(html)
+    title = extract_book_title(soup)
+    author = extract_author(soup)
+    intro_tag = soup.select_one("#intro") or soup.select_one(".pintro")
+    intro = _plain_text(intro_tag) if intro_tag is not None else ""
+    if len(intro) > 1000:
+        intro = intro[:999] + "…"
+    status = (
+        _plain_text(soup.select_one(".novel .end"))
+        or _plain_text(soup.select_one(".novel .lz"))
+        or _plain_text(soup.select_one(".end"))
+        or _plain_text(soup.select_one(".lz"))
+    )
+    word_count = (
+        _plain_text(soup.select_one(".novel .nsize"))
+        or _plain_text(soup.select_one(".nsize"))
+    )
+    download_url = ""
+    candidates: list[tuple[int, str]] = []
+    for anchor in soup.find_all("a", href=True):
+        text = _norm(anchor.get_text(" ", strip=True)).lower()
+        href = str(anchor.get("href") or "")
+        if not href.lower().split("?")[0].endswith(".zip") and "下载" not in text:
+            continue
+        target = clean_href(url, href)
+        if not target:
+            continue
+        score = 0
+        if href.lower().split("?")[0].endswith(".zip"):
+            score += 2
+        if "txt" in text or "txt" in href.lower():
+            score += 1
+        if "下载" in text:
+            score += 1
+        candidates.append((score, target))
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        download_url = candidates[0][1]
+    return IxdzsBookPage(
+        title=title,
+        author=author,
+        intro=intro,
+        status=status,
+        word_count=word_count,
+        download_url=download_url,
+    )
+
+
+_IXDZS_START_RE = re.compile(r"^\s*-{2,}\s*章节内容开始\s*-{2,}\s*$")
+_IXDZS_POLLUTION_RE = re.compile(r"^内容还在处理中\s*[,，]?\s*请稍后重\s*")
+_IXDZS_VOLUME_RE = re.compile(
+    r"^第[0-9０-９零〇一二三四五六七八九十百千万两]+[卷部篇]"
+)
+_IXDZS_VOLUME_CHAPTER_RE = re.compile(
+    r"^(?P<volume>第\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\s*[卷部篇]"
+    r"[^\n]*?)"
+    r"(?P<chapter>(?:第\s*)?"
+    r"[0-9０-９零〇一二三四五六七八九十百千万两]+\s*[章节回].*)$"
+)
+_IXDZS_CHAPTER_RE = re.compile(
+    r"^第[0-9０-９零〇一二三四五六七八九十百千万两]+[章节回]"
+)
+_IXDZS_SPECIAL_TITLE_RE = re.compile(
+    r"(?:楔子|序章|序言|引子|尾声|后记|番外|终章|终篇|附录|后传|外传|前传|最末篇)"
+)
+_IXDZS_TITLE_END_PUNCTUATION = "。！？!?…，,；;：:、"
+_IXDZS_INLINE_HEADING_RE = re.compile(
+    r"(?P<title>第(?P<num>[0-9０-９零〇一二三四五六七八九十百千万两]+)[章节回]\s*[^\n]{1,30})$"
+)
+_IXDZS_NUMBER_RE = re.compile(
+    r"^第([0-9０-９零〇一二三四五六七八九十百千万两]+)[章节回]"
+)
+_IXDZS_CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_IXDZS_CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_IXDZS_ASCII_DIGITS = str.maketrans(
+    "０１２３４５６７８９", "0123456789"
+)
+
+
+def _ixdzs_number_value(raw: str) -> int | None:
+    value = raw.translate(_IXDZS_ASCII_DIGITS).strip()
+    if not value:
+        return None
+    if value.isdigit():
+        return int(value)
+    total = 0
+    current = 0
+    for char in value:
+        if char in _IXDZS_CN_DIGITS:
+            current = _IXDZS_CN_DIGITS[char]
+        elif char in _IXDZS_CN_UNITS:
+            unit = _IXDZS_CN_UNITS[char]
+            total += (current or 1) * unit
+            current = 0
+        else:
+            return None
+    return total + current
+
+
+def _ixdzs_chapter_number(title: str) -> int | None:
+    match = _IXDZS_NUMBER_RE.match(title)
+    if not match:
+        return None
+    return _ixdzs_number_value(match.group(1))
+
+
+def _ixdzs_split_inline_heading(
+    line: str, expected_number: int
+) -> tuple[str, str, int] | None:
+    """部分 TXT 的章节标题没有换行，直接粘在上一段末尾；按序号识别并切开。"""
+    match = _IXDZS_INLINE_HEADING_RE.search(line)
+    if not match:
+        return None
+    if match.group("title")[-1] in _IXDZS_TITLE_END_PUNCTUATION:
+        return None
+    number = _ixdzs_number_value(match.group("num"))
+    if number is None or number != expected_number:
+        return None
+    before = line[: match.start()].strip()
+    return before, match.group("title").strip(), number
+
+
+def _strip_ixdzs_pollution(text: str) -> str:
+    match = _IXDZS_POLLUTION_RE.match(text)
+    return text[match.end() :].strip() if match else text
+
+
+def _ixdzs_looks_like_heading_candidate(text: str) -> bool:
+    """判断一行（可能带缩进）像不像章节/卷标题，用于「卷下一行必是章」的判断。"""
+    stripped = text.strip()
+    if not stripped or stripped[-1] in _IXDZS_TITLE_END_PUNCTUATION:
+        return False
+    if _IXDZS_VOLUME_RE.match(stripped):
+        return True
+    if _IXDZS_CHAPTER_RE.match(stripped):
+        return len(stripped) <= 60
+    return len(stripped) <= 40 and bool(_IXDZS_SPECIAL_TITLE_RE.search(stripped))
+
+
+def _ixdzs_is_indented_chapter_heading(
+    stripped: str, current_title: str, last_number: int | None
+) -> bool:
+    """带缩进的章节标题：必须是短标题、不带句末标点，且不是重复标题。"""
+    if not _IXDZS_CHAPTER_RE.match(stripped):
+        return False
+    if len(stripped) > 60 or stripped[-1] in _IXDZS_TITLE_END_PUNCTUATION:
+        return False
+    if stripped == current_title:
+        return False
+    number = _ixdzs_chapter_number(stripped)
+    if number is not None and last_number is not None and number == last_number:
+        return False
+    return True
+
+
+def _is_ixdzs_end_line(line: str) -> bool:
+    text = line.strip()
+    if not text:
+        return False
+    if re.fullmatch(r"[=＝|｜\-\s]*已完结[=＝|｜\-\s]*", text):
+        return True
+    if text.startswith("更多电子书请访问"):
+        return True
+    if re.fullmatch(
+        r"[『【\[]?\s*(?:还在)?(?:连载中|已完结|完结)\s*[.。…~～]*\s*[』】\]]?",
+        text,
+    ):
+        return True
+    return False
+
+
+def parse_ixdzs_txt(text: str) -> list[TextChapter]:
+    """把爱下电子书下载的 TXT 拆成「卷 / 章」条目。
+
+    - 前 20 行里找「章节内容开始」分隔线；
+    - 顶头的「第X卷 / 第X部 / 第X篇」是卷标题，卷下面紧跟的一行必然是章；
+    - 章标题可能顶头，也可能带缩进（例如屏蔽词被移除之后）；
+    - 其余带缩进的行是正文；
+    - 遇到顶头的「=已完结=」就停止。
+    """
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    start_index: int | None = None
+    for index, line in enumerate(lines[:20]):
+        if _IXDZS_START_RE.match(line):
+            start_index = index
+            break
+    if start_index is None:
+        for index, line in enumerate(lines):
+            if _IXDZS_START_RE.match(line):
+                start_index = index
+                break
+    if start_index is None:
+        raise ParseError("TXT 中没有找到「章节内容开始」标记，无法拆分章节。")
+
+    chapters: list[TextChapter] = []
+    title = ""
+    paragraphs: list[str] = []
+    last_number: int | None = None
+    expect_chapter = False
+    pending_chapter_title = ""
+
+    def flush() -> None:
+        nonlocal paragraphs
+        if title:
+            body = "\n\n".join(paragraphs).strip()
+            chapters.append(
+                TextChapter(index=len(chapters) + 1, title=title, content=body)
+            )
+        paragraphs = []
+
+    def add_volume(name: str) -> None:
+        nonlocal title, paragraphs, last_number, expect_chapter
+        nonlocal pending_chapter_title
+        flush()
+        title = ""
+        paragraphs = []
+        chapters.append(
+            TextChapter(index=len(chapters) + 1, title=name, content="", kind="volume")
+        )
+        last_number = None
+        expect_chapter = True
+        pending_chapter_title = ""
+
+    items: list[tuple[str, str, bool]] = []
+    for raw in lines[start_index + 1 :]:
+        line = raw.rstrip()
+        if not line.strip():
+            continue
+        items.append((line, line.strip(), not line[:1].isspace()))
+
+    for position, (line, stripped, is_top) in enumerate(items):
+        if _is_ixdzs_end_line(stripped):
+            break
+        next_item = items[position + 1] if position + 1 < len(items) else None
+        next_stripped = next_item[1] if next_item else ""
+
+        if expect_chapter:
+            # 卷下面一行，必然是章（即使标题不是「第X章」这种标准格式）。
+            flush()
+            if pending_chapter_title:
+                # 有些站点的 TXT 把「第X卷 卷名」和「第Y章 章名」写在同一
+                # 行。拆出的章标题已经预置好，卷下面这一行是这一章的第一段
+                # 正文，不能再拿去当章标题。
+                title = pending_chapter_title
+                paragraphs = [stripped]
+                pending_chapter_title = ""
+            else:
+                title = _strip_ixdzs_pollution(stripped)
+                paragraphs = []
+            last_number = _ixdzs_chapter_number(title)
+            expect_chapter = False
+            continue
+
+        if is_top:
+            if _IXDZS_VOLUME_RE.match(stripped):
+                combined = _IXDZS_VOLUME_CHAPTER_RE.match(stripped)
+                if combined is not None:
+                    # 「第九卷灵界百族第一千六百五十三章尸体与真血」这种
+                    # 卷名前缀 + 章标题挤在一行的标题，不是卷标题；拆成
+                    # 卷条目和真正的章标题，后面的第一段正文才不会变成
+                    # 下一章的标题。
+                    add_volume(combined.group("volume").strip())
+                    pending_chapter_title = combined.group("chapter").strip()
+                else:
+                    add_volume(stripped)
+                continue
+            if _IXDZS_CHAPTER_RE.match(stripped):
+                flush()
+                title = stripped
+                paragraphs = []
+                last_number = _ixdzs_chapter_number(title)
+                continue
+            next_heading = _strip_ixdzs_pollution(next_stripped)
+            if (
+                next_item is not None
+                and _ixdzs_looks_like_heading_candidate(next_heading)
+            ):
+                # 上一行不像标准章节，但下一行很像章标题 → 这一行是卷。
+                add_volume(stripped)
+                continue
+            flush()
+            title = stripped
+            paragraphs = []
+            last_number = _ixdzs_chapter_number(title)
+            continue
+
+        if not is_top:
+            polluted = _IXDZS_POLLUTION_RE.match(stripped)
+            cleaned = _strip_ixdzs_pollution(stripped)
+            if polluted and _ixdzs_looks_like_heading_candidate(cleaned):
+                flush()
+                title = cleaned
+                paragraphs = []
+                last_number = _ixdzs_chapter_number(title)
+                continue
+            if _ixdzs_is_indented_chapter_heading(
+                stripped, title, last_number
+            ):
+                flush()
+                title = stripped
+                paragraphs = []
+                last_number = _ixdzs_chapter_number(title)
+                continue
+            if title and stripped == title:
+                # 有些书的章标题会在正文第一行重复一遍，跳过重复行。
+                continue
+            if not title:
+                continue
+            if (
+                next_item is not None
+                and next_item[2] is False
+                and not _ixdzs_looks_like_heading_candidate(
+                    _strip_ixdzs_pollution(next_stripped)
+                )
+            ):
+                inline = _ixdzs_split_inline_heading(
+                    stripped, (last_number or 0) + 1
+                )
+                if inline is not None:
+                    before, new_title, number = inline
+                    if before:
+                        paragraphs.append(before)
+                    flush()
+                    title = new_title
+                    last_number = number
+                    continue
+            paragraphs.append(stripped)
+    flush()
+
+    if not chapters:
+        raise ParseError("TXT 中没有解析出任何章节。")
+    for index, chapter in enumerate(chapters, start=1):
+        chapter.index = index
+    return chapters
+
+
+# ------------------------------------------------------------------ 本地 TXT 上传
+# 用户自己上传的 TXT 格式五花八门：这里只做宽松的「第X章 / 第X卷 / 序章」识别，
+# 找不到章节标题时再按段落分块，保证整本文字都能进入书库。
+_LOCAL_CHAPTER_RE = re.compile(
+    r"^第\s*[0-9０-９零〇一二三四五六七八九十百千万萬两兩]+\s*[章回节節话話]"
+)
+_LOCAL_VOLUME_RE = re.compile(
+    r"^(?:第\s*[0-9０-９零〇一二三四五六七八九十百千万萬两兩]+\s*[卷部篇集]"
+    r"|卷\s*[0-9０-９零〇一二三四五六七八九十百千万萬两兩]+)"
+)
+_LOCAL_SPECIAL_TITLE_RE = re.compile(
+    r"^(?:序章|序言|序幕|楔子|引子|前言|序|后记|後記|尾声|尾聲|终章|終章"
+    r"|番外(?:篇|章)?(?:[0-9０-９一二三四五六七八九十]+)?"
+    r"|外传|外傳|前传|前傳|附录|附錄|作品相关|作品相關)"
+    r"(?:[\s:：、.\-—–·].*)?$"
+)
+_LOCAL_ENGLISH_CHAPTER_RE = re.compile(
+    r"^chapter\s+(?:\d+|[ivxlcdm]+)\b", re.IGNORECASE
+)
+_LOCAL_TITLE_END_PUNCTUATION = "。！？!?…，,；;：:、"
+_LOCAL_HEADING_MAX_LENGTH = 60
+_LOCAL_SPECIAL_TITLE_MAX_LENGTH = 24
+_LOCAL_FALLBACK_CHUNK_SIZE = 4000
+
+
+def _local_heading_kind(stripped: str) -> str | None:
+    """判断一行是不是章节 / 卷标题：返回 "chapter"、"volume" 或 None。"""
+    if not stripped or len(stripped) > _LOCAL_HEADING_MAX_LENGTH:
+        return None
+    if stripped[-1] in _LOCAL_TITLE_END_PUNCTUATION:
+        return None
+    if _LOCAL_VOLUME_RE.match(stripped):
+        return "volume"
+    if _LOCAL_CHAPTER_RE.match(stripped):
+        return "chapter"
+    if (
+        len(stripped) <= _LOCAL_SPECIAL_TITLE_MAX_LENGTH
+        and _LOCAL_SPECIAL_TITLE_RE.match(stripped)
+    ):
+        return "chapter"
+    if _LOCAL_ENGLISH_CHAPTER_RE.match(stripped):
+        return "chapter"
+    return None
+
+
+def _local_chunk_paragraphs(
+    paragraphs: list[str], target_size: int = _LOCAL_FALLBACK_CHUNK_SIZE
+) -> list[list[str]]:
+    """没有章节标题时按段落分块，尽量在段落边界处切开。"""
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    current_size = 0
+    for paragraph in paragraphs:
+        size = len(re.sub(r"\s", "", paragraph))
+        if current and current_size + size > target_size:
+            chunks.append(current)
+            current = []
+            current_size = 0
+        current.append(paragraph)
+        current_size += size
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def parse_uploaded_txt(text: str) -> list[TextChapter]:
+    """把用户上传的整本 TXT 拆成章节。
+
+    - 带「章节内容开始」标记的爱下电子书 TXT 直接复用 ``parse_ixdzs_txt``；
+    - 其余 TXT 按「第X章 / 第X回 / 第X节 / Chapter N / 序章 / 番外」拆章，
+      「第X卷 / 第X部 / 第X篇」作为卷标题；
+    - 章节标题前面的文字（书名页、内容简介等）保留为「前言」章节；
+    - 完全识别不到章节标题时，按段落切成若干「第N部分」，保证正文不会丢。
+    """
+    normalized = (
+        (text or "")
+        .replace("\ufeff", "")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\x00", "")
+    )
+    if not normalized.strip():
+        raise ParseError("TXT 文件中没有可用的正文内容。")
+
+    if any(_IXDZS_START_RE.match(line) for line in normalized.split("\n")):
+        try:
+            return parse_ixdzs_txt(normalized)
+        except ParseError:
+            # 标记存在但内容结构不符合爱下电子书的格式，退回到通用拆章。
+            pass
+
+    entries: list[dict[str, Any]] = []
+    preamble: list[str] = []
+    current: dict[str, Any] | None = None
+    has_chapter = False
+
+    def flush_current() -> None:
+        nonlocal current
+        if current is None:
+            return
+        entries.append(
+            {
+                "title": current["title"],
+                "kind": "chapter",
+                "content": "\n\n".join(current["paragraphs"]).strip(),
+            }
+        )
+        current = None
+
+    for raw in normalized.split("\n"):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        kind = _local_heading_kind(stripped)
+        if kind == "volume":
+            flush_current()
+            entries.append({"title": stripped, "kind": "volume", "content": ""})
+            continue
+        if kind == "chapter":
+            flush_current()
+            current = {"title": stripped, "paragraphs": []}
+            has_chapter = True
+            continue
+        if current is None:
+            preamble.append(stripped)
+        else:
+            current["paragraphs"].append(stripped)
+    flush_current()
+
+    if not has_chapter:
+        chunks = _local_chunk_paragraphs(preamble)
+        if not chunks:
+            raise ParseError("TXT 文件中没有可用的正文内容。")
+        if len(chunks) == 1:
+            return [TextChapter(index=1, title="正文", content="\n\n".join(chunks[0]))]
+        return [
+            TextChapter(
+                index=index,
+                title=f"第{index}部分",
+                content="\n\n".join(chunk),
+            )
+            for index, chunk in enumerate(chunks, start=1)
+        ]
+
+    if preamble:
+        entries.insert(
+            0,
+            {"title": "前言", "kind": "chapter", "content": "\n\n".join(preamble)},
+        )
+    return [
+        TextChapter(
+            index=index,
+            title=entry["title"],
+            content=entry["content"],
+            kind=entry["kind"],
+        )
+        for index, entry in enumerate(entries, start=1)
+    ]
+
+
 def parse_search_results(html: str, url: str, *, limit: int = 200) -> list[BookLink]:
     if site_key(url) == "hjwzw":
         return parse_hjwzw_search_results(html, url, limit=limit)
+    if site_key(url) == "ixdzs":
+        return parse_ixdzs_search_results(html, url, limit=limit)
     return parse_book_list(html, url, limit=limit)
 
 
@@ -727,6 +1417,7 @@ def parse_book_directory(html: str, url: str, *, source_url: str | None = None) 
         directory_url=strip_fragment(url),
         chapters=chapters,
         source_url=source_url or strip_fragment(url),
+        serial_status=extract_serial_status(html),
     )
 
 
@@ -1062,7 +1753,29 @@ def _resolve_hjwzw_directory(fetcher: Any, url: str) -> BookDirectory:
         )
     if not directory.title:
         raise ParseError("未能识别书名，请确认链接指向正确的作品页面。")
+    # 黄金屋中文网的页面没有可靠的连载状态，统一按「未知」处理。
+    directory.serial_status = ""
     return directory
+
+
+def _b111_detail_link(soup: BeautifulSoup, base_url: str) -> str:
+    """从云台书屋目录页的「书名」面包屑里找到作品详情页链接。"""
+    scope = book_scope(base_url)
+    expected_id = scope.rsplit("/", 1)[-1] if scope else ""
+    fallback = ""
+    for anchor in soup.find_all("a", href=True):
+        target = clean_href(base_url, str(anchor.get("href")))
+        if not target or site_key(target) != "b111":
+            continue
+        detail_id = book_detail_id(target)
+        if not detail_id:
+            continue
+        cleaned = strip_fragment(target)
+        if expected_id and detail_id == expected_id:
+            return cleaned
+        if not fallback:
+            fallback = cleaned
+    return fallback
 
 
 def resolve_book_directory(fetcher: Any, url: str, *, max_hops: int = 4) -> BookDirectory:
@@ -1075,6 +1788,7 @@ def resolve_book_directory(fetcher: Any, url: str, *, max_hops: int = 4) -> Book
     seen: set[str] = set()
     carried_title = ""
     carried_author = ""
+    carried_serial_status = ""
 
     for _ in range(max_hops + 1):
         if current in seen:
@@ -1090,6 +1804,9 @@ def resolve_book_directory(fetcher: Any, url: str, *, max_hops: int = 4) -> Book
             carried_title = page_title
         if page_author and not carried_author:
             carried_author = page_author
+        page_serial_status = extract_serial_status(result.text)
+        if page_serial_status and not carried_serial_status:
+            carried_serial_status = page_serial_status
 
         scope = book_scope(final_url)
         if scope:
@@ -1099,6 +1816,20 @@ def resolve_book_directory(fetcher: Any, url: str, *, max_hops: int = 4) -> Book
                 directory.author = directory.author or carried_author
                 if not directory.title:
                     raise ParseError("未能识别书名，请确认链接指向正确的作品页面。")
+                if not directory.serial_status:
+                    directory.serial_status = carried_serial_status
+                if not directory.serial_status and site_key(final_url) == "b111":
+                    # 目录页本身不显示连载状态，按左上角面包屑进入作品详情页读取。
+                    detail_url = _b111_detail_link(soup, final_url)
+                    if detail_url and detail_url not in seen:
+                        try:
+                            detail_page = fetcher.get(detail_url, referer=final_url)
+                        except FetchError:
+                            detail_page = None
+                        if detail_page is not None:
+                            directory.serial_status = extract_serial_status(
+                                detail_page.text
+                            )
                 return directory
 
         next_url = find_reading_link(soup, final_url)

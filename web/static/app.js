@@ -9,12 +9,47 @@
     partial: "部分完成",
     failed: "失败",
   };
+  const SERIAL_STATUS_LABELS = {
+    unknown: "连载状态：未知",
+    ongoing: "连载状态：连载中",
+    completed: "连载状态：已完结",
+  };
+  const SERIAL_STATUS_SHORT_LABELS = {
+    unknown: "未知",
+    ongoing: "连载中",
+    completed: "已完结",
+  };
+  const SERIAL_STATUS_OPTIONS = [
+    {
+      value: "ongoing",
+      label: "连载中",
+      hint: "还在更新，保留「检查更新」按钮",
+    },
+    {
+      value: "completed",
+      label: "已完结",
+      hint: "整本已完结，不再显示「检查更新」按钮",
+    },
+    {
+      value: "unknown",
+      label: "未知",
+      hint: "状态不确定，仍可以检查更新",
+    },
+  ];
+
+  function serialStatusValue(book) {
+    const value = book && book.serial_status;
+    return Object.prototype.hasOwnProperty.call(SERIAL_STATUS_LABELS, value)
+      ? value
+      : "unknown";
+  }
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
   const BROWSE_SELECT_LIMIT = 100;
   const CHAPTER_PAGE_SIZE = 20;
   const CHAPTER_FILE_LIMIT = 2 * 1024 * 1024;
+  const UPLOAD_FILE_LIMIT = 50 * 1024 * 1024;
   const NOTIFICATION_STORAGE_KEY = "ebook-crawler-notifications-v1";
   const NOTIFICATION_LIMIT = 200;
   const NOTIFICATION_TYPES = new Set(["info", "success", "warning", "error"]);
@@ -49,6 +84,7 @@
       book: null,
       chapters: [],
       failedCount: 0,
+      noncompliantCount: 0,
       downloadedCount: 0,
       tab: "failed",
       query: "",
@@ -58,6 +94,7 @@
       error: "",
       successNotice: "",
       editor: null,
+      reader: null,
       requestId: 0,
     };
   }
@@ -90,17 +127,64 @@
     };
   }
 
+  function createEmptySettingsState() {
+    return {
+      tab: "translation",
+      threshold: "1000",
+      thresholdLoaded: false,
+      thresholdLoading: false,
+      thresholdSaving: false,
+      thresholdDirty: false,
+      thresholdError: "",
+      thresholdRequestId: 0,
+      preprocessLoaded: false,
+      preprocessLoading: false,
+      preprocessSaving: false,
+      preprocessError: "",
+      preprocessScripts: [],
+      preprocessSavedScripts: [],
+      preprocessFilters: new Set(["title_level_1", "title_level_2", "content"]),
+      preprocessDrag: null,
+      preprocessRequestId: 0,
+      preprocessSelectedBookIds: new Set(),
+      preprocessCleaning: false,
+      preprocessCleanError: "",
+    };
+  }
+
   function createEmptySearchState() {
     return {
+      site: "",
       query: "",
       books: [],
       loading: false,
+      loadingMore: false,
       loaded: false,
       error: "",
       queued: new Set(),
       downloading: new Set(),
+      page: 1,
+      totalPages: 1,
+      hasNext: false,
       requestId: 0,
     };
+  }
+
+  const SEARCH_SITES = {
+    hjwzw: {
+      name: "黄金屋中文网",
+      placeholder: "输入书名搜索，例如：英雄志",
+      hint: "输入书名搜索，点击搜索结果中的「下载」开始采集",
+    },
+    ixdzs: {
+      name: "爱下电子书",
+      placeholder: "输入书名或作者搜索，例如：凤歌",
+      hint: "输入书名或作者搜索，点击搜索结果中的「下载」下载 TXT 并加入书库",
+    },
+  };
+
+  function isSearchSite(site) {
+    return Object.prototype.hasOwnProperty.call(SEARCH_SITES, site);
   }
 
   const els = {
@@ -121,9 +205,12 @@
     searchModalField: $("#searchModalField"),
     searchModalInput: $("#searchModalInput"),
     searchModalBtn: $("#searchModalBtn"),
+    searchKicker: $("#searchKicker"),
     searchSummary: $("#searchSummary"),
     searchResults: $("#searchResults"),
     searchError: $("#searchError"),
+    searchMoreBtn: $("#searchMoreBtn"),
+    searchMoreLabel: $("#searchMoreLabel"),
     loadingState: $("#loadingState"),
     taskSection: $("#taskSection"),
     taskSummary: $("#taskSummary"),
@@ -134,6 +221,18 @@
     searchInput: $("#searchInput"),
     clearSearchBtn: $("#clearSearchBtn"),
     emptyStartBtn: $("#emptyStartBtn"),
+    emptyUploadBtn: $("#emptyUploadBtn"),
+    uploadBookBtn: $("#uploadBookBtn"),
+    uploadModal: $("#uploadModal"),
+    uploadForm: $("#uploadForm"),
+    uploadFileInput: $("#uploadFileInput"),
+    uploadFileNote: $("#uploadFileNote"),
+    uploadTitleInput: $("#uploadTitleInput"),
+    uploadAuthorInput: $("#uploadAuthorInput"),
+    uploadError: $("#uploadError"),
+    uploadSubmitBtn: $("#uploadSubmitBtn"),
+    uploadSubmitLabel: $("#uploadSubmitLabel"),
+    uploadCancelBtn: $("#uploadCancelBtn"),
     libraryCount: $("#libraryCount"),
     statBooks: $("#statBooks"),
     statBooksNote: $("#statBooksNote"),
@@ -171,8 +270,10 @@
     chaptersModal: $("#chaptersModal"),
     chaptersSummary: $("#chaptersSummary"),
     chapterFailedTab: $("#chapterFailedTab"),
+    chapterNoncompliantTab: $("#chapterNoncompliantTab"),
     chapterDownloadedTab: $("#chapterDownloadedTab"),
     chapterFailedCount: $("#chapterFailedCount"),
+    chapterNoncompliantCount: $("#chapterNoncompliantCount"),
     chapterDownloadedCount: $("#chapterDownloadedCount"),
     chaptersToolbar: $("#chaptersToolbar"),
     chaptersNotice: $("#chaptersNotice"),
@@ -193,8 +294,26 @@
     chapterEditorSaveBtn: $("#chapterEditorSaveBtn"),
     chaptersFootNote: $("#chaptersFootNote"),
     chaptersCloseBtn: $("#chaptersCloseBtn"),
-    keywordTopBtn: $("#keywordTopBtn"),
-    keywordModal: $("#keywordModal"),
+    chapterReader: $("#chapterReader"),
+    chapterReaderKicker: $("#chapterReaderKicker"),
+    chapterReaderVolume: $("#chapterReaderVolume"),
+    chapterReaderVolumeInput: $("#chapterReaderVolumeInput"),
+    chapterReaderTitle: $("#chapterReaderTitle"),
+    chapterReaderTitleInput: $("#chapterReaderTitleInput"),
+    chaptersHeadDivider: $("#chaptersHeadDivider"),
+    chaptersHeadVolumeDivider: $("#chaptersHeadVolumeDivider"),
+    chapterReaderMeta: $("#chapterReaderMeta"),
+    chapterReaderVersionTag: $("#chapterReaderVersionTag"),
+    chapterReaderVersionBtn: $("#chapterReaderVersionBtn"),
+    chapterReaderEditBtn: $("#chapterReaderEditBtn"),
+    chapterReaderSaveBtn: $("#chapterReaderSaveBtn"),
+    chapterReaderUndoBtn: $("#chapterReaderUndoBtn"),
+    chapterReaderNotice: $("#chapterReaderNotice"),
+    chapterReaderError: $("#chapterReaderError"),
+    chapterReaderPane: $("#chapterReaderPane"),
+    chapterReaderPrevBtn: $("#chapterReaderPrevBtn"),
+    chapterReaderNextBtn: $("#chapterReaderNextBtn"),
+    chapterReaderBackBtn: $("#chapterReaderBackBtn"),
     keywordForm: $("#keywordForm"),
     keywordInput: $("#keywordInput"),
     keywordAddBtn: $("#keywordAddBtn"),
@@ -206,8 +325,6 @@
     keywordApplyBtn: $("#keywordApplyBtn"),
     keywordApplyResult: $("#keywordApplyResult"),
     translationEngineSelect: $("#translationEngineSelect"),
-    rateLimitTopBtn: $("#rateLimitTopBtn"),
-    rateLimitModal: $("#rateLimitModal"),
     rateLimitDefaultInput: $("#rateLimitDefaultInput"),
     rateLimitCount: $("#rateLimitCount"),
     rateLimitList: $("#rateLimitList"),
@@ -217,16 +334,69 @@
     rateLimitAddBtn: $("#rateLimitAddBtn"),
     rateLimitError: $("#rateLimitError"),
     rateLimitSaveBtn: $("#rateLimitSaveBtn"),
+    settingsTopBtn: $("#settingsTopBtn"),
+    settingsModal: $("#settingsModal"),
+    chapterThresholdForm: $("#chapterThresholdForm"),
+    chapterThresholdInput: $("#chapterThresholdInput"),
+    chapterThresholdSaveBtn: $("#chapterThresholdSaveBtn"),
+    chapterThresholdError: $("#chapterThresholdError"),
+    preprocessAllList: $("#preprocessAllList"),
+    preprocessOrderList: $("#preprocessOrderList"),
+    preprocessAllEmpty: $("#preprocessAllEmpty"),
+    preprocessOrderEmpty: $("#preprocessOrderEmpty"),
+    preprocessFilterTags: $("#preprocessFilterTags"),
+    preprocessAllCount: $("#preprocessAllCount"),
+    preprocessOrderCount: $("#preprocessOrderCount"),
+    preprocessError: $("#preprocessError"),
+    preprocessStatus: $("#preprocessStatus"),
+    preprocessReloadBtn: $("#preprocessReloadBtn"),
+    preprocessBookList: $("#preprocessBookList"),
+    preprocessBookEmpty: $("#preprocessBookEmpty"),
+    preprocessBookCount: $("#preprocessBookCount"),
+    preprocessSelectAllBooks: $("#preprocessSelectAllBooks"),
+    preprocessCleanBtn: $("#preprocessCleanBtn"),
+    preprocessCleanError: $("#preprocessCleanError"),
+    preprocessCleanHint: $("#preprocessCleanHint"),
+    chapterDeleteModal: $("#chapterDeleteModal"),
+    chapterDeleteIndex: $("#chapterDeleteIndex"),
+    chapterDeleteName: $("#chapterDeleteName"),
+    chapterDeleteError: $("#chapterDeleteError"),
+    chapterDeleteCancelBtn: $("#chapterDeleteCancelBtn"),
+    chapterDeleteConfirmBtn: $("#chapterDeleteConfirmBtn"),
+    chapterDeleteConfirmLabel: $("#chapterDeleteConfirmLabel"),
+    chapterInsertModal: $("#chapterInsertModal"),
+    chapterInsertAnchor: $("#chapterInsertAnchor"),
+    chapterInsertText: $("#chapterInsertText"),
+    chapterInsertError: $("#chapterInsertError"),
+    chapterInsertCancelBtn: $("#chapterInsertCancelBtn"),
+    chapterInsertConfirmBtn: $("#chapterInsertConfirmBtn"),
+    chapterInsertConfirmLabel: $("#chapterInsertConfirmLabel"),
     confirmModal: $("#confirmModal"),
     confirmBookTitle: $("#confirmBookTitle"),
     confirmError: $("#confirmError"),
     confirmCancelBtn: $("#confirmCancelBtn"),
     confirmDeleteBtn: $("#confirmDeleteBtn"),
     stopTaskModal: $("#stopTaskModal"),
+    stopTaskTitle: $("#stopTaskTitle"),
     stopTaskDetail: $("#stopTaskDetail"),
     stopTaskError: $("#stopTaskError"),
     stopTaskCancelBtn: $("#stopTaskCancelBtn"),
     stopTaskConfirmBtn: $("#stopTaskConfirmBtn"),
+    switchEngineModal: $("#switchEngineModal"),
+    switchEngineDesc: $("#switchEngineDesc"),
+    switchEngineList: $("#switchEngineList"),
+    switchEngineError: $("#switchEngineError"),
+    bookInfoModal: $("#bookInfoModal"),
+    bookInfoTitle: $("#bookInfoTitle"),
+    bookInfoAuthor: $("#bookInfoAuthor"),
+    bookInfoSource: $("#bookInfoSource"),
+    bookInfoCrawledAt: $("#bookInfoCrawledAt"),
+    bookInfoChapters: $("#bookInfoChapters"),
+    serialStatusModal: $("#serialStatusModal"),
+    serialStatusTitle: $("#serialStatusTitle"),
+    serialStatusDesc: $("#serialStatusDesc"),
+    serialStatusOptions: $("#serialStatusOptions"),
+    serialStatusError: $("#serialStatusError"),
     notificationTopBtn: $("#notificationTopBtn"),
     notificationBadge: $("#notificationBadge"),
     notificationModal: $("#notificationModal"),
@@ -260,6 +430,10 @@
     chapters: createEmptyChaptersState(),
     keywords: createEmptyKeywordState(),
     rateLimits: null,
+    settings: createEmptySettingsState(),
+    chapterDelete: null,
+    chapterInsert: null,
+    upload: null,
     translation: {
       defaultProvider: "baidu",
       providers: [],
@@ -268,9 +442,10 @@
     },
     confirm: null,
     stopTask: null,
+    switchEngine: null,
+    serialStatus: null,
     taskBusy: new Set(),
     actionBusy: new Set(),
-    lastFocused: null,
   };
 
   // ------------------------------------------------------------------ 工具
@@ -293,6 +468,162 @@
         default: return character;
       }
     });
+  }
+
+  // ------------------------------------------------------------------ 局部更新
+  // 轮询刷新时不能把整段列表用 innerHTML 重写：旧节点被换掉后，浏览器里
+  // 正在框选的文字会立刻取消，悬浮中的卡片也会重新播放过渡动画。这里
+  // 复用原来的节点，只同步真正变化的属性，文本则用 replaceData 做最小
+  // 改动，选区中未变化的文字（以及按钮焦点）都会保留。
+  const patchedElementHtml = new WeakMap();
+
+  function updateTextNode(node, value) {
+    const current = node.nodeValue || "";
+    const next = value == null ? "" : String(value);
+    if (current === next) return;
+    let start = 0;
+    const shared = Math.min(current.length, next.length);
+    while (start < shared && current.charCodeAt(start) === next.charCodeAt(start)) start += 1;
+    let oldEnd = current.length;
+    let newEnd = next.length;
+    while (
+      oldEnd > start &&
+      newEnd > start &&
+      current.charCodeAt(oldEnd - 1) === next.charCodeAt(newEnd - 1)
+    ) {
+      oldEnd -= 1;
+      newEnd -= 1;
+    }
+    node.replaceData(start, oldEnd - start, next.slice(start, newEnd));
+  }
+
+  function setElementText(element, value) {
+    if (!element) return;
+    const text = value == null ? "" : String(value);
+    if (element.textContent === text) return;
+    if (element.childNodes.length === 1 && element.firstChild.nodeType === 3) {
+      updateTextNode(element.firstChild, text);
+    } else {
+      element.textContent = text;
+    }
+  }
+
+  function canMorphNode(current, next) {
+    if (current.nodeType !== next.nodeType) return false;
+    if (current.nodeType === 3) return true;
+    if (current.nodeType !== 1) return current.nodeName === next.nodeName;
+    if (current.nodeName !== next.nodeName) return false;
+    const currentAction = current.dataset.taskAction || current.dataset.action || "";
+    const nextAction = next.dataset.taskAction || next.dataset.action || "";
+    if (currentAction || nextAction) return currentAction === nextAction;
+    return (current.getAttribute("class") || "") === (next.getAttribute("class") || "");
+  }
+
+  function syncElementAttributes(current, next) {
+    for (let index = current.attributes.length - 1; index >= 0; index -= 1) {
+      const name = current.attributes[index].name;
+      if (!next.hasAttribute(name)) current.removeAttribute(name);
+    }
+    for (const attribute of Array.from(next.attributes)) {
+      if (current.getAttribute(attribute.name) !== attribute.value) {
+        current.setAttribute(attribute.name, attribute.value);
+      }
+    }
+  }
+
+  function morphNode(current, next) {
+    if (current.nodeType === 3) {
+      updateTextNode(current, next.nodeValue);
+      return current;
+    }
+    if (current.nodeType !== 1 || current.nodeName !== next.nodeName) return next;
+    syncElementAttributes(current, next);
+    morphChildren(current, next);
+    return current;
+  }
+
+  function morphChildren(currentParent, nextParent) {
+    let cursor = currentParent.firstChild;
+    for (const nextChild of Array.from(nextParent.childNodes)) {
+      let match = null;
+      for (let candidate = cursor; candidate; candidate = candidate.nextSibling) {
+        if (canMorphNode(candidate, nextChild)) {
+          match = candidate;
+          break;
+        }
+      }
+      if (!match) {
+        currentParent.insertBefore(nextChild, cursor);
+        continue;
+      }
+      if (match !== cursor) currentParent.insertBefore(match, cursor);
+      morphNode(match, nextChild);
+      cursor = match.nextSibling;
+    }
+    while (cursor) {
+      const following = cursor.nextSibling;
+      currentParent.removeChild(cursor);
+      cursor = following;
+    }
+  }
+
+  function createElementFromHtml(html) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const element = template.content.firstElementChild;
+    if (element) patchedElementHtml.set(element, html);
+    return element;
+  }
+
+  function patchElementHtml(element, html) {
+    if (!element) return null;
+    if (patchedElementHtml.get(element) === html) return element;
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const next = template.content.firstElementChild;
+    if (!next) return element;
+    if (element.nodeName !== next.nodeName) {
+      element.replaceWith(next);
+      patchedElementHtml.set(next, html);
+      return next;
+    }
+    morphNode(element, next);
+    patchedElementHtml.set(element, html);
+    return element;
+  }
+
+  function captureSelection() {
+    const selection = window.getSelection ? window.getSelection() : null;
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+    return {
+      anchorNode: selection.anchorNode,
+      anchorOffset: selection.anchorOffset,
+      focusNode: selection.focusNode,
+      focusOffset: selection.focusOffset,
+    };
+  }
+
+  function selectionNodeLength(node) {
+    if (!node) return 0;
+    return node.nodeType === 3 ? node.nodeValue.length : node.childNodes.length;
+  }
+
+  function restoreSelection(snapshot) {
+    if (!snapshot) return;
+    const selection = window.getSelection ? window.getSelection() : null;
+    if (!selection || (selection.rangeCount > 0 && !selection.isCollapsed)) return;
+    const { anchorNode, focusNode } = snapshot;
+    if (!anchorNode || !focusNode || !anchorNode.isConnected || !focusNode.isConnected) return;
+    try {
+      selection.setBaseAndExtent(
+        anchorNode,
+        Math.min(snapshot.anchorOffset, selectionNodeLength(anchorNode)),
+        focusNode,
+        Math.min(snapshot.focusOffset, selectionNodeLength(focusNode))
+      );
+    } catch (error) {
+      // 选区在节点被移除后不再可恢复，保持浏览器默认行为即可。
+    }
   }
 
   function safeHttpUrl(value) {
@@ -352,6 +683,38 @@
     const month = String(date.getMonth() + 1).padStart(2, "0");
     const day = String(date.getDate()).padStart(2, "0");
     return `${year}-${month}-${day}`;
+  }
+
+  function formatDateTime(value) {
+    if (!value) return "—";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "—";
+    const pad = (number) => String(number).padStart(2, "0");
+    return (
+      `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+      ` ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+    );
+  }
+
+  function formatEtaLabel(seconds) {
+    if (seconds === null || seconds === undefined) return "";
+    const total = Number(seconds);
+    if (!Number.isFinite(total) || total < 0) return "";
+    if (total < 60) return "预计剩余不到 1 分钟";
+    const minutes = Math.round(total / 60);
+    if (minutes < 60) return `预计剩余 ${minutes} 分钟`;
+    const hours = Math.floor(minutes / 60);
+    const restMinutes = minutes % 60;
+    if (hours < 24) {
+      return restMinutes
+        ? `预计剩余 ${hours} 小时 ${restMinutes} 分钟`
+        : `预计剩余 ${hours} 小时`;
+    }
+    const days = Math.floor(hours / 24);
+    const restHours = hours % 24;
+    return restHours
+      ? `预计剩余 ${days} 天 ${restHours} 小时`
+      : `预计剩余 ${days} 天`;
   }
 
   function percent(value, digits = 0) {
@@ -647,6 +1010,7 @@
     state.tasks = nextTasks;
     state.stats = data.stats || {};
     if (data.translation) applyTranslationSettings(data.translation);
+    if (data.chapter_settings) applyChapterSettings(data.chapter_settings);
     state.loaded = true;
     state.snapshot = new Map(
       nextBooks.map((book) => [
@@ -663,9 +1027,24 @@
     state.noticeIds = new Set(failedNotices.map((task) => task.id));
 
     els.loadingState.hidden = true;
-    renderStats();
-    renderTasks();
-    renderBooks();
+    const selection = captureSelection();
+    try {
+      renderStats();
+      renderTasks();
+      renderBooks();
+      if (
+        state.settings &&
+        els.settingsModal &&
+        !els.settingsModal.hidden &&
+        state.settings.tab === "preprocess"
+      ) {
+        renderPreprocessBookList();
+      }
+    } finally {
+      // 选中的整段文字被更新时浏览器可能把选区折叠；只要原节点还在，
+      // 就把它放回原来的位置，仍在框选时不要把选区弄丢。
+      restoreSelection(selection);
+    }
     if (!firstLoad) notifyUpdates(events, newNoticeToasts);
   }
 
@@ -701,6 +1080,36 @@
     }
   }
 
+  function translationProviderLabel(providerId) {
+    if (!providerId) return "";
+    const providers =
+      (state.translation && state.translation.providers) || [];
+    const found = providers.find((provider) => provider.id === providerId);
+    if (found) return found.label;
+    if (els.translationEngineSelect) {
+      const option = Array.from(els.translationEngineSelect.options).find(
+        (item) => item.value === providerId
+      );
+      if (option) return option.textContent;
+    }
+    return String(providerId);
+  }
+
+  function bookSimplifiedProvider(book) {
+    if (!book) return "";
+    return (
+      book.simplified_provider ||
+      (state.translation && state.translation.defaultProvider) ||
+      ""
+    );
+  }
+
+  function otherTranslationProviders(providerId) {
+    const providers =
+      (state.translation && state.translation.providers) || [];
+    return providers.filter((provider) => provider.id !== providerId);
+  }
+
   async function changeTranslationProvider() {
     const translation = state.translation;
     const select = els.translationEngineSelect;
@@ -727,6 +1136,7 @@
       });
       translation.saving = false;
       applyTranslationSettings(data);
+      renderBooks();
       showToast(
         `之后所有「转为简体」会优先使用${labelText}，失败时自动切换其他接口。`,
         { type: "success", title: "默认翻译已切换" }
@@ -742,6 +1152,689 @@
         timeout: 6500,
       });
     }
+  }
+
+  // ------------------------------------------------------------------ 设置弹窗
+  const SETTINGS_TABS = new Set([
+    "translation",
+    "rate",
+    "keywords",
+    "chapter",
+    "preprocess",
+  ]);
+
+  function applyChapterSettings(data, { force = false } = {}) {
+    const settings = state.settings;
+    if (!settings || !data) return;
+    const value = Number(data.noncompliant_word_threshold);
+    if (!Number.isInteger(value) || value <= 0) return;
+    settings.threshold = String(value);
+    settings.thresholdLoaded = true;
+    if (
+      (force || !settings.thresholdDirty) &&
+      els.chapterThresholdInput &&
+      document.activeElement !== els.chapterThresholdInput
+    ) {
+      els.chapterThresholdInput.value = settings.threshold;
+    }
+  }
+
+  function renderChapterSettingsState() {
+    const settings = state.settings;
+    if (!settings) return;
+    const busy = settings.thresholdLoading || settings.thresholdSaving;
+    els.chapterThresholdInput.disabled = busy;
+    els.chapterThresholdSaveBtn.disabled = busy || !settings.thresholdLoaded;
+    els.chapterThresholdSaveBtn.textContent = settings.thresholdSaving
+      ? "保存中…"
+      : "保存";
+    showModalError(els.chapterThresholdError, settings.thresholdError || "");
+  }
+
+  async function loadChapterSettings() {
+    const settings = state.settings;
+    if (!settings) return;
+    const token = ++settings.thresholdRequestId;
+    settings.thresholdLoading = true;
+    renderChapterSettingsState();
+    try {
+      const data = await requestJson("/api/chapter-settings");
+      if (state.settings !== settings || token !== settings.thresholdRequestId) return;
+      settings.thresholdLoading = false;
+      settings.thresholdDirty = false;
+      applyChapterSettings(data, { force: true });
+      els.chapterThresholdInput.value = settings.threshold;
+      renderChapterSettingsState();
+    } catch (error) {
+      if (state.settings !== settings || token !== settings.thresholdRequestId) return;
+      settings.thresholdLoading = false;
+      settings.thresholdError =
+        error.message || "加载不合规章节设置失败，请稍后重试。";
+      renderChapterSettingsState();
+    }
+  }
+
+  function handleChapterThresholdInput() {
+    const settings = state.settings;
+    if (!settings) return;
+    settings.threshold = els.chapterThresholdInput.value;
+    settings.thresholdDirty = true;
+    if (settings.thresholdError) {
+      settings.thresholdError = "";
+      showModalError(els.chapterThresholdError, "");
+    }
+  }
+
+  async function submitChapterThreshold(event) {
+    event.preventDefault();
+    const settings = state.settings;
+    if (!settings || settings.thresholdLoading || settings.thresholdSaving) return;
+    const text = els.chapterThresholdInput.value.trim();
+    const value = Number(text);
+    if (!/^[0-9]+$/.test(text) || !Number.isSafeInteger(value) || value <= 0) {
+      settings.thresholdError = "请输入一个正整数。";
+      renderChapterSettingsState();
+      els.chapterThresholdInput.focus();
+      return;
+    }
+    settings.thresholdSaving = true;
+    settings.thresholdError = "";
+    renderChapterSettingsState();
+    try {
+      const data = await requestJson("/api/chapter-settings", {
+        method: "POST",
+        body: JSON.stringify({ noncompliant_word_threshold: value }),
+      });
+      if (state.settings !== settings) return;
+      settings.thresholdSaving = false;
+      settings.thresholdDirty = false;
+      applyChapterSettings(data, { force: true });
+      els.chapterThresholdInput.value = settings.threshold;
+      renderChapterSettingsState();
+      showToast(
+        `字数少于 ${formatNumber(settings.threshold)} 字的已下载章节会归为不合规章节。`,
+        { type: "success", title: "不合规章节字数已保存" }
+      );
+    } catch (error) {
+      if (state.settings !== settings) return;
+      settings.thresholdSaving = false;
+      settings.thresholdError =
+        error.message || "保存不合规章节字数失败，请稍后重试。";
+      renderChapterSettingsState();
+    }
+  }
+
+  // ------------------------------------------------------------------ 预处理脚本
+  const PREPROCESS_FIELD_LABELS = {
+    title_level_1: "卷",
+    title_level_2: "章",
+    content: "正文",
+  };
+
+  function applyPreprocessSettings(data) {
+    const settings = state.settings;
+    if (!settings || !data) return;
+    settings.preprocessLoaded = true;
+    settings.preprocessScripts = Array.isArray(data.scripts)
+      ? data.scripts.map((item) => ({
+          name: String(item.name || ""),
+          description: String(item.description || ""),
+          target: item.target || "",
+          targets: Array.isArray(item.targets) ? item.targets.map((value) => String(value)) : [],
+          legacy: Boolean(item.legacy),
+          enabled: Boolean(item.enabled),
+          usage_count: Number(item.usage_count || 0),
+          last_used_at: String(item.last_used_at || ""),
+          error: item.error ? String(item.error) : "",
+        }))
+      : [];
+    settings.preprocessSavedScripts = settings.preprocessScripts.map((item) => ({ ...item }));
+  }
+
+  function preprocessSignature(scripts) {
+    return (scripts || [])
+      .map((item) => `${item.name}:${item.enabled ? 1 : 0}`)
+      .join("|");
+  }
+
+  function preprocessScriptHasValidTargets(script) {
+    const targets = Array.isArray(script.targets) ? script.targets : [];
+    return targets.some(
+      (value) =>
+        value === "title_level_1" ||
+        value === "title_level_2" ||
+        value === "content"
+    );
+  }
+
+  function preprocessScriptMatchesFilters(script) {
+    const settings = state.settings;
+    const active = settings && settings.preprocessFilters;
+    if (!active || active.size === 0) return true;
+    const targets = Array.isArray(script.targets) ? script.targets : [];
+    if (targets.length === 0) return true;
+    return targets.some((value) => active.has(value));
+  }
+
+  function preprocessSortByUsage(a, b) {
+    const at = a.last_used_at || "";
+    const bt = b.last_used_at || "";
+    if (at !== bt) return at < bt ? 1 : -1;
+    if ((a.usage_count || 0) !== (b.usage_count || 0)) {
+      return (b.usage_count || 0) - (a.usage_count || 0);
+    }
+    return a.name.localeCompare(b.name);
+  }
+
+  function preprocessScriptHeadHtml(script) {
+    const labels = PREPROCESS_FIELD_LABELS;
+    const targets = Array.isArray(script.targets) ? script.targets : [];
+    const targetText = targets.length
+      ? `清洗字段：${targets.map((value) => labels[value] || value).join("、")}${script.legacy ? "（旧的字符串协议）" : ""}`
+      : "";
+    return `<code class="preprocess-name">${escapeHtml(script.name)}</code>${
+      targetText ? `<p class="preprocess-target">${escapeHtml(targetText)}</p>` : ""
+    }`;
+  }
+
+  function preprocessScriptDocHtml(script) {
+    return script.error
+      ? `脚本错误：${escapeHtml(script.error)}`
+      : escapeHtml(script.description || "这个脚本没有填写说明。");
+  }
+
+  function preprocessPoolItemHtml(script, busy) {
+    const picked = Boolean(script.enabled);
+    const action = picked
+      ? `<button type="button" class="preprocess-pick-btn is-selected" data-preprocess-remove aria-label="移除 ${escapeHtml(script.name)}" title="从右侧执行顺序里移除"${busy ? " disabled" : ""}>−</button>`
+      : `<button type="button" class="preprocess-pick-btn" data-preprocess-add aria-label="添加 ${escapeHtml(script.name)}" title="添加到右侧执行顺序"${busy ? " disabled" : ""}>+</button>`;
+    return `
+      <div class="preprocess-item preprocess-pool-item${picked ? " is-picked" : ""}${script.error ? " has-error" : ""}" data-preprocess-name="${escapeHtml(script.name)}" role="listitem">
+        <div class="preprocess-copy">
+          ${preprocessScriptHeadHtml(script)}
+          <p class="preprocess-doc">${preprocessScriptDocHtml(script)}</p>
+        </div>
+        ${action}
+      </div>`;
+  }
+
+  function preprocessOrderItemHtml(script, busy, index) {
+    return `
+      <div class="preprocess-item preprocess-order-item${script.error ? " has-error" : ""}" data-preprocess-name="${escapeHtml(script.name)}" role="listitem" draggable="${busy ? "false" : "true"}">
+        <span class="preprocess-handle" aria-hidden="true" title="拖动调整执行顺序">⋮⋮</span>
+        <span class="preprocess-order-index" aria-hidden="true">${index + 1}</span>
+        <div class="preprocess-copy">
+          ${preprocessScriptHeadHtml(script)}
+          <p class="preprocess-doc">${preprocessScriptDocHtml(script)}</p>
+        </div>
+        <button type="button" class="preprocess-pick-btn is-selected" data-preprocess-remove aria-label="移除 ${escapeHtml(script.name)}" title="从执行顺序里移除"${busy ? " disabled" : ""}>−</button>
+      </div>`;
+  }
+
+  function renderPreprocessState() {
+    const settings = state.settings;
+    if (!settings) return;
+    const scripts = settings.preprocessScripts || [];
+    const busy = settings.preprocessLoading || settings.preprocessSaving;
+    const enabledCount = scripts.filter((item) => item.enabled).length;
+    els.preprocessReloadBtn.disabled = busy;
+    els.preprocessReloadBtn.textContent = settings.preprocessLoading
+      ? "读取中…"
+      : "重新读取脚本";
+    $$("[data-preprocess-filter]", els.preprocessFilterTags).forEach((button) => {
+      const field = button.dataset.preprocessFilter;
+      const active = !settings.preprocessFilters || settings.preprocessFilters.has(field);
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    showModalError(els.preprocessError, settings.preprocessError || "");
+    els.preprocessAllCount.textContent = `${formatNumber(scripts.length)} 个`;
+    els.preprocessOrderCount.textContent = `${formatNumber(enabledCount)} 个已选`;
+    let status = "";
+    if (settings.preprocessLoading) {
+      status = "正在读取 deal_e_book/ 目录下的脚本…";
+    } else if (settings.preprocessSaving) {
+      status = "正在保存…";
+    } else if (settings.preprocessLoaded) {
+      status = `已选择 ${enabledCount} / ${scripts.length} 个脚本；右侧从上到下就是执行顺序`;
+    }
+    els.preprocessStatus.textContent = status;
+    renderPreprocessBookState();
+  }
+
+  function renderPreprocessList() {
+    const settings = state.settings;
+    if (!settings) return;
+    const scripts = settings.preprocessScripts || [];
+    const busy = settings.preprocessLoading || settings.preprocessSaving;
+    const visible = scripts
+      .filter(preprocessScriptMatchesFilters)
+      .slice()
+      .sort(preprocessSortByUsage);
+    els.preprocessAllList.innerHTML = visible
+      .map((script) => preprocessPoolItemHtml(script, busy))
+      .join("");
+    els.preprocessAllEmpty.hidden = busy || visible.length > 0;
+    const ordered = scripts.filter((item) => item.enabled);
+    els.preprocessOrderList.innerHTML = ordered
+      .map((script, index) => preprocessOrderItemHtml(script, busy, index))
+      .join("");
+    els.preprocessOrderEmpty.hidden = busy || ordered.length > 0;
+    renderPreprocessState();
+  }
+
+  async function loadPreprocessScripts({ announce = false } = {}) {
+    const settings = state.settings;
+    if (!settings) return;
+    const token = ++settings.preprocessRequestId;
+    settings.preprocessLoading = true;
+    settings.preprocessError = "";
+    renderPreprocessList();
+    try {
+      const data = await requestJson("/api/preprocess-settings");
+      if (state.settings !== settings || token !== settings.preprocessRequestId) return;
+      settings.preprocessLoading = false;
+      settings.preprocessSaving = false;
+      applyPreprocessSettings(data);
+      renderPreprocessList();
+      if (announce) {
+        showToast(`已重新读取 ${settings.preprocessScripts.length} 个预处理脚本。`, {
+          type: "success",
+          title: "脚本已刷新",
+        });
+      }
+    } catch (error) {
+      if (state.settings !== settings || token !== settings.preprocessRequestId) return;
+      settings.preprocessLoading = false;
+      settings.preprocessError =
+        error.status === 404
+          ? "后台服务还没有加载预处理脚本接口，请重启服务后刷新页面。"
+          : error.message || "读取预处理脚本失败，请稍后重试。";
+      renderPreprocessList();
+    }
+  }
+
+  async function savePreprocessSettings() {
+    const settings = state.settings;
+    if (!settings || settings.preprocessSaving) return;
+    const payload = settings.preprocessScripts.map((item) => ({
+      name: item.name,
+      enabled: Boolean(item.enabled),
+    }));
+    settings.preprocessSaving = true;
+    settings.preprocessError = "";
+    renderPreprocessList();
+    try {
+      const data = await requestJson("/api/preprocess-settings", {
+        method: "POST",
+        body: JSON.stringify({ scripts: payload }),
+      });
+      if (state.settings !== settings) return;
+      settings.preprocessSaving = false;
+      applyPreprocessSettings(data);
+      renderPreprocessList();
+    } catch (error) {
+      if (state.settings !== settings) return;
+      settings.preprocessSaving = false;
+      settings.preprocessError =
+        error.message || "保存预处理脚本设置失败，请稍后重试。";
+      settings.preprocessScripts = settings.preprocessSavedScripts.map((item) => ({
+        ...item,
+      }));
+      renderPreprocessList();
+      showToast(settings.preprocessError, {
+        type: "error",
+        title: "保存失败",
+        timeout: 6500,
+      });
+    }
+  }
+
+  function handlePreprocessToggle(event) {
+    const button = event.target.closest(
+      "button[data-preprocess-add], button[data-preprocess-remove]"
+    );
+    if (!button) return;
+    const settings = state.settings;
+    if (!settings || settings.preprocessSaving || settings.preprocessLoading) return;
+    const item = button.closest("[data-preprocess-name]");
+    if (!item) return;
+    const script = settings.preprocessScripts.find(
+      (entry) => entry.name === item.dataset.preprocessName
+    );
+    if (!script) return;
+    const add = button.hasAttribute("data-preprocess-add");
+    if (add === Boolean(script.enabled)) return;
+    if (add) {
+      script.enabled = true;
+      // 新添加的脚本放到右侧执行顺序的最后面。
+      const scripts = settings.preprocessScripts;
+      scripts.splice(scripts.indexOf(script), 1);
+      let insertAt = 0;
+      scripts.forEach((entry, index) => {
+        if (entry.enabled) insertAt = index + 1;
+      });
+      scripts.splice(insertAt, 0, script);
+    } else {
+      script.enabled = false;
+    }
+    renderPreprocessList();
+    savePreprocessSettings();
+  }
+
+  function handlePreprocessFilterChange(event) {
+    const button = event.target.closest("[data-preprocess-filter]");
+    if (!button) return;
+    const settings = state.settings;
+    if (!settings) return;
+    if (!settings.preprocessFilters) {
+      settings.preprocessFilters = new Set(Object.keys(PREPROCESS_FIELD_LABELS));
+    }
+    const field = button.dataset.preprocessFilter;
+    if (settings.preprocessFilters.has(field)) {
+      settings.preprocessFilters.delete(field);
+    } else {
+      settings.preprocessFilters.add(field);
+    }
+    renderPreprocessList();
+  }
+
+  function handlePreprocessDragStart(event) {
+    const settings = state.settings;
+    const item = event.target.closest(".preprocess-order-item");
+    if (!settings || !item || settings.preprocessSaving || settings.preprocessLoading) return;
+    settings.preprocessDrag = item.dataset.preprocessName;
+    item.classList.add("is-dragging");
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", item.dataset.preprocessName);
+    }
+  }
+
+  function handlePreprocessDragOver(event) {
+    const settings = state.settings;
+    const dragging = $(".preprocess-order-item.is-dragging", els.settingsModal);
+    if (!settings || !dragging || settings.preprocessSaving) return;
+    const list = event.target.closest(".preprocess-list");
+    if (!list || list !== els.preprocessOrderList || dragging.parentElement !== list) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    const target = event.target.closest(".preprocess-order-item");
+    if (!target || target === dragging) return;
+    const rect = target.getBoundingClientRect();
+    if (event.clientY > rect.top + rect.height / 2) target.after(dragging);
+    else target.before(dragging);
+  }
+
+  function handlePreprocessDrop(event) {
+    if (state.settings && state.settings.preprocessDrag) event.preventDefault();
+  }
+
+  function handlePreprocessDragEnd(event) {
+    const settings = state.settings;
+    const item = event.target.closest(".preprocess-order-item");
+    if (item) item.classList.remove("is-dragging");
+    if (!settings || !settings.preprocessDrag) return;
+    settings.preprocessDrag = null;
+    const names = $$(".preprocess-order-item", els.preprocessOrderList).map(
+      (node) => node.dataset.preprocessName
+    );
+    const byName = new Map(
+      settings.preprocessScripts.map((entry) => [entry.name, entry])
+    );
+    const enabledInOrder = names
+      .map((name) => byName.get(name))
+      .filter((entry) => entry && entry.enabled);
+    let enabledIndex = 0;
+    const reordered = settings.preprocessScripts.map((entry) =>
+      entry.enabled ? enabledInOrder[enabledIndex++] : entry
+    );
+    if (preprocessSignature(reordered) === preprocessSignature(settings.preprocessScripts)) {
+      return;
+    }
+    settings.preprocessScripts = reordered;
+    savePreprocessSettings();
+  }
+
+  function renderPreprocessBookList() {
+    const settings = state.settings;
+    if (!settings) return;
+    const books = state.books || [];
+    const known = new Set(books.map((book) => String(book.id)));
+    Array.from(settings.preprocessSelectedBookIds).forEach((id) => {
+      if (!known.has(id)) settings.preprocessSelectedBookIds.delete(id);
+    });
+    const busy = settings.preprocessCleaning;
+    els.preprocessBookList.innerHTML = books
+      .map((book) => {
+        const id = String(book.id);
+        const selected = settings.preprocessSelectedBookIds.has(id);
+        return `
+          <label class="preprocess-book-item">
+            <input type="checkbox" data-preprocess-book="${escapeHtml(id)}"${selected ? " checked" : ""}${busy ? " disabled" : ""}>
+            <span class="preprocess-book-title">${escapeHtml(book.title || "未命名书籍")}</span>
+            <span class="preprocess-book-meta">${formatNumber(book.crawled_chapters || 0)} / ${formatNumber(book.total_chapters || 0)} 章</span>
+          </label>`;
+      })
+      .join("");
+    renderPreprocessBookState();
+  }
+
+  function renderPreprocessBookState() {
+    const settings = state.settings;
+    if (!settings) return;
+    const books = state.books || [];
+    const selectedIds = settings.preprocessSelectedBookIds;
+    const selectedCount = books.filter((book) =>
+      selectedIds.has(String(book.id))
+    ).length;
+    const enabledCount = (settings.preprocessScripts || []).filter(
+      (script) => script.enabled && preprocessScriptHasValidTargets(script)
+    ).length;
+    const busy =
+      settings.preprocessLoading ||
+      settings.preprocessSaving ||
+      settings.preprocessCleaning;
+    els.preprocessBookCount.textContent = books.length
+      ? `已选 ${selectedCount} / ${books.length} 本`
+      : "";
+    els.preprocessBookEmpty.hidden = books.length > 0;
+    els.preprocessCleanBtn.disabled =
+      busy || selectedCount === 0 || enabledCount === 0;
+    els.preprocessCleanBtn.textContent = settings.preprocessCleaning
+      ? "正在清洗…"
+      : "清洗所选电子书";
+    els.preprocessSelectAllBooks.disabled = busy || books.length === 0;
+    els.preprocessSelectAllBooks.checked =
+      books.length > 0 && selectedCount === books.length;
+    els.preprocessSelectAllBooks.indeterminate =
+      selectedCount > 0 && selectedCount < books.length;
+    if (!enabledCount) {
+      els.preprocessCleanHint.textContent = "请先在上方勾选至少一个预处理脚本";
+    } else if (!selectedCount) {
+      els.preprocessCleanHint.textContent = `将使用已勾选的 ${enabledCount} 个脚本`;
+    } else {
+      els.preprocessCleanHint.textContent = `将使用 ${enabledCount} 个已勾选脚本清洗 ${selectedCount} 本书`;
+    }
+    showModalError(els.preprocessCleanError, settings.preprocessCleanError || "");
+    $$("input[data-preprocess-book]", els.preprocessBookList).forEach((input) => {
+      input.disabled = busy;
+    });
+  }
+
+  function handlePreprocessBookChange(event) {
+    const checkbox = event.target.closest("input[data-preprocess-book]");
+    if (!checkbox) return;
+    const settings = state.settings;
+    if (!settings || settings.preprocessCleaning) return;
+    if (checkbox.checked) {
+      settings.preprocessSelectedBookIds.add(checkbox.dataset.preprocessBook);
+    } else {
+      settings.preprocessSelectedBookIds.delete(checkbox.dataset.preprocessBook);
+    }
+    settings.preprocessCleanError = "";
+    renderPreprocessBookState();
+  }
+
+  function handlePreprocessSelectAllChange() {
+    const settings = state.settings;
+    if (!settings || settings.preprocessCleaning) return;
+    const selectAll = els.preprocessSelectAllBooks.checked;
+    settings.preprocessSelectedBookIds = new Set(
+      selectAll ? (state.books || []).map((book) => String(book.id)) : []
+    );
+    settings.preprocessCleanError = "";
+    renderPreprocessBookList();
+  }
+
+  async function submitPreprocessClean() {
+    const settings = state.settings;
+    if (!settings || settings.preprocessCleaning) return;
+    const bookIds = (state.books || [])
+      .filter((book) => settings.preprocessSelectedBookIds.has(String(book.id)))
+      .map((book) => String(book.id));
+    if (bookIds.length === 0) {
+      settings.preprocessCleanError = "请先勾选要清洗的电子书。";
+      renderPreprocessBookState();
+      return;
+    }
+    const enabledCount = (settings.preprocessScripts || []).filter(
+      (script) => script.enabled && preprocessScriptHasValidTargets(script)
+    ).length;
+    if (enabledCount === 0) {
+      settings.preprocessCleanError =
+        "请先在设置中勾选至少一个预处理脚本。";
+      renderPreprocessBookState();
+      return;
+    }
+    settings.preprocessCleaning = true;
+    settings.preprocessCleanError = "";
+    renderPreprocessBookState();
+    try {
+      const data = await requestJson("/api/preprocess/clean", {
+        method: "POST",
+        body: JSON.stringify({ book_ids: bookIds }),
+      });
+      settings.preprocessCleaning = false;
+      const results = Array.isArray(data.results) ? data.results : [];
+      const errors = Array.isArray(data.errors) ? data.errors : [];
+      let requeuedCount = 0;
+      for (const item of results) {
+        const skippedCount = Array.isArray(item.skipped_scripts)
+          ? item.skipped_scripts.length
+          : 0;
+        const skippedText =
+          skippedCount > 0
+            ? `，跳过 ${formatNumber(skippedCount)} 个已是最新的脚本`
+            : "";
+        let simplifiedText = "";
+        if (item.simplified_requeued) {
+          requeuedCount += 1;
+          simplifiedText = "，已自动重新开始生成简体版";
+        } else if (item.simplified_invalidated) {
+          simplifiedText = "，旧简体版已失效，需要重新点击「转为简体」";
+        }
+        addNotification(
+          `预处理清洗任务已清洗《${item.title || "未命名书籍"}》，共修改 ${formatNumber(item.changed_lines || 0)} 行文本${skippedText}${simplifiedText}。`,
+          { type: "success", title: "预处理清洗完成" }
+        );
+      }
+      for (const item of errors) {
+        addNotification(
+          `预处理清洗任务清洗《${item.title || "未命名书籍"}》失败：${item.error || "未知错误"}`,
+          { type: "error", title: "预处理清洗失败" }
+        );
+      }
+      if (results.length > 0) {
+        const total = results.reduce(
+          (sum, item) => sum + Number(item.changed_lines || 0),
+          0
+        );
+        showToast(
+          `预处理清洗任务完成：清洗 ${formatNumber(results.length)} 本书，共修改 ${formatNumber(total)} 行文本。${
+            requeuedCount > 0
+              ? `已自动重新开始生成 ${formatNumber(requeuedCount)} 本书的简体版。`
+              : ""
+          }`,
+          {
+            type: errors.length ? "warning" : "success",
+            title: "预处理清洗完成",
+            record: false,
+          }
+        );
+      } else if (errors.length > 0) {
+        showToast(`预处理清洗失败：${errors[0].error || "未知错误"}`, {
+          type: "error",
+          title: "预处理清洗失败",
+          record: false,
+        });
+      }
+      await refreshDashboard();
+      renderPreprocessBookList();
+      renderPreprocessState();
+    } catch (error) {
+      settings.preprocessCleaning = false;
+      settings.preprocessCleanError =
+        error.message || "预处理清洗失败，请稍后重试。";
+      renderPreprocessBookState();
+      showToast(settings.preprocessCleanError, {
+        type: "error",
+        title: "预处理清洗失败",
+        timeout: 6500,
+      });
+    }
+  }
+
+  function renderSettingsModal() {
+    const settings = state.settings;
+    if (!settings) return;
+    $$("[data-settings-tab]", els.settingsModal).forEach((button) => {
+      const active = button.dataset.settingsTab === settings.tab;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    $$("[data-settings-panel]", els.settingsModal).forEach((panel) => {
+      panel.hidden = panel.dataset.settingsPanel !== settings.tab;
+    });
+  }
+
+  function setSettingsTab(tab) {
+    if (!SETTINGS_TABS.has(tab)) return;
+    const settings = state.settings;
+    if (!settings || settings.tab === tab) return;
+    settings.tab = tab;
+    renderSettingsModal();
+    if (tab === "preprocess") renderPreprocessBookList();
+  }
+
+  function openSettingsModal(tab = "translation") {
+    if (!els.settingsModal.hidden) return;
+    const settings = state.settings;
+    settings.tab = SETTINGS_TABS.has(tab) ? tab : "translation";
+    settings.thresholdDirty = false;
+    settings.thresholdError = "";
+    state.keywords = createEmptyKeywordState();
+    state.rateLimits = createEmptyRateLimitState();
+    els.keywordInput.value = "";
+    els.rateLimitDefaultInput.value = state.rateLimits.defaultSeconds;
+    els.rateLimitDomainInput.value = "";
+    els.rateLimitAddSeconds.value = "";
+    showModalError(els.keywordError, "");
+    showModalError(els.rateLimitError, "");
+    showModalError(els.chapterThresholdError, "");
+    settings.preprocessError = "";
+    settings.preprocessCleanError = "";
+    els.chapterThresholdInput.value = settings.threshold;
+    renderSettingsModal();
+    renderKeywordModal();
+    setRateLimitBusy();
+    renderChapterSettingsState();
+    renderPreprocessBookList();
+    openModal(els.settingsModal, $(".settings-nav-item.is-active", els.settingsModal));
+    loadKeywords();
+    loadRateLimits();
+    loadChapterSettings();
+    loadPreprocessScripts();
   }
 
   function detectBookEvents(previous, books) {
@@ -783,7 +1876,7 @@
           events.push({
             type: "success",
             title: "简体版已完成",
-            message: `《${book.title}》的简体 TXT 已生成，可以下载了。`,
+            message: `《${book.title}》的简体版已生成，可以下载了。`,
           });
         } else if (book.simplified_status === "failed") {
           events.push({
@@ -800,9 +1893,10 @@
   function notifyUpdates(events, notices) {
     const toasts = [];
     for (const task of notices) {
+      const title = taskBookTitle(task);
       toasts.push({
         type: "error",
-        title: "任务未完成",
+        title: title ? `《${title}》任务未完成` : "任务未完成",
         message: task.error || task.message || "任务执行失败。",
       });
     }
@@ -879,20 +1973,53 @@
     const completed = Number(stats.completed || 0);
     const processing = Number(stats.processing || 0);
 
-    els.statBooks.textContent = formatNumber(bookCount);
-    els.statChapters.textContent = formatNumber(stats.chapters || 0);
-    els.statWords.textContent = formatWordCount(stats.words || 0);
-    els.statSimplified.textContent = formatNumber(stats.simplified || 0);
+    setElementText(els.statBooks, formatNumber(bookCount));
+    setElementText(els.statChapters, formatNumber(stats.chapters || 0));
+    setElementText(els.statWords, formatWordCount(stats.words || 0));
+    setElementText(els.statSimplified, formatNumber(stats.simplified || 0));
     if (processing > 0) {
-      els.statBooksNote.textContent = `${completed} 本已完成 · ${processing} 本进行中`;
+      setElementText(els.statBooksNote, `${completed} 本已完成 · ${processing} 本进行中`);
     } else if (bookCount > 0) {
-      els.statBooksNote.textContent = `${completed} 本已完成`;
+      setElementText(els.statBooksNote, `${completed} 本已完成`);
     } else {
-      els.statBooksNote.textContent = "等待第一本书";
+      setElementText(els.statBooksNote, "等待第一本书");
     }
   }
 
   // ------------------------------------------------------------------ 任务动态
+  function taskBookTitle(task) {
+    if (!task) return "";
+    if (task.book_title) return String(task.book_title);
+    if (!task.book_id) return "";
+    const book = state.books.find((item) => item.id === task.book_id);
+    return book && book.title ? String(book.title) : "";
+  }
+
+  function taskContextLabel(task) {
+    const title = taskBookTitle(task);
+    if (title) return `《${title}》`;
+    const sourceUrl = safeHttpUrl(task && task.source_url);
+    if (!sourceUrl) return "";
+    try {
+      return new URL(sourceUrl).hostname;
+    } catch (error) {
+      return "";
+    }
+  }
+
+  function taskDisplayName(task) {
+    const title = taskBookTitle(task);
+    if (title) return `《${title}》`;
+    const kindLabel =
+      task && task.kind === "convert"
+        ? "简体转换任务"
+        : task && task.kind === "crawl"
+          ? "爬取任务"
+          : "任务";
+    const context = taskContextLabel(task);
+    return context ? `${kindLabel}（${context}）` : kindLabel;
+  }
+
   function taskCounts() {
     let running = 0;
     let paused = 0;
@@ -928,14 +2055,22 @@
         : queued
           ? "排队中"
           : "进行中";
+    const etaLabel =
+      task.kind === "crawl" && task.status === "running"
+        ? formatEtaLabel(task.eta_seconds)
+        : "";
+    const contextLabel = taskContextLabel(task);
+    const kindHtml = contextLabel
+      ? `${escapeHtml(kindLabel)}<span class="task-context">${escapeHtml(contextLabel)}</span>`
+      : escapeHtml(kindLabel);
 
     if (failed) {
       return `
-        <article class="task-card is-failed">
+        <article class="task-card is-failed" data-task-id="${escapeHtml(task.id)}">
           <span class="task-state-icon">${stateIcon}</span>
           <div class="task-main">
             <div class="task-topline">
-              <span class="task-kind">${kindLabel}</span>
+              <span class="task-kind">${kindHtml}</span>
               <span class="task-status-chip">${statusChip}</span>
             </div>
             ${task.source_url ? `<p class="task-message">${escapeHtml(task.source_url)}</p>` : ""}
@@ -969,8 +2104,9 @@
         <span class="task-state-icon">${stateIcon}</span>
         <div class="task-main">
           <div class="task-topline">
-            <span class="task-kind">${kindLabel}</span>
+            <span class="task-kind">${kindHtml}</span>
             <span class="task-status-chip">${statusChip}</span>
+            ${etaLabel ? `<span class="task-eta" title="根据最近 10 章的平均耗时估算">${escapeHtml(etaLabel)}</span>` : ""}
           </div>
           <p class="task-message">${escapeHtml(task.message || "准备中…")}</p>
           <div class="task-progress">
@@ -985,26 +2121,61 @@
     `;
   }
 
+  function syncTaskList(tasks) {
+    const list = els.taskList;
+    const cards = new Map();
+    for (const card of Array.from(list.children)) {
+      const id = card.getAttribute("data-task-id");
+      if (id) cards.set(id, card);
+    }
+    const wanted = new Set(tasks.map((task) => String(task.id)));
+    for (const [id, card] of cards) {
+      if (!wanted.has(id)) {
+        card.remove();
+        cards.delete(id);
+      }
+    }
+    let cursor = list.firstElementChild;
+    for (const task of tasks) {
+      const id = String(task.id);
+      const existing = cards.get(id);
+      const card = existing
+        ? patchElementHtml(existing, taskCardHtml(task))
+        : createElementFromHtml(taskCardHtml(task));
+      if (!card) continue;
+      if (card !== cursor) list.insertBefore(card, cursor);
+      else cursor = cursor.nextElementSibling;
+    }
+    while (cursor) {
+      const following = cursor.nextElementSibling;
+      cursor.remove();
+      cursor = following;
+    }
+  }
+
   function renderTasks() {
     const counts = taskCounts();
     const hasTasks = state.tasks.length > 0;
-    els.taskSection.hidden = !hasTasks;
+    if (els.taskSection.hidden === hasTasks) els.taskSection.hidden = !hasTasks;
     if (counts.running > 0) {
-      els.taskSummary.textContent = `${counts.running} 个任务进行中${
-        counts.paused > 0 ? ` · ${counts.paused} 个已暂停` : ""
-      }`;
+      setElementText(
+        els.taskSummary,
+        `${counts.running} 个任务进行中${
+          counts.paused > 0 ? ` · ${counts.paused} 个已暂停` : ""
+        }`
+      );
     } else if (counts.paused > 0) {
-      els.taskSummary.textContent = `${counts.paused} 个任务已暂停`;
+      setElementText(els.taskSummary, `${counts.paused} 个任务已暂停`);
     } else {
-      els.taskSummary.textContent = "最近没有新任务";
+      setElementText(els.taskSummary, "最近没有新任务");
     }
-    els.taskList.innerHTML = state.tasks.map(taskCardHtml).join("");
+    syncTaskList(state.tasks);
     if (counts.open > 0) {
-      els.navTaskCount.textContent = String(counts.open);
-      els.navTaskCount.hidden = false;
+      setElementText(els.navTaskCount, String(counts.open));
+      if (els.navTaskCount.hidden) els.navTaskCount.hidden = false;
     } else {
-      els.navTaskCount.hidden = true;
-      els.navTaskCount.textContent = "";
+      if (!els.navTaskCount.hidden) els.navTaskCount.hidden = true;
+      setElementText(els.navTaskCount, "");
     }
   }
 
@@ -1023,20 +2194,21 @@
         method: "POST",
         body: "{}",
       });
+      const taskName = taskDisplayName(task);
       showToast(
         action === "pause"
-          ? "已请求暂停，当前章节或转换分块处理完后会停下。"
-          : "任务已继续，进度会自动刷新。",
+          ? "当前章节或转换分块处理完后会停下，已爬取的章节不会丢失。"
+          : "进度会自动刷新。",
         {
           type: "success",
-          title: action === "pause" ? "正在暂停" : "已继续",
+          title: action === "pause" ? `${taskName}正在暂停` : `${taskName}已继续`,
         }
       );
       await refreshDashboard();
     } catch (error) {
       showToast(error.message || "任务操作失败，请稍后重试。", {
         type: "error",
-        title: "操作失败",
+        title: `${taskDisplayName(task)}操作失败`,
         timeout: 6500,
       });
     } finally {
@@ -1060,9 +2232,10 @@
 
   function openStopTaskModal(task) {
     state.stopTask = { task, busy: false };
+    els.stopTaskTitle.textContent = `停止${taskDisplayName(task)}`;
     els.stopTaskDetail.textContent =
       task.kind === "convert"
-        ? "停止后本次转换会取消，已转换的部分不会保存，之后可以重新转换。"
+        ? "停止后本次转换会取消，已转换完成的章节会保留，之后点击「重试转换」会从下一章继续。"
         : "停止后不会删除已经爬取的章节，之后可以在书库中点击「继续爬取」补齐。";
     showModalError(els.stopTaskError, "");
     setStopTaskBusy(false);
@@ -1081,7 +2254,16 @@
         body: "{}",
       });
       closeModal("stopTaskModal", true);
-      showToast("任务已停止。", { type: "success", title: "已停止" });
+      const taskName = taskDisplayName(task);
+      showToast(
+        task.kind === "convert"
+          ? "任务已停止，已转换完成的章节会保留，可点击「重试转换」从下一章继续。"
+          : "任务已停止，已爬取的章节会保留。",
+        {
+          type: "success",
+          title: `${taskName}已停止`,
+        }
+      );
       await refreshDashboard();
     } catch (error) {
       setStopTaskBusy(false);
@@ -1089,6 +2271,185 @@
     } finally {
       state.taskBusy.delete(`${task.id}:stop`);
       renderTasks();
+    }
+  }
+
+  // ------------------------------------------------------------------ 书籍信息
+  function openBookInfoModal(book) {
+    els.bookInfoTitle.textContent = `《${book.title || "未命名"}》`;
+    els.bookInfoAuthor.textContent = book.author || "佚名";
+    const sourceUrl = safeHttpUrl(book.source_url || book.directory_url || "");
+    const sourceText = book.source_url || book.directory_url || "";
+    if (book.is_local_upload) {
+      els.bookInfoSource.removeAttribute("href");
+      els.bookInfoSource.textContent = "本地上传的 TXT 文件";
+    } else if (sourceUrl) {
+      els.bookInfoSource.href = sourceUrl;
+      els.bookInfoSource.textContent = sourceText || sourceUrl;
+    } else {
+      els.bookInfoSource.removeAttribute("href");
+      els.bookInfoSource.textContent = sourceText || "—";
+    }
+    const crawledAt =
+      book.last_crawled_at !== undefined
+        ? book.last_crawled_at
+        : book.completed_at || book.updated_at;
+    els.bookInfoCrawledAt.textContent = formatDateTime(crawledAt);
+    const total = Number(book.total_chapters || 0);
+    const crawled = Number(book.crawled_chapters || 0);
+    els.bookInfoChapters.textContent = total > 0 ? `${crawled}/${total}` : `${crawled}`;
+    openModal(els.bookInfoModal, $(".modal-close", els.bookInfoModal));
+  }
+
+  // ------------------------------------------------------------------ 切换翻译引擎
+  function setSwitchEngineBusy(busy, providerId = "") {
+    const current = state.switchEngine;
+    if (!current) return;
+    current.busy = busy;
+    $$(".switch-engine-option", els.switchEngineList).forEach((button) => {
+      button.disabled = busy;
+      const action = $(".switch-engine-option-action", button);
+      if (!action) return;
+      action.textContent =
+        busy && button.dataset.engineProvider === providerId
+          ? "正在提交…"
+          : "使用此引擎转换";
+    });
+    $$("[data-close-modal]", els.switchEngineModal).forEach((button) => {
+      button.disabled = busy;
+    });
+  }
+
+  function openSwitchEngineModal(book) {
+    const conversionProvider = bookSimplifiedProvider(book);
+    const providers = otherTranslationProviders(conversionProvider);
+    if (providers.length === 0) {
+      showToast("当前没有其他可用的翻译引擎。", {
+        type: "error",
+        title: "无法切换翻译引擎",
+      });
+      return;
+    }
+    state.switchEngine = { bookId: book.id, busy: false };
+    els.switchEngineDesc.textContent = book.original_simplified
+      ? `《${book.title}》原文已是简体。请选择另一个可用引擎重新翻译；只会更新这本书，默认翻译设置保持不变。`
+      : `《${book.title}》现有简体版由「${translationProviderLabel(conversionProvider)}」转换。` +
+        "请选择另一个可用引擎重新转换；只会更新这本书，默认翻译设置保持不变。";
+    els.switchEngineList.innerHTML = providers
+      .map(
+        (provider) => `
+          <button type="button" class="switch-engine-option" data-engine-provider="${escapeHtml(provider.id)}">
+            <span class="switch-engine-option-name">${escapeHtml(provider.label)}</span>
+            <span class="switch-engine-option-action">使用此引擎转换</span>
+          </button>`
+      )
+      .join("");
+    showModalError(els.switchEngineError, "");
+    openModal(els.switchEngineModal, $(".switch-engine-option", els.switchEngineList));
+  }
+
+  async function submitSwitchEngine(providerId) {
+    const current = state.switchEngine;
+    if (!current || current.busy) return;
+    const book = state.books.find((item) => item.id === current.bookId);
+    if (!book) return;
+    const provider = otherTranslationProviders(bookSimplifiedProvider(book)).find(
+      (item) => item.id === providerId
+    );
+    if (!provider) return;
+    setSwitchEngineBusy(true, providerId);
+    showModalError(els.switchEngineError, "");
+    try {
+      await requestJson(`/api/books/${encodeURIComponent(book.id)}/simplify`, {
+        method: "POST",
+        body: JSON.stringify({ force: true, provider: providerId }),
+      });
+      closeModal("switchEngineModal", true);
+      showToast(
+        `《${book.title}》将使用${provider.label}重新转换，完成后会更新简体版。`,
+        { type: "success", title: "已切换翻译引擎" }
+      );
+      await refreshDashboard();
+    } catch (error) {
+      setSwitchEngineBusy(false);
+      showModalError(
+        els.switchEngineError,
+        error.message || "切换翻译引擎失败，请稍后重试。"
+      );
+    }
+  }
+
+  // ------------------------------------------------------------------ 连载状态
+  function setSerialStatusBusy(busy) {
+    const current = state.serialStatus;
+    if (!current) return;
+    current.busy = busy;
+    $$(".serial-status-option", els.serialStatusOptions).forEach((button) => {
+      button.disabled = busy;
+    });
+    $$("[data-close-modal]", els.serialStatusModal).forEach((button) => {
+      button.disabled = busy;
+    });
+  }
+
+  function openSerialStatusModal(book) {
+    state.serialStatus = { bookId: book.id, busy: false };
+    const current = serialStatusValue(book);
+    els.serialStatusTitle.textContent = `《${book.title || "未命名"}》`;
+    els.serialStatusDesc.textContent =
+      "点击下面的状态即可修改。修改会保存到书库，刷新页面或重启服务后仍然生效。";
+    els.serialStatusOptions.innerHTML = SERIAL_STATUS_OPTIONS.map(
+      (option) => `
+        <button
+          type="button"
+          class="serial-status-option${option.value === current ? " is-current" : ""}"
+          data-serial-status="${option.value}"
+        >
+          <span class="serial-status-option-name">${escapeHtml(option.label)}</span>
+          <span class="serial-status-option-hint">${escapeHtml(option.hint)}</span>
+          ${option.value === current ? '<span class="serial-status-option-current">当前</span>' : ""}
+        </button>
+      `
+    ).join("");
+    showModalError(els.serialStatusError, "");
+    openModal(
+      els.serialStatusModal,
+      $(".serial-status-option.is-current", els.serialStatusOptions) ||
+        $(".serial-status-option", els.serialStatusOptions)
+    );
+  }
+
+  async function submitSerialStatus(value) {
+    const current = state.serialStatus;
+    if (!current || current.busy) return;
+    const book = state.books.find((item) => item.id === current.bookId);
+    if (!book) return;
+    if (serialStatusValue(book) === value) {
+      closeModal("serialStatusModal", true);
+      return;
+    }
+    setSerialStatusBusy(true);
+    showModalError(els.serialStatusError, "");
+    try {
+      await requestJson(
+        `/api/books/${encodeURIComponent(book.id)}/serial-status`,
+        {
+          method: "POST",
+          body: JSON.stringify({ serial_status: value }),
+        }
+      );
+      closeModal("serialStatusModal", true);
+      showToast(
+        `《${book.title}》的连载状态已修改为「${SERIAL_STATUS_SHORT_LABELS[value] || value}」。`,
+        { type: "success", title: "连载状态已保存" }
+      );
+      await refreshDashboard();
+    } catch (error) {
+      setSerialStatusBusy(false);
+      showModalError(
+        els.serialStatusError,
+        error.message || "保存连载状态失败，请稍后重试。"
+      );
     }
   }
 
@@ -1183,6 +2544,13 @@
     if (book.simplified_status === "done" && book.has_simplified) {
       flags.push(`<span class="badge-flag">简体版</span>`);
     }
+    const serialStatus = serialStatusValue(book);
+    const localUpload = Boolean(book.is_local_upload);
+    if (!localUpload) {
+      flags.push(
+        `<button type="button" class="badge-flag serial-status-tag is-${serialStatus}" data-action="serial-status" title="点击修改连载状态">${escapeHtml(SERIAL_STATUS_LABELS[serialStatus])}</button>`
+      );
+    }
 
     const chapterLabel =
       total > 0
@@ -1221,7 +2589,10 @@
     }
 
     const actions = [];
-    if (crawled > 0) {
+    actions.push(
+      `<button type="button" class="btn btn-secondary btn-sm" data-action="view" title="查看书籍信息">${icon("eye")}<span>查看</span></button>`
+    );
+    if (crawled > 0 && !book.original_simplified) {
       const busy = actionBusy("download-original");
       actions.push(
         `<button type="button" class="btn btn-secondary btn-sm" data-action="download-original" ${busy ? "disabled" : ""}>${busy ? icon("loader", "spin") : icon("download")}${busy ? "准备下载…" : "下载原文"}</button>`
@@ -1244,9 +2615,19 @@
       actions.push(
         `<button type="button" class="btn btn-primary btn-sm" data-action="download-simplified" ${busy ? "disabled" : ""}>${busy ? icon("loader", "spin") : icon("download")}${busy ? "准备下载…" : "下载简体"}</button>`
       );
-      actions.push(
-        `<button type="button" class="link-action" data-action="reconvert" ${reconverting || crawlBusy ? "disabled" : ""}>${reconverting ? "正在提交…" : "重新转换"}</button>`
-      );
+      const conversionProvider = bookSimplifiedProvider(book);
+      const defaultProvider = state.translation.defaultProvider || "";
+      if (conversionProvider === defaultProvider) {
+        const providerLabel =
+          translationProviderLabel(conversionProvider) || "当前默认翻译";
+        actions.push(
+          `<button type="button" class="btn btn-secondary btn-sm" data-action="switch-engine" ${crawlBusy ? "disabled" : ""} title="当前简体版由${escapeHtml(providerLabel)}转换，点击选择其他引擎重新转换">${icon("refresh")}切换为其他引擎翻译</button>`
+        );
+      } else {
+        actions.push(
+          `<button type="button" class="link-action" data-action="reconvert" ${reconverting || crawlBusy ? "disabled" : ""}>${reconverting ? "正在提交…" : "重新转换"}</button>`
+        );
+      }
     } else if (book.simplified_status === "done" && !book.has_simplified) {
       const busy = actionBusy("reconvert");
       actions.push(
@@ -1275,7 +2656,13 @@
       );
     }
 
-    if ((status === "completed" || status === "partial" || status === "failed") && total > 0 && !activeTaskBusy) {
+    if (
+      (status === "completed" || status === "partial" || status === "failed") &&
+      total > 0 &&
+      !activeTaskBusy &&
+      !localUpload &&
+      !(status === "completed" && serialStatus === "completed")
+    ) {
       const updateCheck = status === "completed";
       const busy = actionBusy("resume");
       actions.push(
@@ -1305,6 +2692,8 @@
     `;
   }
 
+  // 轮询刷新时不能整段重写书库：替换掉正在 :hover 的 .book-card 会让
+  // transform 过渡从头播放，鼠标停在卡片上时就会规律地“跳”一下。
   function renderBooks() {
     if (!state.loaded) return;
     const allBooks = state.books;
@@ -1313,9 +2702,12 @@
       ? allBooks.filter((book) => `${book.title || ""} ${book.author || ""}`.toLowerCase().includes(query))
       : allBooks;
 
-    els.libraryCount.textContent = query
-      ? `${formatNumber(filtered.length)} / ${formatNumber(allBooks.length)} 本`
-      : `${formatNumber(allBooks.length)} 本`;
+    setElementText(
+      els.libraryCount,
+      query
+        ? `${formatNumber(filtered.length)} / ${formatNumber(allBooks.length)} 本`
+        : `${formatNumber(allBooks.length)} 本`
+    );
 
     if (allBooks.length === 0) {
       els.bookList.innerHTML = "";
@@ -1331,7 +2723,25 @@
     }
     els.emptyState.hidden = true;
     els.noResults.hidden = true;
-    els.bookList.innerHTML = filtered.map(bookCardHtml).join("");
+    const cards = filtered.map(bookCardHtml);
+    const existing = Array.from(els.bookList.children);
+    const canPatch =
+      existing.length === cards.length &&
+      existing.every(
+        (card, index) =>
+          card.classList.contains("book-card") &&
+          card.dataset.id === String(filtered[index].id)
+      );
+    if (!canPatch) {
+      els.bookList.innerHTML = cards.join("");
+      Array.from(els.bookList.children).forEach((card, index) => {
+        patchedElementHtml.set(card, cards[index]);
+      });
+      return;
+    }
+    existing.forEach((card, index) => {
+      patchElementHtml(card, cards[index]);
+    });
   }
 
   // ------------------------------------------------------------------ 采集
@@ -1344,24 +2754,24 @@
   }
 
   function setActiveSite(site, { focus = false } = {}) {
-    const nextSite = site === "hjwzw" ? "hjwzw" : "b111";
+    const nextSite = isSearchSite(site) || site === "b111" ? site : "b111";
     state.activeSite = nextSite;
     $$(".site-option", els.sitePicker).forEach((button) => {
       const active = button.dataset.site === nextSite;
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-pressed", active ? "true" : "false");
     });
-    const isHjwzw = nextSite === "hjwzw";
-    els.urlPanel.hidden = isHjwzw;
-    els.searchPanel.hidden = !isHjwzw;
-    els.quickLinks.hidden = isHjwzw;
-    els.urlHint.textContent = isHjwzw
-      ? "输入书名搜索，点击搜索结果中的「下载」开始采集"
-      : "支持作品详情页和章节目录页";
+    const searchSite = isSearchSite(nextSite);
+    const copy = searchSite ? SEARCH_SITES[nextSite] : null;
+    els.urlPanel.hidden = searchSite;
+    els.searchPanel.hidden = !searchSite;
+    els.quickLinks.hidden = searchSite;
+    els.urlHint.textContent = copy ? copy.hint : "支持作品详情页和章节目录页";
+    if (copy) els.bookSearchInput.placeholder = copy.placeholder;
     els.urlField.classList.remove("is-error");
     els.bookSearchField.classList.remove("is-error");
     if (focus) {
-      (isHjwzw ? els.bookSearchInput : els.urlInput).focus();
+      (searchSite ? els.bookSearchInput : els.urlInput).focus();
     }
   }
 
@@ -1389,8 +2799,9 @@
     }
     setSiteSearchBusy(true);
     try {
+      const site = state.activeSite;
       const data = await requestJson(
-        `/api/search?site=hjwzw&q=${encodeURIComponent(query)}`
+        `/api/search?site=${encodeURIComponent(site)}&q=${encodeURIComponent(query)}`
       );
       openSearchModal(data);
     } catch (error) {
@@ -1406,7 +2817,7 @@
   }
 
   async function handleCrawlFormSubmit(event) {
-    if (state.activeSite === "hjwzw") {
+    if (isSearchSite(state.activeSite)) {
       await handleSiteSearchSubmit(event);
       return;
     }
@@ -1475,8 +2886,15 @@
   }
 
   // ------------------------------------------------------------------ 弹窗通用
+  const modalFocusReturn = new WeakMap();
+
+  function topVisibleModal() {
+    const visible = $$(".modal-backdrop:not([hidden])");
+    return visible.length ? visible[visible.length - 1] : null;
+  }
+
   function openModal(modalElement, focusTarget = null) {
-    state.lastFocused = document.activeElement;
+    modalFocusReturn.set(modalElement, document.activeElement);
     modalElement.hidden = false;
     document.body.classList.add("modal-open");
     window.requestAnimationFrame(() => {
@@ -1496,6 +2914,7 @@
       if (modalId === "browseModal" && state.browse && state.browse.submitting) return;
       if (modalId === "chaptersModal" && state.chapters) {
         if (state.chapters.editor && state.chapters.editor.submitting) return;
+        if (state.chapters.reader && state.chapters.reader.saving) return;
         if (
           state.chapters.editor &&
           chapterEditorIsDirty() &&
@@ -1503,15 +2922,27 @@
         ) {
           return;
         }
+        if (
+          state.chapters.reader &&
+          state.chapters.reader.editing &&
+          chapterReaderEditIsDirty(state.chapters.reader) &&
+          !window.confirm("当前修改尚未保存，关闭后将被丢弃。确定关闭吗？")
+        ) {
+          return;
+        }
       }
-      if (modalId === "keywordModal" && state.keywords) {
-        if (state.keywords.busy || state.keywords.applying) return;
+      if (modalId === "settingsModal") {
+        if (state.keywords && (state.keywords.busy || state.keywords.applying)) return;
+        if (state.rateLimits && state.rateLimits.saving) return;
+        if (state.settings && state.settings.thresholdSaving) return;
       }
-      if (modalId === "rateLimitModal" && state.rateLimits) {
-        if (state.rateLimits.saving) return;
-      }
+      if (modalId === "chapterDeleteModal" && state.chapterDelete && state.chapterDelete.busy) return;
+      if (modalId === "chapterInsertModal" && state.chapterInsert && state.chapterInsert.busy) return;
       if (modalId === "confirmModal" && state.confirm && state.confirm.busy) return;
       if (modalId === "stopTaskModal" && state.stopTask && state.stopTask.busy) return;
+      if (modalId === "switchEngineModal" && state.switchEngine && state.switchEngine.busy) return;
+      if (modalId === "serialStatusModal" && state.serialStatus && state.serialStatus.busy) return;
+      if (modalId === "uploadModal" && state.upload && state.upload.submitting) return;
     }
     modal.hidden = true;
     if (modalId === "rankingModal") state.ranking = null;
@@ -1529,36 +2960,58 @@
       state.chapters.requestId += 1;
       state.chapters = createEmptyChaptersState();
     }
-    if (modalId === "keywordModal") {
+    if (modalId === "serialStatusModal") state.serialStatus = null;
+    if (modalId === "settingsModal") {
       state.keywords.requestId += 1;
       state.keywords = createEmptyKeywordState();
       els.keywordInput.value = "";
       showModalError(els.keywordError, "");
-    }
-    if (modalId === "rateLimitModal") {
+      if (state.rateLimits) state.rateLimits.requestId += 1;
       state.rateLimits = null;
       showModalError(els.rateLimitError, "");
+      state.settings.thresholdRequestId += 1;
+      state.settings.thresholdLoading = false;
+      state.settings.thresholdSaving = false;
+      state.settings.thresholdDirty = false;
+      state.settings.thresholdError = "";
+      state.settings.tab = "translation";
+      showModalError(els.chapterThresholdError, "");
+    }
+    if (modalId === "chapterDeleteModal") state.chapterDelete = null;
+    if (modalId === "chapterInsertModal") state.chapterInsert = null;
+    if (modalId === "uploadModal") {
+      state.upload = null;
+      els.uploadForm.reset();
+      els.uploadFileInput.value = "";
+      showModalError(els.uploadError, "");
     }
     if (modalId === "confirmModal") state.confirm = null;
     if (modalId === "stopTaskModal") state.stopTask = null;
+    if (modalId === "switchEngineModal") state.switchEngine = null;
     if (!document.querySelector(".modal-backdrop:not([hidden])")) {
       document.body.classList.remove("modal-open");
     }
-    const previous = state.lastFocused;
-    state.lastFocused = null;
+    const previous = modalFocusReturn.get(modal);
+    modalFocusReturn.delete(modal);
     if (previous && typeof previous.focus === "function" && document.contains(previous)) {
       previous.focus();
     }
   }
 
   function handleGlobalKeydown(event) {
-    const modal = document.querySelector(".modal-backdrop:not([hidden])");
+    const modal = topVisibleModal();
     if (!modal) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      if (modal.id === "chaptersModal" && state.chapters && state.chapters.editor) {
-        closeChapterEditor();
-        return;
+      if (modal.id === "chaptersModal" && state.chapters) {
+        if (state.chapters.editor) {
+          closeChapterEditor();
+          return;
+        }
+        if (state.chapters.reader) {
+          closeChapterReader();
+          return;
+        }
       }
       closeModal(modal.id);
       return;
@@ -1700,8 +3153,41 @@
       : `${icon("search")}<span>搜索</span>`;
   }
 
+  function updateSearchSummary() {
+    const search = state.search;
+    if (!search) return;
+    if (search.loading) {
+      els.searchSummary.textContent = "正在搜索…";
+      return;
+    }
+    if (!search.loaded) {
+      els.searchSummary.textContent = "输入书名搜索后，这里会列出搜索结果。";
+      return;
+    }
+    if (!search.books.length) {
+      els.searchSummary.textContent = "没有找到匹配的小说，请换一个关键词。";
+      return;
+    }
+    const totalPages = Math.max(1, Number(search.totalPages) || 1);
+    els.searchSummary.textContent = `第 ${search.page} / ${totalPages} 页 · 已加载 ${search.books.length} 本小说`;
+  }
+
+  function updateSearchMoreButton() {
+    const search = state.search;
+    const show = Boolean(search && search.loaded && search.hasNext);
+    els.searchMoreBtn.hidden = !show;
+    els.searchMoreBtn.disabled = Boolean(search && search.loadingMore);
+    if (!show) return;
+    const nextPage = (Number(search.page) || 1) + 1;
+    els.searchMoreLabel.textContent = search.loadingMore
+      ? "加载中…"
+      : `多加载 1 页（第 ${nextPage} 页）`;
+    els.searchMoreBtn.title = `继续加载第 ${nextPage} 页搜索结果`;
+  }
+
   function renderSearchResults() {
     if (!state.search) return;
+    updateSearchMoreButton();
     const { books, loading, loaded, queued, downloading } = state.search;
     if (loading) {
       els.searchResults.innerHTML = `<div class="search-empty">${icon("loader", "spin")} 正在搜索…</div>`;
@@ -1727,11 +3213,17 @@
           buttonIcon = icon("loader", "spin");
           buttonLabel = "下载中…";
         }
+        const metaParts = [];
+        if (book.author) metaParts.push(`<span>作者：${escapeHtml(book.author)}</span>`);
+        if (book.word_count) metaParts.push(`<span>${escapeHtml(book.word_count)}</span>`);
+        if (book.status) metaParts.push(`<span class="search-row-status">${escapeHtml(book.status)}</span>`);
+        const metaHtml = metaParts.length ? `<p class="search-row-meta">${metaParts.join("")}</p>` : "";
         return `
           <article class="search-row" role="listitem">
             <span class="rank-index">${String(index + 1).padStart(2, "0")}</span>
             <div class="search-row-main">
               <h3 class="search-row-title">${escapeHtml(book.title || "未命名")}</h3>
+              ${metaHtml}
               ${book.intro ? `<p class="search-row-intro">${escapeHtml(book.intro)}</p>` : ""}
             </div>
             <button type="button" class="btn btn-primary btn-sm search-download-btn" data-search-download="${escapeHtml(url)}" ${
@@ -1745,22 +3237,29 @@
 
   function openSearchModal(data) {
     const books = Array.isArray(data.books) ? data.books : [];
+    const site = SEARCH_SITES[data.site]
+      ? data.site
+      : isSearchSite(state.activeSite)
+        ? state.activeSite
+        : "hjwzw";
     const requestId = (state.search ? state.search.requestId : 0) + 1;
     state.search = {
       ...createEmptySearchState(),
+      site,
       query: data.query || "",
       books,
       loaded: true,
+      page: Number(data.page) || 1,
+      totalPages: Number(data.total_pages) || 1,
+      hasNext: Boolean(data.has_next),
       requestId,
     };
     els.searchModalInput.value = data.query || "";
-    els.searchSummary.textContent =
-      data.message ||
-      (books.length
-        ? `找到 ${books.length} 本小说，请点击「下载」开始采集。`
-        : "没有找到匹配的小说，请换一个关键词。");
+    els.searchModalInput.placeholder = SEARCH_SITES[site].placeholder;
+    els.searchKicker.textContent = SEARCH_SITES[site].name;
     showModalError(els.searchError, "");
     setSearchModalBusy(false);
+    updateSearchSummary();
     renderSearchResults();
     openModal(els.searchModal, els.searchModalInput);
   }
@@ -1776,30 +3275,83 @@
       return;
     }
     const searchState = state.search;
+    const site = searchState.site || state.activeSite || "hjwzw";
     const requestId = ++searchState.requestId;
     showModalError(els.searchError, "");
     setSearchModalBusy(true);
+    updateSearchSummary();
     renderSearchResults();
     try {
       const data = await requestJson(
-        `/api/search?site=hjwzw&q=${encodeURIComponent(query)}`
+        `/api/search?site=${encodeURIComponent(site)}&q=${encodeURIComponent(query)}&page=1`
       );
       if (state.search !== searchState || requestId !== searchState.requestId) return;
       searchState.query = data.query || query;
       searchState.books = Array.isArray(data.books) ? data.books : [];
+      searchState.page = Number(data.page) || 1;
+      searchState.totalPages = Number(data.total_pages) || 1;
+      searchState.hasNext = Boolean(data.has_next);
       searchState.loaded = true;
-      els.searchSummary.textContent =
-        data.message || `找到 ${searchState.books.length} 本小说。`;
+      updateSearchSummary();
     } catch (error) {
       if (state.search !== searchState || requestId !== searchState.requestId) return;
       searchState.books = [];
+      searchState.page = 1;
+      searchState.totalPages = 1;
+      searchState.hasNext = false;
       searchState.loaded = true;
-      els.searchSummary.textContent = "搜索失败";
+      updateSearchSummary();
       showModalError(els.searchError, error.message || "搜索失败，请稍后重试。");
     } finally {
       if (state.search === searchState && requestId === searchState.requestId) {
         setSearchModalBusy(false);
+        updateSearchSummary();
         renderSearchResults();
+      }
+    }
+  }
+
+  async function loadMoreSearchResults() {
+    if (
+      !state.search ||
+      state.search.loading ||
+      state.search.loadingMore ||
+      !state.search.hasNext
+    ) {
+      return;
+    }
+    const searchState = state.search;
+    const site = searchState.site || state.activeSite;
+    const nextPage = (Number(searchState.page) || 1) + 1;
+    const requestId = ++searchState.requestId;
+    searchState.loadingMore = true;
+    showModalError(els.searchError, "");
+    updateSearchMoreButton();
+    try {
+      const data = await requestJson(
+        `/api/search?site=${encodeURIComponent(site)}&q=${encodeURIComponent(
+          searchState.query
+        )}&page=${nextPage}`
+      );
+      if (state.search !== searchState || requestId !== searchState.requestId) return;
+      const incoming = Array.isArray(data.books) ? data.books : [];
+      const known = new Set(searchState.books.map((book) => book.url));
+      const fresh = incoming.filter((book) => book && !known.has(book.url));
+      searchState.books = searchState.books.concat(fresh);
+      searchState.page = Number(data.page) || nextPage;
+      searchState.totalPages = Number(data.total_pages) || searchState.totalPages;
+      searchState.hasNext = Boolean(data.has_next) && incoming.length > 0;
+      updateSearchSummary();
+      if (!incoming.length) showModalError(els.searchError, "没有更多搜索结果了。");
+    } catch (error) {
+      if (state.search !== searchState || requestId !== searchState.requestId) return;
+      showModalError(els.searchError, error.message || "加载下一页失败，请稍后重试。");
+    } finally {
+      if (state.search === searchState && requestId === searchState.requestId) {
+        searchState.loadingMore = false;
+        updateSearchMoreButton();
+        renderSearchResults();
+        els.searchResults.scrollTop = els.searchResults.scrollHeight;
       }
     }
   }
@@ -1815,7 +3367,10 @@
     try {
       const data = await requestJson("/api/crawl", {
         method: "POST",
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({
+          url,
+          title: book && book.title ? String(book.title) : undefined,
+        }),
       });
       if (state.search !== searchState) return;
       searchState.downloading.delete(url);
@@ -2432,12 +3987,16 @@
     const browse = state.browse;
     if (!browse || browse.submitting || browse.selected.size === 0) return;
     const urls = Array.from(browse.selected.keys());
+    const statuses = {};
+    for (const [url, item] of browse.selected) {
+      if (item && item.status) statuses[url] = item.status;
+    }
     setBrowseSubmitError("");
     setBrowseSubmitting(true);
     try {
       const data = await requestJson("/api/crawl", {
         method: "POST",
-        body: JSON.stringify({ urls }),
+        body: JSON.stringify({ urls, statuses }),
       });
       const queuedCount = Array.isArray(data.tasks) ? data.tasks.length : 0;
       const errors = Array.isArray(data.errors) ? data.errors : [];
@@ -2533,14 +4092,80 @@
     `;
   }
 
+  function chapterVolumeTitleMap(chapters) {
+    const titles = new Map();
+    let current = "";
+    for (const chapter of chapters || []) {
+      if (!chapter) continue;
+      if (chapter.kind === "volume") {
+        current = String(chapter.title || "").trim();
+        continue;
+      }
+      const hasOwnVolume = Object.prototype.hasOwnProperty.call(
+        chapter,
+        "volume_title"
+      );
+      const volume = hasOwnVolume
+        ? String(chapter.volume_title || "").trim()
+        : current;
+      if (volume) titles.set(chapter.idx, volume);
+    }
+    return titles;
+  }
+
+  function chapterDisplayTitle(chapter, volumeTitles) {
+    const title = chapter.simplified_title || chapter.title || "未命名章节";
+    const volume =
+      chapter.simplified_volume_title ||
+      (volumeTitles ? volumeTitles.get(chapter.idx) || "" : "");
+    return volume ? `${volume}  ${title}` : title;
+  }
+
+  function chapterOrdinal(chapter) {
+    // 卷条目只负责分组，不占章节序号；旧接口没有 ordinal 时退回 idx。
+    const value = chapter ? chapter.ordinal : null;
+    return value == null ? Number(chapter && chapter.idx) || 0 : Number(value);
+  }
+
+  function chapterListCounts(chapters) {
+    let failed = 0;
+    let downloaded = 0;
+    let noncompliant = 0;
+    for (const chapter of chapters || []) {
+      if (chapter.kind === "volume") continue;
+      if (!chapter.crawled) failed += 1;
+      else if (chapter.noncompliant) noncompliant += 1;
+      else downloaded += 1;
+    }
+    return { failed, noncompliant, downloaded };
+  }
+
+  function chapterReadableEntries(chapters) {
+    return (chapters || []).filter(
+      (chapter) => chapter.kind !== "volume" && chapter.crawled
+    );
+  }
+
   function chaptersFiltered() {
     const chapters = state.chapters;
-    const wantCrawled = chapters.tab === "downloaded";
+    const tab = chapters.tab;
     const query = chapters.query.trim().toLowerCase();
+    const volumeTitles = chapterVolumeTitleMap(chapters.chapters);
     return chapters.chapters.filter((chapter) => {
-      if (Boolean(chapter.crawled) !== wantCrawled) return false;
+      // 卷条目只是分组标题，不单独显示；它的标题会写在每一章前面。
+      if (chapter.kind === "volume") return false;
+      if (tab === "failed") {
+        if (chapter.crawled) return false;
+      } else if (tab === "noncompliant") {
+        if (!chapter.crawled || !chapter.noncompliant) return false;
+      } else if (!chapter.crawled || chapter.noncompliant) {
+        return false;
+      }
       if (!query) return true;
-      return `${chapter.idx} ${chapter.title || ""}`.toLowerCase().includes(query);
+      const displayTitle = chapterDisplayTitle(chapter, volumeTitles);
+      return `${chapterOrdinal(chapter)} ${displayTitle}`
+        .toLowerCase()
+        .includes(query);
     });
   }
 
@@ -2594,45 +4219,57 @@
   function chapterTableHtml(items) {
     const chapters = state.chapters;
     const failed = chapters.tab === "failed";
+    const noncompliant = chapters.tab === "noncompliant";
     const locked = Boolean(chapters.book && chapters.book.active_task_kind);
+    const volumeTitles = chapterVolumeTitleMap(chapters.chapters);
     const rows = items
       .map((chapter) => {
+        const displayTitle = chapterDisplayTitle(chapter, volumeTitles);
         const sourceUrl = safeHttpUrl(chapter.url);
         const source = sourceUrl
           ? `<a class="chapter-source-link" href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer" title="打开原章节页">${icon("external")}<span class="sr-only">打开原章节页</span></a>`
           : "";
         const label = failed ? "补救" : "替换";
-        const title = failed ? `补救《${chapter.title || "未命名章节"}》` : `替换《${chapter.title || "未命名章节"}》`;
+        const title = failed ? `补救《${displayTitle}》` : `替换《${displayTitle}》`;
         const actionTitle = locked ? "任务进行中，暂时不能替换章节" : title;
         const action = `<button type="button" class="btn btn-secondary btn-sm" data-chapter-edit="${chapter.idx}" ${locked ? "disabled" : ""} title="${escapeHtml(actionTitle)}" aria-label="${escapeHtml(actionTitle)}">${icon("edit")}<span>${label}</span></button>`;
+        const deleteTitle = `删除《${displayTitle}》`;
+        const deleteAction = `<button type="button" class="btn btn-danger btn-sm" data-chapter-delete="${chapter.idx}" ${locked ? "disabled" : ""} title="${escapeHtml(locked ? "任务进行中，暂时不能删除章节" : deleteTitle)}" aria-label="${escapeHtml(deleteTitle)}">${icon("trash")}<span>删除</span></button>`;
+        const readTitle = `阅读《${displayTitle}》`;
+        const read = failed
+          ? ""
+          : `<button type="button" class="chapter-read-btn" data-chapter-read="${chapter.idx}" title="${escapeHtml(readTitle)}" aria-label="${escapeHtml(readTitle)}">${icon("eye")}<span>阅读</span></button>`;
+        const insertTitle = `在第 ${formatNumber(chapterOrdinal(chapter))} 章前后插入章节`;
+        const insertTitleText = locked ? "任务进行中，暂时不能插入章节" : insertTitle;
+        const insert = `<button type="button" class="chapter-read-btn chapter-insert-btn" data-chapter-insert="${chapter.idx}" ${locked ? "disabled" : ""} title="${escapeHtml(insertTitleText)}" aria-label="${escapeHtml(insertTitleText)}">${icon("plus")}<span>插入</span></button>`;
         if (failed) {
           return `
             <tr>
-              <td class="chapter-index-col">${formatNumber(chapter.idx)}</td>
-              <td class="chapter-title-col"><span class="chapter-title-text">${escapeHtml(chapter.title || "未命名章节")}</span>${source}</td>
-              <td class="chapter-action-col">${action}</td>
+              <td class="chapter-index-col">${formatNumber(chapterOrdinal(chapter))}</td>
+              <td class="chapter-title-col"><span class="chapter-title-text">${escapeHtml(displayTitle)}</span>${insert}${source}</td>
+              <td class="chapter-action-col"><div class="chapter-row-actions">${action}${deleteAction}</div></td>
             </tr>
           `;
         }
         return `
           <tr>
-            <td class="chapter-index-col">${formatNumber(chapter.idx)}</td>
-            <td class="chapter-title-col"><span class="chapter-title-text">${escapeHtml(chapter.title || "未命名章节")}</span>${source}</td>
+            <td class="chapter-index-col">${formatNumber(chapterOrdinal(chapter))}</td>
+            <td class="chapter-title-col"><span class="chapter-title-text">${escapeHtml(displayTitle)}</span>${read}${insert}${source}</td>
             <td class="chapter-words-col browse-num">${chapter.word_count ? `${formatNumber(chapter.word_count)} 字` : "—"}</td>
             <td class="chapter-updated-col browse-num">${escapeHtml(formatDate(chapter.crawled_at))}</td>
-            <td class="chapter-action-col">${action}</td>
+            <td class="chapter-action-col"><div class="chapter-row-actions">${action}${deleteAction}</div></td>
           </tr>
         `;
       })
       .join("");
     const heading = failed
       ? `<tr>
-          <th class="chapter-index-col">序号</th>
+          <th class="chapter-index-col" title="按全部章节顺序编号，不合规章节也占号；卷条目不占号">序号</th>
           <th class="chapter-title-col">章节名称</th>
           <th class="chapter-action-col">操作</th>
         </tr>`
       : `<tr>
-          <th class="chapter-index-col">序号</th>
+          <th class="chapter-index-col" title="按全部章节顺序编号，不合规章节也占号；卷条目不占号">序号</th>
           <th class="chapter-title-col">章节名称</th>
           <th class="chapter-words-col">字数</th>
           <th class="chapter-updated-col">更新时间</th>
@@ -2640,7 +4277,7 @@
         </tr>`;
     return `
       <div class="chapter-table-wrap">
-        <table class="browse-table chapter-table${failed ? " is-failed" : ""}">
+        <table class="browse-table chapter-table${failed ? " is-failed" : ""}${noncompliant ? " is-noncompliant" : ""}">
           <thead>${heading}</thead>
           <tbody>${rows}</tbody>
         </table>
@@ -2695,6 +4332,12 @@
           title: "没有失败章节",
           text: "这本书的章节都已经获取，可以在「已下载章节」中查看并替换正文。",
         });
+      } else if (chapters.tab === "noncompliant") {
+        els.chaptersList.innerHTML = chapterPanelHtml({
+          iconName: "check",
+          title: "没有不合规章节",
+          text: "已下载章节的字数都不少于设定阈值，可以在「已下载章节」中查看正文。",
+        });
       } else {
         els.chaptersList.innerHTML = chapterPanelHtml({
           iconName: "file",
@@ -2723,7 +4366,9 @@
     }
     const busy = editor.submitting;
     els.chapterEditorKicker.textContent = editor.crawled ? "替换章节" : "补救章节";
-    els.chapterEditorTitle.textContent = `第 ${formatNumber(editor.idx)} 章 · ${editor.title}`;
+    const volumeTitles = chapterVolumeTitleMap(chapters.chapters);
+    els.chapterEditorTitle.textContent =
+      `第 ${formatNumber(editor.ordinal ?? editor.idx)} 章 · ${chapterDisplayTitle(editor, volumeTitles)}`;
     els.chapterEditorMeta.textContent = editor.crawled
       ? "这一章已经有正文，保存后会覆盖原内容。"
       : "这一章还没有获取到正文，保存后会补齐。";
@@ -2741,8 +4386,8 @@
     els.chapterEditorSaveBtn.disabled = busy;
     els.chapterEditorTip.textContent =
       editor.mode === "file"
-        ? "上传的 TXT 会自动识别 UTF-8 / GBK / Big5 编码；保存时会应用屏蔽词、重新生成原文 TXT，并清除旧的简体版。"
-        : "保存时会应用屏蔽词并重新生成原文 TXT；已经生成的简体版会被清除，需要重新转换。";
+        ? "上传的 TXT 会自动识别 UTF-8 / GBK / Big5 编码；保存时会应用屏蔽词，并清除旧的简体版。"
+        : "保存时会应用屏蔽词；已经生成的简体版会被清除，需要重新转换。";
     if (editor.fileBase64) {
       els.chapterFileNote.textContent = `${editor.fileName || "已选择文件"} · ${formatFileSize(editor.fileSize)}`;
       els.chapterFileNote.classList.add("is-selected");
@@ -2756,56 +4401,610 @@
       : `${icon("check")}<span id="chapterEditorSaveLabel">${editor.crawled ? "保存替换" : "保存补救"}</span>`;
   }
 
+  function chapterReaderPanelHtml({ iconName = "file", title, text, spinning = false, error = false, retry = false }) {
+    return `
+      <div class="browse-panel chapter-panel${error ? " is-error" : ""}">
+        <span class="panel-icon${spinning ? " is-spinner" : ""}">${spinning ? icon("loader", "spin") : icon(iconName)}</span>
+        <h3>${escapeHtml(title)}</h3>
+        ${text ? `<p>${escapeHtml(text)}</p>` : ""}
+        ${retry ? `<button type="button" class="btn btn-secondary" data-chapter-reader-retry>重试</button>` : ""}
+      </div>
+    `;
+  }
+
+  function chapterReaderDisplayContent(reader) {
+    if (!reader) return "";
+    return String(
+      reader.mode === "simplified" ? reader.simplifiedContent || "" : reader.content || ""
+    );
+  }
+
+  function chapterReaderDisplayTitle(reader) {
+    if (!reader) return "";
+    if (reader.mode === "simplified" && reader.simplifiedTitle) {
+      return reader.simplifiedTitle;
+    }
+    return reader.title || "";
+  }
+
+  function chapterReaderDisplayVolume(reader) {
+    if (!reader) return "";
+    if (reader.mode === "simplified" && reader.simplifiedVolumeTitle) {
+      return reader.simplifiedVolumeTitle;
+    }
+    return reader.volumeTitle || "";
+  }
+
+  function chapterReaderEditValue(reader) {
+    if (!reader || !reader.editing) return "";
+    const textarea = $("#chapterReaderTextarea", els.chapterReaderPane);
+    return textarea ? textarea.value : String(reader.draft || "");
+  }
+
+  function chapterReaderTitleEditValue(reader) {
+    if (!reader || !reader.editing) return "";
+    const input = els.chapterReaderTitleInput;
+    return input ? input.value : String(reader.draftTitle || "");
+  }
+
+  function chapterReaderVolumeTitleEditValue(reader) {
+    if (!reader || !reader.editing) return "";
+    const input = els.chapterReaderVolumeInput;
+    return input ? input.value : String(reader.draftVolumeTitle || "");
+  }
+
+  function chapterReaderEditIsDirty(reader = state.chapters && state.chapters.reader) {
+    if (!reader || !reader.editing) return false;
+    if (chapterReaderEditValue(reader) !== String(reader.editBase || "")) return true;
+    if (
+      chapterReaderTitleEditValue(reader).trim() !==
+      String(reader.editBaseTitle || "").trim()
+    ) {
+      return true;
+    }
+    if (
+      chapterReaderVolumeTitleEditValue(reader).trim() !==
+      String(reader.editBaseVolumeTitle || "").trim()
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function chapterReaderCountWords(text) {
+    return String(text || "").replace(/\s+/g, "").length;
+  }
+
+  function renderChapterReaderUi() {
+    const chapters = state.chapters;
+    const reader = chapters && chapters.reader;
+    if (!reader) return;
+    const editing = Boolean(reader.editing);
+    const busy = Boolean(reader.saving);
+    const loaded = Boolean(reader.loaded && !reader.loading && !reader.error);
+    const hasSimplified = Boolean(reader.simplifiedAvailable);
+    const showingSimplified = loaded && hasSimplified && reader.mode === "simplified";
+    const activeTask = Boolean(chapters.book && chapters.book.active_task_kind);
+
+    els.chapterReaderKicker.textContent = `本地阅读 · 第 ${formatNumber(reader.ordinal ?? reader.idx)} 章`;
+    const volumeTitles = chapterVolumeTitleMap(chapters.chapters);
+    const headingTitle = chapterReaderDisplayTitle(reader) || "未命名章节";
+    const headingVolume = chapterReaderDisplayVolume(reader) || "";
+    els.chapterReaderTitle.textContent = headingTitle;
+    els.chapterReaderVolume.textContent = headingVolume;
+    els.chapterReaderTitle.hidden = editing;
+    els.chapterReaderVolume.hidden = editing || !headingVolume;
+    els.chaptersHeadVolumeDivider.hidden = editing ? false : !headingVolume;
+    els.chapterReaderTitleInput.hidden = !editing;
+    els.chapterReaderVolumeInput.hidden = !editing;
+    if (editing) {
+      els.chapterReaderTitleInput.value = String(
+        reader.draftTitle == null ? headingTitle : reader.draftTitle
+      );
+      els.chapterReaderVolumeInput.value = String(
+        reader.draftVolumeTitle == null ? headingVolume : reader.draftVolumeTitle
+      );
+      els.chapterReaderTitleInput.disabled = busy;
+      els.chapterReaderVolumeInput.disabled = busy;
+    }
+    const meta = [];
+    if (chapters.book && chapters.book.title) meta.push(`《${chapters.book.title}》`);
+    if (loaded) {
+      meta.push(`${formatNumber(chapterReaderCountWords(chapterReaderDisplayContent(reader)))} 字`);
+    }
+    if (loaded && reader.isSimplified) meta.push("本章原文已是简体");
+    if (reader.crawledAt) meta.push(`更新于 ${formatDate(reader.crawledAt)}`);
+    if (reader.downloadedCount && reader.position) {
+      meta.push(`已下载 ${formatNumber(reader.position)} / ${formatNumber(reader.downloadedCount)} 章`);
+    }
+    els.chapterReaderMeta.textContent = meta.join(" · ");
+    els.chapterReaderVersionTag.hidden = !loaded;
+    els.chapterReaderVersionTag.textContent = showingSimplified ? "简体版" : "原版";
+    els.chapterReaderVersionTag.classList.toggle("is-simplified", showingSimplified);
+    els.chapterReaderVersionBtn.hidden = !loaded || !hasSimplified || editing;
+    els.chapterReaderVersionBtn.disabled = busy;
+    els.chapterReaderVersionBtn.innerHTML = showingSimplified
+      ? `${icon("refresh")}<span>阅读原版</span>`
+      : `${icon("refresh")}<span>阅读简体</span>`;
+    els.chapterReaderVersionBtn.title = showingSimplified
+      ? "切换到章节原文"
+      : "切换到简体版正文";
+    els.chapterReaderEditBtn.hidden = !loaded || editing;
+    els.chapterReaderEditBtn.disabled = busy || activeTask;
+    els.chapterReaderEditBtn.title = activeTask
+      ? "这本书有任务正在进行中，暂时不能修改章节。"
+      : "修改这一章的卷名、章节名和正文";
+    els.chapterReaderEditBtn.innerHTML = `${icon("edit")}<span>修改</span>`;
+    els.chapterReaderSaveBtn.hidden = !editing;
+    els.chapterReaderUndoBtn.hidden = !editing;
+    els.chapterReaderSaveBtn.disabled = busy;
+    els.chapterReaderUndoBtn.disabled = busy;
+    els.chapterReaderSaveBtn.innerHTML = busy
+      ? `${icon("loader", "spin")}<span>正在保存…</span>`
+      : `${icon("check")}<span>保存</span>`;
+    els.chapterReaderUndoBtn.innerHTML = `${icon("x")}<span>撤销</span>`;
+    els.chapterReaderPrevBtn.disabled = reader.loading || busy || editing || !reader.prev;
+    els.chapterReaderNextBtn.disabled = reader.loading || busy || editing || !reader.next;
+    els.chapterReaderPrevBtn.title = editing
+      ? "请先保存或撤销本次修改"
+      : reader.prev
+        ? `上一章：${chapterDisplayTitle(reader.prev, volumeTitles)}`
+        : "没有上一章";
+    els.chapterReaderNextBtn.title = editing
+      ? "请先保存或撤销本次修改"
+      : reader.next
+        ? `下一章：${chapterDisplayTitle(reader.next, volumeTitles)}`
+        : "没有下一章";
+    els.chapterReaderNotice.textContent = reader.notice || "";
+    els.chapterReaderNotice.hidden = !reader.notice || editing;
+    els.chapterReaderError.textContent = reader.editError || "";
+    els.chapterReaderError.hidden = !reader.editError;
+    els.chapterReaderPane.classList.toggle("is-editing", editing && loaded);
+
+    if (reader.loading) {
+      els.chapterReaderPane.innerHTML = chapterReaderPanelHtml({
+        iconName: "loader",
+        title: "正在读取章节正文",
+        text: "正在从本地书库读取这一章的正文…",
+        spinning: true,
+      });
+      return;
+    }
+    if (reader.error) {
+      els.chapterReaderPane.innerHTML = chapterReaderPanelHtml({
+        iconName: "alert",
+        title: "无法加载章节正文",
+        text: reader.error,
+        error: true,
+        retry: true,
+      });
+      return;
+    }
+    if (editing) {
+      const draft = String(reader.draft == null ? chapterReaderDisplayContent(reader) : reader.draft);
+      els.chapterReaderPane.innerHTML = [
+        '<div class="chapter-reader-editor">',
+        '<textarea id="chapterReaderTextarea" class="chapter-reader-textarea" spellcheck="false"',
+        ' aria-label="编辑章节正文" placeholder="在此输入章节正文……"></textarea>',
+        "</div>",
+      ].join("");
+      const textarea = $("#chapterReaderTextarea", els.chapterReaderPane);
+      if (textarea) {
+        textarea.value = draft;
+        textarea.disabled = busy;
+      }
+      return;
+    }
+    const paragraphs = chapterReaderDisplayContent(reader)
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (paragraphs.length === 0) {
+      els.chapterReaderPane.innerHTML = chapterReaderPanelHtml({
+        iconName: "file",
+        title: "这一章暂时没有正文",
+        text: showingSimplified
+          ? "简体版中这一章的正文为空，可以切换到原版查看。"
+          : "本地书库中这一章的正文为空。",
+      });
+      return;
+    }
+    els.chapterReaderPane.innerHTML = `<article class="chapter-reader-content">${paragraphs
+      .map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`)
+      .join("")}</article>`;
+  }
+
+  async function loadChapterReader(chapters, reader) {
+    try {
+      const data = await requestJson(
+        `/api/books/${encodeURIComponent(chapters.book.id)}/chapters/${reader.idx}`
+      );
+      if (state.chapters !== chapters || chapters.reader !== reader) return;
+      const chapter = data.chapter || {};
+      reader.title = chapter.title || reader.title;
+      reader.volumeTitle =
+        chapter.volume_title != null
+          ? String(chapter.volume_title || "")
+          : chapterVolumeTitleMap(chapters.chapters).get(reader.idx) || "";
+      reader.simplifiedTitle = chapter.simplified_title || "";
+      reader.simplifiedVolumeTitle = chapter.simplified_volume_title || "";
+      reader.content = chapter.content || "";
+      reader.wordCount = Number(chapter.word_count || 0);
+      reader.crawledAt = chapter.crawled_at || null;
+      reader.url = chapter.url || reader.url;
+      // 卷条目没有正文，上一章 / 下一章只在真正的章节之间跳转。
+      const readable = chapterReadableEntries(chapters.chapters);
+      const position = readable.findIndex((item) => item.idx === reader.idx);
+      if (position >= 0) {
+        reader.prev = position > 0 ? readable[position - 1] : null;
+        reader.next = position + 1 < readable.length ? readable[position + 1] : null;
+        reader.downloadedCount = readable.length;
+        reader.position = position + 1;
+      } else {
+        reader.prev = data.prev || null;
+        reader.next = data.next || null;
+        reader.downloadedCount = Number(data.downloaded_count || 0);
+        reader.position = data.downloaded_position || null;
+      }
+      reader.simplifiedAvailable = Boolean(chapter.simplified_available);
+      reader.simplifiedContent = chapter.simplified_content || "";
+      reader.isSimplified = Boolean(chapter.is_simplified);
+      reader.mode = reader.simplifiedAvailable ? "simplified" : "original";
+      reader.editing = false;
+      reader.saving = false;
+      reader.editError = "";
+      reader.draft = "";
+      reader.editBase = "";
+      reader.draftTitle = "";
+      reader.editBaseTitle = "";
+      reader.draftVolumeTitle = "";
+      reader.editBaseVolumeTitle = "";
+      reader.loading = false;
+      reader.loaded = true;
+      reader.error = "";
+      renderChapterReaderUi();
+      els.chapterReaderPane.scrollTop = 0;
+    } catch (error) {
+      if (state.chapters !== chapters || chapters.reader !== reader) return;
+      reader.loading = false;
+      const message = error.message || "加载章节正文失败。";
+      reader.error =
+        error.status === 404 && message.includes("页面不存在")
+          ? "后台服务仍在运行旧版本，请先重启服务，再使用章节阅读。"
+          : message;
+      reader.editing = false;
+      reader.saving = false;
+      renderChapterReaderUi();
+    }
+  }
+
+  function openChapterReader(idx) {
+    const chapters = state.chapters;
+    if (!chapters || !chapters.book) return;
+    const chapter = chapters.chapters.find((item) => item.idx === idx);
+    if (!chapter || !chapter.crawled) return;
+    const reader = {
+      idx,
+      ordinal: chapter.ordinal,
+      title: chapter.title || "未命名章节",
+      volumeTitle:
+        chapter.volume_title != null
+          ? String(chapter.volume_title || "")
+          : chapterVolumeTitleMap(chapters.chapters).get(idx) || "",
+      simplifiedTitle: chapter.simplified_title || "",
+      simplifiedVolumeTitle: chapter.simplified_volume_title || "",
+      loading: true,
+      loaded: false,
+      error: "",
+      content: "",
+      simplifiedAvailable: false,
+      simplifiedContent: "",
+      isSimplified: Boolean(chapter.is_simplified),
+      mode: "original",
+      editing: false,
+      saving: false,
+      draft: "",
+      editBase: "",
+      draftTitle: "",
+      editBaseTitle: "",
+      draftVolumeTitle: "",
+      editBaseVolumeTitle: "",
+      editError: "",
+      notice: "",
+      wordCount: Number(chapter.word_count || 0),
+      crawledAt: chapter.crawled_at || null,
+      url: chapter.url || "",
+      prev: null,
+      next: null,
+      downloadedCount: 0,
+      position: null,
+    };
+    chapters.reader = reader;
+    chapters.successNotice = "";
+    renderChaptersModal();
+    loadChapterReader(chapters, reader);
+    window.requestAnimationFrame(() => {
+      if (state.chapters !== chapters || chapters.reader !== reader) return;
+      els.chapterReaderPane.focus({ preventScroll: true });
+    });
+  }
+
+  function closeChapterReader(force = false) {
+    const chapters = state.chapters;
+    if (!chapters || !chapters.reader) return false;
+    const reader = chapters.reader;
+    if (reader.saving) return false;
+    if (
+      !force &&
+      reader.editing &&
+      chapterReaderEditIsDirty(reader) &&
+      !window.confirm("当前修改尚未保存，确定离开并放弃本次修改吗？")
+    ) {
+      return false;
+    }
+    const idx = chapters.reader.idx;
+    chapters.reader = null;
+    renderChaptersModal();
+    window.requestAnimationFrame(() => {
+      const button = els.chaptersList.querySelector(`[data-chapter-read="${idx}"]`);
+      if (button) button.focus();
+      else els.chapterSearch.focus();
+    });
+    return true;
+  }
+
+  function toggleChapterReaderVersion() {
+    const chapters = state.chapters;
+    const reader = chapters && chapters.reader;
+    if (!chapters || !reader || reader.loading || reader.error || reader.editing) return;
+    if (!reader.simplifiedAvailable) return;
+    reader.mode = reader.mode === "simplified" ? "original" : "simplified";
+    reader.notice = "";
+    reader.editError = "";
+    renderChaptersModal();
+    els.chapterReaderPane.scrollTop = 0;
+  }
+
+  function startChapterReaderEdit() {
+    const chapters = state.chapters;
+    const reader = chapters && chapters.reader;
+    if (!chapters || !reader || reader.loading || reader.error || reader.editing) return;
+    if (chapters.book && chapters.book.active_task_kind) {
+      showToast("当前有任务正在进行中，任务完成后才能修改章节。", {
+        type: "warning",
+        title: "暂时不能修改",
+      });
+      return;
+    }
+    reader.editing = true;
+    reader.saving = false;
+    reader.editError = "";
+    reader.notice = "";
+    reader.editBase = chapterReaderDisplayContent(reader);
+    reader.draft = reader.editBase;
+    reader.editBaseTitle = chapterReaderDisplayTitle(reader) || "";
+    reader.draftTitle = reader.editBaseTitle;
+    reader.editBaseVolumeTitle = chapterReaderDisplayVolume(reader) || "";
+    reader.draftVolumeTitle = reader.editBaseVolumeTitle;
+    renderChaptersModal();
+    window.requestAnimationFrame(() => {
+      if (state.chapters !== chapters || chapters.reader !== reader) return;
+      const textarea = $("#chapterReaderTextarea", els.chapterReaderPane);
+      if (!textarea) return;
+      textarea.focus();
+      textarea.setSelectionRange(0, 0);
+      textarea.scrollTop = 0;
+      els.chapterReaderPane.scrollTop = 0;
+    });
+  }
+
+  function cancelChapterReaderEdit() {
+    const chapters = state.chapters;
+    const reader = chapters && chapters.reader;
+    if (!chapters || !reader || !reader.editing || reader.saving) return;
+    reader.editing = false;
+    reader.saving = false;
+    reader.editError = "";
+    reader.draft = "";
+    reader.editBase = "";
+    reader.draftTitle = "";
+    reader.editBaseTitle = "";
+    reader.draftVolumeTitle = "";
+    reader.editBaseVolumeTitle = "";
+    renderChaptersModal();
+    window.requestAnimationFrame(() => {
+      if (state.chapters !== chapters || chapters.reader !== reader) return;
+      els.chapterReaderEditBtn.focus();
+    });
+  }
+
+  async function saveChapterReaderEdit() {
+    const chapters = state.chapters;
+    const reader = chapters && chapters.reader;
+    if (!chapters || !reader || !reader.editing || reader.saving || !chapters.book) return;
+    const content = chapterReaderEditValue(reader);
+    const title = chapterReaderTitleEditValue(reader).trim();
+    const volumeTitle = chapterReaderVolumeTitleEditValue(reader).trim();
+    if (!title) {
+      reader.editError = "章节名不能为空。";
+      renderChapterReaderUi();
+      const input = els.chapterReaderTitleInput;
+      if (input) input.focus();
+      return;
+    }
+    if (!content.trim()) {
+      reader.editError = "章节正文不能为空。";
+      renderChapterReaderUi();
+      const textarea = $("#chapterReaderTextarea", els.chapterReaderPane);
+      if (textarea) textarea.focus();
+      return;
+    }
+    if (new TextEncoder().encode(content).length > CHAPTER_FILE_LIMIT) {
+      reader.editError = `章节内容过大，最多支持 ${formatFileSize(CHAPTER_FILE_LIMIT)}。`;
+      renderChapterReaderUi();
+      return;
+    }
+    if (!chapterReaderEditIsDirty(reader)) {
+      cancelChapterReaderEdit();
+      return;
+    }
+    reader.draft = content;
+    reader.draftTitle = title;
+    reader.draftVolumeTitle = volumeTitle;
+    reader.saving = true;
+    reader.editError = "";
+    renderChapterReaderUi();
+    const bookId = chapters.book.id;
+    const idx = reader.idx;
+    const payload = { content, title, volume_title: volumeTitle };
+    try {
+      const data = await requestJson(
+        `/api/books/${encodeURIComponent(bookId)}/chapters/${idx}/replace`,
+        { method: "POST", body: JSON.stringify(payload) }
+      );
+      if (state.chapters !== chapters || chapters.reader !== reader) return;
+      reader.saving = false;
+      reader.editing = false;
+      reader.draft = "";
+      reader.editBase = "";
+      reader.draftTitle = "";
+      reader.editBaseTitle = "";
+      reader.draftVolumeTitle = "";
+      reader.editBaseVolumeTitle = "";
+      const parts = ["修改已保存。"];
+      if (data.simplified_invalidated) {
+        parts.push("旧的简体版已清除，需要重新转换。");
+      }
+      if (data.keyword_filtered) {
+        parts.push(
+          Number(data.keyword_replacements || 0) > 0
+            ? `已按屏蔽词移除 ${formatNumber(data.keyword_replacements)} 处字符串。`
+            : "已按当前屏蔽词列表检查正文，未发现需要移除的字符串。"
+        );
+      }
+      if (data.book) chapters.book = data.book;
+      reader.loading = true;
+      reader.loaded = false;
+      reader.error = "";
+      renderChaptersModal();
+      await loadChapters(bookId);
+      if (state.chapters !== chapters || chapters.reader !== reader) return;
+      await loadChapterReader(chapters, reader);
+      if (state.chapters !== chapters || chapters.reader !== reader) return;
+      reader.notice = parts.join("");
+      renderChapterReaderUi();
+      await refreshDashboard();
+    } catch (error) {
+      if (state.chapters !== chapters || chapters.reader !== reader) return;
+      reader.saving = false;
+      reader.editError = error.message || "保存修改失败，请稍后重试。";
+      renderChaptersModal();
+      window.requestAnimationFrame(() => {
+        if (state.chapters !== chapters || chapters.reader !== reader) return;
+        const textarea = $("#chapterReaderTextarea", els.chapterReaderPane);
+        if (!textarea) return;
+        textarea.focus();
+        textarea.setSelectionRange(content.length, content.length);
+      });
+    }
+  }
+
+  function retryChapterReader() {
+    const chapters = state.chapters;
+    const reader = chapters && chapters.reader;
+    if (!chapters || !reader || reader.loading) return;
+    reader.loading = true;
+    reader.error = "";
+    renderChapterReaderUi();
+    loadChapterReader(chapters, reader);
+  }
+
   function renderChaptersModal() {
     const chapters = state.chapters;
     if (!chapters || !chapters.book) return;
     const book = chapters.book;
     const editing = Boolean(chapters.editor);
+    const reading = Boolean(chapters.reader);
     const activeKind = book.active_task_kind;
     const activeLabel =
       activeKind === "crawl" ? "爬取" : activeKind === "convert" ? "简体转换" : "后台";
     const statusLabel = STATUS_LABELS[book.status] || book.status || "";
-    els.chaptersSummary.textContent = `《${book.title}》 · ${statusLabel} · 已获取 ${formatNumber(book.crawled_chapters)} / ${formatNumber(book.total_chapters)} 章`;
+    const chapterTotal =
+      chapters.downloadedCount + chapters.noncompliantCount + chapters.failedCount;
+    const crawledCount = chapters.downloadedCount + chapters.noncompliantCount;
+    const noncompliantNote =
+      chapters.noncompliantCount > 0
+        ? `（含不合规章节 ${formatNumber(chapters.noncompliantCount)} 章）`
+        : "";
+    els.chaptersSummary.textContent = `《${book.title}》 · ${statusLabel} · 已获取 ${formatNumber(crawledCount)} / ${formatNumber(chapterTotal)} 章${noncompliantNote}`;
+    els.chaptersSummary.title =
+      "已获取包含已下载章节和不合规章节；不合规章节不计入「已下载章节」标签。";
+    els.chaptersModal.classList.toggle("is-reading", reading);
+    els.chaptersSummary.hidden = reading;
+    els.chaptersHeadDivider.hidden = !reading;
+    if (!reading) {
+      els.chapterReaderTitle.hidden = true;
+      els.chapterReaderVolume.hidden = true;
+      els.chaptersHeadVolumeDivider.hidden = true;
+      els.chapterReaderTitleInput.hidden = true;
+      els.chapterReaderVolumeInput.hidden = true;
+    }
     els.chapterFailedCount.textContent = formatNumber(chapters.failedCount);
+    els.chapterNoncompliantCount.textContent = formatNumber(chapters.noncompliantCount);
     els.chapterDownloadedCount.textContent = formatNumber(chapters.downloadedCount);
     els.chapterFailedTab.classList.toggle("is-active", chapters.tab === "failed");
+    els.chapterNoncompliantTab.classList.toggle("is-active", chapters.tab === "noncompliant");
     els.chapterDownloadedTab.classList.toggle("is-active", chapters.tab === "downloaded");
     els.chapterFailedTab.setAttribute("aria-selected", chapters.tab === "failed" ? "true" : "false");
+    els.chapterNoncompliantTab.setAttribute("aria-selected", chapters.tab === "noncompliant" ? "true" : "false");
     els.chapterDownloadedTab.setAttribute("aria-selected", chapters.tab === "downloaded" ? "true" : "false");
     els.chapterFailedTab.disabled = chapters.loading;
+    els.chapterNoncompliantTab.disabled = chapters.loading;
     els.chapterDownloadedTab.disabled = chapters.loading;
     els.chapterSearch.disabled = chapters.loading;
     if (els.chapterSearch.value !== chapters.query) {
       els.chapterSearch.value = chapters.query;
     }
 
-    els.chaptersToolbar.hidden = editing;
-    els.chaptersList.hidden = editing;
+    els.chaptersToolbar.hidden = editing || reading;
+    els.chaptersList.hidden = editing || reading;
     els.chapterEditor.hidden = !editing;
+    els.chapterReader.hidden = !reading;
     const activeNotice =
-      !editing && activeKind
+      !editing && !reading && activeKind
         ? `当前有${activeLabel}任务正在进行中，任务完成后才能补救或替换章节。`
         : "";
     const successNotice =
-      !editing && !activeKind ? chapters.successNotice || "" : "";
+      !editing && !reading && !activeKind ? chapters.successNotice || "" : "";
     const notice = activeNotice || successNotice;
     els.chaptersNotice.textContent = notice;
     els.chaptersNotice.hidden = !notice;
     els.chaptersNotice.classList.toggle("is-success", Boolean(successNotice));
     els.chapterEditorCancelBtn.hidden = !editing;
     els.chapterEditorSaveBtn.hidden = !editing;
-    els.chaptersCloseBtn.hidden = editing;
+    els.chapterReaderBackBtn.hidden = !reading;
+    els.chaptersCloseBtn.hidden = editing || reading;
+    const readerEditing = reading && Boolean(chapters.reader.editing);
     els.chaptersFootNote.textContent = editing
-      ? "保存后会立即覆盖这一章的内容，并重新生成原文 TXT。"
-      : activeKind
-        ? "请等待当前任务结束后再补救或替换章节。"
-        : "保存后会重新生成原文 TXT，并清除已生成的简体版。";
+      ? "保存后会立即覆盖这一章的内容。"
+      : reading
+        ? readerEditing
+          ? "卷名、章节名和正文的修改只在点击「保存」后生效；「撤销」会放弃本次全部修改。"
+          : "正文读取自本地书库，阅读不会修改章节内容。"
+        : activeKind
+          ? "请等待当前任务结束后再补救或替换章节。"
+          : "保存后会清除已生成的简体版。";
+    const chaptersBusy =
+      (editing && chapters.editor && chapters.editor.submitting) ||
+      (reading && chapters.reader && chapters.reader.saving);
     $$("[data-close-modal='chaptersModal']", els.chaptersModal).forEach((button) => {
-      button.disabled = editing && chapters.editor && chapters.editor.submitting;
+      button.disabled = Boolean(chaptersBusy);
     });
 
     if (editing) {
       renderChapterEditorUi();
+    } else if (reading) {
+      renderChapterReaderUi();
     } else {
       renderChapterList();
     }
@@ -2822,9 +5021,25 @@
       const data = await requestJson(`/api/books/${encodeURIComponent(bookId)}/chapters`);
       if (state.chapters !== chapters || token !== chapters.requestId || els.chaptersModal.hidden) return;
       chapters.book = data.book || chapters.book;
-      chapters.chapters = Array.isArray(data.chapters) ? data.chapters : [];
-      chapters.failedCount = Number(data.failed_count || 0);
-      chapters.downloadedCount = Number(data.downloaded_count || 0);
+      let ordinal = 0;
+      chapters.chapters = (
+        Array.isArray(data.chapters) ? data.chapters : []
+      ).map((chapter) => {
+        if (chapter.kind === "volume") return { ...chapter, ordinal: null };
+        ordinal += 1;
+        return { ...chapter, ordinal };
+      });
+      const counts = chapterListCounts(chapters.chapters);
+      chapters.failedCount = counts.failed;
+      chapters.noncompliantCount = counts.noncompliant;
+      chapters.downloadedCount = counts.downloaded;
+      if (
+        chapters.tab === "downloaded" &&
+        chapters.downloadedCount === 0 &&
+        chapters.noncompliantCount > 0
+      ) {
+        chapters.tab = "noncompliant";
+      }
       chapters.loading = false;
       chapters.loaded = true;
       chapters.error = "";
@@ -2881,7 +5096,11 @@
     chapters.successNotice = "";
     chapters.editor = {
       idx: chapter.idx,
+      ordinal: chapter.ordinal,
       title: chapter.title || "未命名章节",
+      volume_title: chapter.volume_title || "",
+      simplified_title: chapter.simplified_title || "",
+      simplified_volume_title: chapter.simplified_volume_title || "",
       crawled: Boolean(chapter.crawled),
       mode: "paste",
       fileBase64: "",
@@ -3040,6 +5259,7 @@
 
     const bookId = chapters.book.id;
     const idx = editor.idx;
+    const ordinal = editor.ordinal ?? idx;
     const wasFailed = !editor.crawled;
     const previousStatus = chapters.book.status;
     editor.error = "";
@@ -3059,10 +5279,10 @@
       const completedNow =
         data.book && data.book.status === "completed" && previousStatus !== "completed";
       let message = wasFailed
-        ? `第 ${formatNumber(idx)} 章已补救，原文 TXT 已重新生成。`
-        : `第 ${formatNumber(idx)} 章已替换，原文 TXT 已重新生成。`;
+        ? `第 ${formatNumber(ordinal)} 章已补救。`
+        : `第 ${formatNumber(ordinal)} 章已替换。`;
       if (completedNow) {
-        message = `第 ${formatNumber(idx)} 章已补救，全部章节已补齐，原文 TXT 已重新生成。`;
+        message = `第 ${formatNumber(ordinal)} 章已补救，全部章节已补齐。`;
       }
       if (data.simplified_invalidated) {
         message += "旧的简体版已清除，需要重新转换。";
@@ -3075,7 +5295,10 @@
       }
       chapters.successNotice = message;
       if (wasFailed && Number(data.failed_count || 0) === 0) {
-        chapters.tab = "downloaded";
+        chapters.tab =
+          data.chapter && data.chapter.noncompliant
+            ? "noncompliant"
+            : "downloaded";
         chapters.page = 1;
         chapters.query = "";
         els.chapterSearch.value = "";
@@ -3087,6 +5310,199 @@
       editor.submitting = false;
       editor.error = error.message || "保存章节失败，请稍后重试。";
       renderChaptersModal();
+    }
+  }
+
+  function setChapterDeleteBusy(busy) {
+    const pending = state.chapterDelete;
+    if (!pending) return;
+    pending.busy = busy;
+    els.chapterDeleteCancelBtn.disabled = busy;
+    $$("[data-close-modal]", els.chapterDeleteModal).forEach((button) => {
+      button.disabled = busy;
+    });
+    els.chapterDeleteConfirmBtn.disabled = busy;
+    els.chapterDeleteConfirmLabel.textContent = busy ? "正在删除…" : "删除本章";
+  }
+
+  function openChapterDeleteModal(idx) {
+    const chapters = state.chapters;
+    if (!chapters || !chapters.book) return;
+    if (chapters.book.active_task_kind) {
+      showToast("当前有任务正在进行中，任务完成后才能删除章节。", {
+        type: "warning",
+        title: "暂时不能删除",
+      });
+      return;
+    }
+    const chapter = chapters.chapters.find((item) => item.idx === idx);
+    if (!chapter || chapter.kind === "volume") return;
+    const volumeTitles = chapterVolumeTitleMap(chapters.chapters);
+    state.chapterDelete = {
+      bookId: chapters.book.id,
+      idx,
+      ordinal: chapter.ordinal,
+      displayTitle: chapterDisplayTitle(chapter, volumeTitles),
+      busy: false,
+    };
+    els.chapterDeleteIndex.textContent = formatNumber(chapter.ordinal ?? idx);
+    els.chapterDeleteName.textContent = state.chapterDelete.displayTitle;
+    showModalError(els.chapterDeleteError, "");
+    setChapterDeleteBusy(false);
+    openModal(els.chapterDeleteModal, els.chapterDeleteCancelBtn);
+  }
+
+  async function confirmDeleteChapter() {
+    const pending = state.chapterDelete;
+    if (!pending || pending.busy) return;
+    const chapters = state.chapters;
+    showModalError(els.chapterDeleteError, "");
+    setChapterDeleteBusy(true);
+    try {
+      const data = await requestJson(
+        `/api/books/${encodeURIComponent(pending.bookId)}/chapters/${pending.idx}`,
+        { method: "DELETE" }
+      );
+      state.chapterDelete = null;
+      closeModal("chapterDeleteModal", true);
+      const parts = [
+        `第 ${formatNumber(pending.ordinal ?? pending.idx)} 章已删除。`,
+      ];
+      if (data.simplified_invalidated) {
+        parts.push("旧的简体版已清除，需要重新转换。");
+      }
+      parts.push("该章及其后的清洗记录已清空，下次清洗会重新执行。");
+      if (chapters && chapters.book && data.book) chapters.book = data.book;
+      if (chapters) chapters.successNotice = parts.join("");
+      await loadChapters(pending.bookId);
+      await refreshDashboard();
+      showToast(parts[0], { type: "success", title: "已删除本章" });
+    } catch (error) {
+      pending.busy = false;
+      setChapterDeleteBusy(false);
+      showModalError(
+        els.chapterDeleteError,
+        error.message || "删除本章失败，请稍后重试。"
+      );
+    }
+  }
+
+  function setChapterInsertBusy(busy) {
+    const pending = state.chapterInsert;
+    if (!pending) return;
+    pending.busy = busy;
+    els.chapterInsertCancelBtn.disabled = busy;
+    $$("[data-close-modal]", els.chapterInsertModal).forEach((button) => {
+      button.disabled = busy;
+    });
+    els.chapterInsertConfirmBtn.disabled = busy;
+    els.chapterInsertConfirmLabel.textContent = busy ? "正在插入…" : "插入章节";
+    els.chapterInsertText.disabled = busy;
+    $$('input[name="chapterInsertPosition"]', els.chapterInsertModal).forEach((input) => {
+      input.disabled = busy;
+    });
+  }
+
+  function openChapterInsertModal(idx) {
+    const chapters = state.chapters;
+    if (!chapters || !chapters.book) return;
+    if (chapters.book.active_task_kind) {
+      showToast("当前有任务正在进行中，任务完成后才能插入章节。", {
+        type: "warning",
+        title: "暂时不能插入",
+      });
+      return;
+    }
+    const chapter = chapters.chapters.find((item) => item.idx === idx);
+    if (!chapter || chapter.kind === "volume") return;
+    const volumeTitles = chapterVolumeTitleMap(chapters.chapters);
+    const displayTitle = chapterDisplayTitle(chapter, volumeTitles);
+    state.chapterInsert = {
+      bookId: chapters.book.id,
+      idx: chapter.idx,
+      ordinal: chapter.ordinal,
+      displayTitle,
+      busy: false,
+    };
+    els.chapterInsertAnchor.textContent =
+      `第 ${formatNumber(chapter.ordinal ?? chapter.idx)} 章 · ${displayTitle}`;
+    els.chapterInsertText.value = "";
+    const afterInput = $('input[name="chapterInsertPosition"][value="after"]', els.chapterInsertModal);
+    if (afterInput) afterInput.checked = true;
+    showModalError(els.chapterInsertError, "");
+    setChapterInsertBusy(false);
+    openModal(els.chapterInsertModal, els.chapterInsertText);
+    window.requestAnimationFrame(() => {
+      if (state.chapterInsert) els.chapterInsertText.focus();
+    });
+  }
+
+  function chapterInsertPosition() {
+    const selected = $('input[name="chapterInsertPosition"]:checked', els.chapterInsertModal);
+    return selected && selected.value === "before" ? "before" : "after";
+  }
+
+  async function confirmInsertChapter() {
+    const pending = state.chapterInsert;
+    if (!pending || pending.busy) return;
+    const chapters = state.chapters;
+    const text = els.chapterInsertText.value;
+    if (!text.trim()) {
+      showModalError(els.chapterInsertError, "请粘贴包含章节标题和正文的内容。");
+      els.chapterInsertText.focus();
+      return;
+    }
+    const position = chapterInsertPosition();
+    showModalError(els.chapterInsertError, "");
+    setChapterInsertBusy(true);
+    try {
+      const data = await requestJson(
+        `/api/books/${encodeURIComponent(pending.bookId)}/chapters/${pending.idx}/insert`,
+        {
+          method: "POST",
+          body: JSON.stringify({ position, text }),
+        }
+      );
+      const inserted = Array.isArray(data.inserted) ? data.inserted : [];
+      const names = inserted
+        .map((item) => `《${item.title || "未命名章节"}》`)
+        .join("、");
+      const parts = [
+        `已在此章${position === "before" ? "之前" : "之后"}插入 ${formatNumber(inserted.length)} 章${names ? `：${names}` : ""}。`,
+      ];
+      if (data.simplified_invalidated) {
+        parts.push("旧的简体版已清除，需要重新转换。");
+      }
+      if (data.keyword_filtered && data.keyword_replacements) {
+        parts.push(`已按屏蔽词移除 ${formatNumber(data.keyword_replacements)} 处字符串。`);
+      }
+      state.chapterInsert = null;
+      closeModal("chapterInsertModal", true);
+      if (chapters && chapters.book && data.book) chapters.book = data.book;
+      if (chapters) chapters.successNotice = parts.join("");
+      await loadChapters(pending.bookId);
+      if (chapters && state.chapters === chapters) {
+        const insertedIdx = inserted.length ? Number(inserted[0].idx) : null;
+        const target = chapters.chapters.find((item) => item.idx === insertedIdx);
+        if (target) {
+          chapters.tab = target.noncompliant ? "noncompliant" : "downloaded";
+          chapters.query = "";
+          if (els.chapterSearch) els.chapterSearch.value = "";
+          const order = chaptersFiltered().findIndex((item) => item.idx === insertedIdx);
+          chapters.page = order >= 0 ? Math.max(1, Math.ceil((order + 1) / CHAPTER_PAGE_SIZE)) : 1;
+          renderChaptersModal();
+          scrollChapterListTop();
+        }
+      }
+      await refreshDashboard();
+      showToast(parts[0], { type: "success", title: "已插入章节" });
+    } catch (error) {
+      pending.busy = false;
+      setChapterInsertBusy(false);
+      showModalError(
+        els.chapterInsertError,
+        error.message || "插入章节失败，请稍后重试。"
+      );
     }
   }
 
@@ -3133,7 +5549,11 @@
     const tabButton = event.target.closest("[data-chapters-tab]");
     if (tabButton) {
       const tab = tabButton.dataset.chaptersTab;
-      if (!chapters.loading && tab !== chapters.tab && (tab === "failed" || tab === "downloaded")) {
+      if (
+        !chapters.loading &&
+        tab !== chapters.tab &&
+        (tab === "failed" || tab === "noncompliant" || tab === "downloaded")
+      ) {
         chapters.tab = tab;
         chapters.page = 1;
         chapters.query = "";
@@ -3158,9 +5578,59 @@
       if (chapters.book) loadChapters(chapters.book.id);
       return;
     }
+    const readButton = event.target.closest("[data-chapter-read]");
+    if (readButton) {
+      if (readButton.disabled) return;
+      openChapterReader(Number(readButton.dataset.chapterRead));
+      return;
+    }
+    const insertButton = event.target.closest("[data-chapter-insert]");
+    if (insertButton) {
+      if (insertButton.disabled) return;
+      openChapterInsertModal(Number(insertButton.dataset.chapterInsert));
+      return;
+    }
+    if (event.target.closest("#chapterReaderBackBtn")) {
+      closeChapterReader();
+      return;
+    }
+    const readerNavButton = event.target.closest("#chapterReaderPrevBtn, #chapterReaderNextBtn");
+    if (readerNavButton) {
+      const reader = chapters.reader;
+      if (!reader || reader.loading || reader.editing) return;
+      const target = readerNavButton.id === "chapterReaderPrevBtn" ? reader.prev : reader.next;
+      if (target) openChapterReader(target.idx);
+      return;
+    }
+    if (event.target.closest("#chapterReaderVersionBtn")) {
+      toggleChapterReaderVersion();
+      return;
+    }
+    if (event.target.closest("#chapterReaderEditBtn")) {
+      startChapterReaderEdit();
+      return;
+    }
+    if (event.target.closest("#chapterReaderSaveBtn")) {
+      saveChapterReaderEdit();
+      return;
+    }
+    if (event.target.closest("#chapterReaderUndoBtn")) {
+      cancelChapterReaderEdit();
+      return;
+    }
+    if (event.target.closest("[data-chapter-reader-retry]")) {
+      retryChapterReader();
+      return;
+    }
     const modeButton = event.target.closest("[data-chapter-mode]");
     if (modeButton) {
       setChapterEditorMode(modeButton.dataset.chapterMode);
+      return;
+    }
+    const deleteButton = event.target.closest("[data-chapter-delete]");
+    if (deleteButton) {
+      if (deleteButton.disabled) return;
+      openChapterDeleteModal(Number(deleteButton.dataset.chapterDelete));
       return;
     }
     const editButton = event.target.closest("[data-chapter-edit]");
@@ -3181,6 +5651,28 @@
   function handleChaptersInput(event) {
     const chapters = state.chapters;
     if (!chapters) return;
+    const readerFieldId = event.target.id;
+    if (
+      readerFieldId === "chapterReaderTextarea" ||
+      readerFieldId === "chapterReaderTitleInput" ||
+      readerFieldId === "chapterReaderVolumeInput"
+    ) {
+      const reader = chapters.reader;
+      if (!reader || !reader.editing) return;
+      if (readerFieldId === "chapterReaderTextarea") {
+        reader.draft = event.target.value;
+      } else if (readerFieldId === "chapterReaderTitleInput") {
+        reader.draftTitle = event.target.value;
+      } else {
+        reader.draftVolumeTitle = event.target.value;
+      }
+      if (reader.editError) {
+        reader.editError = "";
+        els.chapterReaderError.textContent = "";
+        els.chapterReaderError.hidden = true;
+      }
+      return;
+    }
     if (event.target.id === "chapterSearch") {
       chapters.query = event.target.value;
       chapters.page = 1;
@@ -3204,6 +5696,18 @@
     if (event.key === "Enter" && event.target && event.target.id === "chaptersJumpInput") {
       event.preventDefault();
       submitChapterJump();
+      return;
+    }
+    if (
+      event.target &&
+      (event.target.id === "chapterReaderTextarea" ||
+        event.target.id === "chapterReaderTitleInput" ||
+        event.target.id === "chapterReaderVolumeInput") &&
+      (event.metaKey || event.ctrlKey) &&
+      event.key.toLowerCase() === "s"
+    ) {
+      event.preventDefault();
+      saveChapterReaderEdit();
     }
   }
 
@@ -3257,9 +5761,7 @@
       parts.push(`已清除 ${formatNumber(simplifiedInvalidated)} 本旧简体版。`);
     }
     if (textErrors > 0) {
-      parts.push(
-        `有 ${formatNumber(textErrors)} 本书的原文 TXT 重新生成失败，请重新下载生成。`
-      );
+      parts.push(`有 ${formatNumber(textErrors)} 本书处理失败，请稍后重试。`);
     }
     return parts.join(" ");
   }
@@ -3322,16 +5824,6 @@
     );
   }
 
-  function openKeywordModal() {
-    if (!els.keywordModal.hidden) return;
-    state.keywords = createEmptyKeywordState();
-    state.keywords.loading = true;
-    els.keywordInput.value = "";
-    renderKeywordModal();
-    openModal(els.keywordModal, els.keywordInput);
-    loadKeywords();
-  }
-
   async function loadKeywords() {
     const keywords = state.keywords;
     if (!keywords) return;
@@ -3344,7 +5836,7 @@
       if (
         state.keywords !== keywords ||
         token !== keywords.requestId ||
-        els.keywordModal.hidden
+        els.settingsModal.hidden
       ) {
         return;
       }
@@ -3355,7 +5847,7 @@
       if (
         state.keywords !== keywords ||
         token !== keywords.requestId ||
-        els.keywordModal.hidden
+        els.settingsModal.hidden
       ) {
         return;
       }
@@ -3392,7 +5884,7 @@
         method: "POST",
         body: JSON.stringify({ keyword }),
       });
-      if (state.keywords !== keywords || els.keywordModal.hidden) return;
+      if (state.keywords !== keywords || els.settingsModal.hidden) return;
       keywords.busy = false;
       keywords.error = "";
       applyKeywordStatus(data);
@@ -3420,7 +5912,7 @@
       const data = await requestJson(`/api/keywords/${Number(keywordId)}`, {
         method: "DELETE",
       });
-      if (state.keywords !== keywords || els.keywordModal.hidden) return;
+      if (state.keywords !== keywords || els.settingsModal.hidden) return;
       keywords.busy = false;
       applyKeywordStatus(data);
       renderKeywordModal();
@@ -3452,7 +5944,7 @@
         method: "POST",
         body: JSON.stringify({ download_enabled: enabled }),
       });
-      if (state.keywords !== keywords || els.keywordModal.hidden) return;
+      if (state.keywords !== keywords || els.settingsModal.hidden) return;
       keywords.busy = false;
       applyKeywordStatus(data);
       renderKeywordModal();
@@ -3479,7 +5971,7 @@
     }
     if (
       !window.confirm(
-        "将把当前关键词从历史书籍尚未处理的章节正文中移除，并重新生成原文 TXT；已经处理过的书籍和章节会跳过。是否继续？"
+        "将把当前关键词从历史书籍尚未处理的章节正文中移除；已经处理过的书籍和章节会跳过。是否继续？"
       )
     ) {
       return;
@@ -3495,7 +5987,7 @@
       const data = await requestJson("/api/keywords/apply", {
         method: "POST",
       });
-      if (state.keywords !== keywords || els.keywordModal.hidden) return;
+      if (state.keywords !== keywords || els.settingsModal.hidden) return;
       keywords.applying = false;
       applyKeywordStatus(data);
       const processedChapters = Number(data.processed_chapters || 0);
@@ -3561,6 +6053,147 @@
     } catch (error) {
       setConfirmBusy(false);
       showModalError(els.confirmError, error.message || "删除失败，请稍后重试。");
+    }
+  }
+
+  // ------------------------------------------------------------------ 上传整本 TXT
+  function createEmptyUploadState() {
+    return { fileBase64: "", fileName: "", fileSize: 0, submitting: false, error: "" };
+  }
+
+  function uploadTitleFromFilename(name) {
+    const base = String(name || "").replace(/^.*[\\/]/, "");
+    return base.replace(/\.txt$/i, "").trim().slice(0, 120);
+  }
+
+  function renderUploadState() {
+    const upload = state.upload;
+    if (!upload) return;
+    const hasFile = Boolean(upload.fileBase64);
+    els.uploadFileNote.textContent = hasFile
+      ? `已选择 ${upload.fileName}（${formatFileSize(upload.fileSize)}）`
+      : "尚未选择文件";
+    els.uploadFileNote.classList.toggle("is-selected", hasFile);
+    showModalError(els.uploadError, upload.error || "");
+    els.uploadSubmitBtn.disabled = upload.submitting || !hasFile;
+    els.uploadSubmitLabel.textContent = upload.submitting ? "正在添加…" : "添加到书库";
+    els.uploadFileInput.disabled = upload.submitting;
+    els.uploadTitleInput.disabled = upload.submitting;
+    els.uploadAuthorInput.disabled = upload.submitting;
+    els.uploadCancelBtn.disabled = upload.submitting;
+    $$("[data-close-modal='uploadModal']", els.uploadModal).forEach((button) => {
+      button.disabled = upload.submitting;
+    });
+  }
+
+  function openUploadModal() {
+    if (state.upload && state.upload.submitting) return;
+    state.upload = createEmptyUploadState();
+    els.uploadForm.reset();
+    els.uploadFileInput.value = "";
+    renderUploadState();
+    openModal(els.uploadModal, els.uploadFileInput);
+  }
+
+  function clearUploadFile(errorMessage) {
+    const upload = state.upload;
+    if (!upload) return;
+    upload.fileBase64 = "";
+    upload.fileName = "";
+    upload.fileSize = 0;
+    upload.error = errorMessage || "";
+    els.uploadFileInput.value = "";
+    renderUploadState();
+  }
+
+  async function handleUploadFileChange(event) {
+    const upload = state.upload;
+    if (!upload || upload.submitting) return;
+    const file = event.target.files && event.target.files[0];
+    if (!file) {
+      clearUploadFile("");
+      return;
+    }
+    const name = file.name || "";
+    const looksTextual =
+      /\.txt$/i.test(name) || (file.type || "").toLowerCase() === "text/plain";
+    if (!looksTextual) {
+      clearUploadFile("请选择 TXT 文本文件。");
+      return;
+    }
+    if (file.size === 0) {
+      clearUploadFile("文件是空的，请重新选择。");
+      return;
+    }
+    if (file.size > UPLOAD_FILE_LIMIT) {
+      clearUploadFile(
+        `文件过大，单个 TXT 文件不能超过 ${formatFileSize(UPLOAD_FILE_LIMIT)}。`
+      );
+      return;
+    }
+    upload.error = "";
+    renderUploadState();
+    try {
+      const base64 = await fileToBase64(file);
+      if (state.upload !== upload) return;
+      upload.fileBase64 = base64;
+      upload.fileName = name;
+      upload.fileSize = file.size;
+      if (!els.uploadTitleInput.value.trim()) {
+        els.uploadTitleInput.value = uploadTitleFromFilename(name);
+      }
+      renderUploadState();
+    } catch (error) {
+      if (state.upload !== upload) return;
+      clearUploadFile("读取文件失败，请重新选择 TXT 文件。");
+    }
+  }
+
+  async function submitUploadForm(event) {
+    event.preventDefault();
+    const upload = state.upload;
+    if (!upload || upload.submitting) return;
+    if (!upload.fileBase64) {
+      upload.error = "请先选择要上传的 TXT 文件。";
+      renderUploadState();
+      return;
+    }
+    const title = els.uploadTitleInput.value.trim();
+    const author = els.uploadAuthorInput.value.trim();
+    upload.error = "";
+    upload.submitting = true;
+    renderUploadState();
+    try {
+      const data = await requestJson("/api/library/upload", {
+        method: "POST",
+        body: JSON.stringify({
+          filename: upload.fileName,
+          file_base64: upload.fileBase64,
+          title,
+          author,
+        }),
+      });
+      state.upload = null;
+      closeModal("uploadModal", true);
+      const book = data.book || {};
+      const count = Number(data.chapter_count || 0);
+      let message = `《${book.title || title || upload.fileName}》已加入书库，共 ${formatNumber(count)} 章。`;
+      const appliedScripts = Array.isArray(data.preprocess_scripts)
+        ? data.preprocess_scripts
+        : [];
+      if (appliedScripts.length > 0) {
+        message += `已执行 ${appliedScripts.length} 个预处理脚本。`;
+      }
+      if (book.simplified_status === "converting") {
+        message += "正在自动转为简体，可在任务动态中查看进度。";
+      }
+      showToast(message, { type: "success", title: "添加成功" });
+      await refreshDashboard();
+    } catch (error) {
+      if (state.upload !== upload) return;
+      upload.submitting = false;
+      upload.error = error.message || "添加电子书失败，请稍后重试。";
+      renderUploadState();
     }
   }
 
@@ -3640,6 +6273,25 @@
       return;
     }
 
+    if (action === "view") {
+      const current = state.books.find((item) => item.id === book.id) || book;
+      openBookInfoModal(current);
+      return;
+    }
+
+    if (action === "serial-status") {
+      if (book.is_local_upload) return;
+      const current = state.books.find((item) => item.id === book.id) || book;
+      openSerialStatusModal(current);
+      return;
+    }
+
+    if (action === "switch-engine") {
+      const current = state.books.find((item) => item.id === book.id) || book;
+      openSwitchEngineModal(current);
+      return;
+    }
+
     const resumeLabel = book.status === "completed" ? "检查更新" : "继续爬取";
     setActionBusy(key, true);
     try {
@@ -3655,7 +6307,7 @@
         });
         showToast(
           action === "reconvert"
-            ? "已开始重新转换，完成后会生成新的简体 TXT。"
+            ? "已开始重新转换，完成后会更新简体版。"
             : "已开始转换为简体，完成后会自动刷新。",
           { type: "success", title: "转换已开始" }
         );
@@ -3812,7 +6464,7 @@
       if (
         state.rateLimits !== rl ||
         token !== rl.requestId ||
-        els.rateLimitModal.hidden
+        els.settingsModal.hidden
       ) {
         return;
       }
@@ -3822,7 +6474,7 @@
       if (
         state.rateLimits !== rl ||
         token !== rl.requestId ||
-        els.rateLimitModal.hidden
+        els.settingsModal.hidden
       ) {
         return;
       }
@@ -3834,18 +6486,6 @@
         error.message || "加载请求间隔设置失败，请稍后重试。"
       );
     }
-  }
-
-  function openRateLimitModal() {
-    if (!els.rateLimitModal.hidden) return;
-    state.rateLimits = createEmptyRateLimitState();
-    els.rateLimitDefaultInput.value = state.rateLimits.defaultSeconds;
-    els.rateLimitDomainInput.value = "";
-    els.rateLimitAddSeconds.value = "";
-    clearRateLimitError();
-    setRateLimitBusy();
-    openModal(els.rateLimitModal, $(".modal-close", els.rateLimitModal));
-    loadRateLimits();
   }
 
   function handleRateLimitDefaultInput() {
@@ -3970,7 +6610,6 @@
         type: "success",
         title: "请求间隔已保存",
       });
-      closeModal("rateLimitModal", true);
     } catch (error) {
       if (state.rateLimits !== rl) return;
       rl.saving = false;
@@ -3999,8 +6638,36 @@
     els.browseHeroBtn.addEventListener("click", () => openBrowseModal("category"));
     els.rankNavBtn.addEventListener("click", () => openBrowseModal("ranking"));
     els.rankHeroBtn.addEventListener("click", () => openBrowseModal("ranking"));
-    els.keywordTopBtn.addEventListener("click", openKeywordModal);
-    els.rateLimitTopBtn.addEventListener("click", openRateLimitModal);
+    els.settingsTopBtn.addEventListener("click", () => openSettingsModal("translation"));
+    els.settingsModal.addEventListener("click", (event) => {
+      const tabButton = event.target.closest("[data-settings-tab]");
+      if (tabButton) setSettingsTab(tabButton.dataset.settingsTab);
+    });
+    els.chapterThresholdForm.addEventListener("submit", submitChapterThreshold);
+    els.chapterThresholdInput.addEventListener("input", handleChapterThresholdInput);
+    els.preprocessAllList.addEventListener("click", handlePreprocessToggle);
+    els.preprocessOrderList.addEventListener("click", handlePreprocessToggle);
+    els.preprocessOrderList.addEventListener("dragstart", handlePreprocessDragStart);
+    els.preprocessOrderList.addEventListener("dragover", handlePreprocessDragOver);
+    els.preprocessOrderList.addEventListener("drop", handlePreprocessDrop);
+    els.preprocessOrderList.addEventListener("dragend", handlePreprocessDragEnd);
+    els.preprocessFilterTags.addEventListener("click", handlePreprocessFilterChange);
+    els.preprocessReloadBtn.addEventListener("click", () =>
+      loadPreprocessScripts({ announce: true })
+    );
+    els.preprocessBookList.addEventListener("change", handlePreprocessBookChange);
+    els.preprocessSelectAllBooks.addEventListener(
+      "change",
+      handlePreprocessSelectAllChange
+    );
+    els.preprocessCleanBtn.addEventListener("click", submitPreprocessClean);
+    els.chapterDeleteConfirmBtn.addEventListener("click", confirmDeleteChapter);
+    els.chapterInsertConfirmBtn.addEventListener("click", confirmInsertChapter);
+    els.chapterInsertText.addEventListener("input", () => {
+      if (!els.chapterInsertError.hidden) {
+        showModalError(els.chapterInsertError, "");
+      }
+    });
     els.notificationTopBtn.addEventListener("click", openNotificationModal);
     els.notificationList.addEventListener("click", handleNotificationListClick);
     els.notificationClearBtn.addEventListener("click", clearNotifications);
@@ -4010,6 +6677,16 @@
     els.rateLimitAddForm.addEventListener("submit", addRateLimitDomain);
     els.rateLimitSaveBtn.addEventListener("click", saveRateLimitSettings);
     els.translationEngineSelect.addEventListener("change", changeTranslationProvider);
+    els.switchEngineList.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-engine-provider]");
+      if (!button) return;
+      submitSwitchEngine(button.dataset.engineProvider);
+    });
+    els.serialStatusOptions.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-serial-status]");
+      if (!button) return;
+      submitSerialStatus(button.dataset.serialStatus);
+    });
     els.keywordForm.addEventListener("submit", submitKeywordForm);
     els.keywordDownloadToggle.addEventListener("change", toggleKeywordDownload);
     els.keywordApplyBtn.addEventListener("click", applyKeywordsToHistory);
@@ -4027,6 +6704,17 @@
     els.emptyStartBtn.addEventListener("click", () => {
       window.scrollTo({ top: 0, behavior: "smooth" });
       window.setTimeout(() => els.urlInput.focus(), 280);
+    });
+
+    els.uploadBookBtn.addEventListener("click", openUploadModal);
+    els.emptyUploadBtn.addEventListener("click", openUploadModal);
+    els.uploadForm.addEventListener("submit", submitUploadForm);
+    els.uploadFileInput.addEventListener("change", handleUploadFileChange);
+    els.uploadTitleInput.addEventListener("input", () => {
+      if (state.upload && state.upload.error) {
+        state.upload.error = "";
+        showModalError(els.uploadError, "");
+      }
     });
 
     els.searchInput.addEventListener("input", () => {
@@ -4095,6 +6783,7 @@
       }
     });
     els.searchResults.addEventListener("click", handleSearchResultsClick);
+    els.searchMoreBtn.addEventListener("click", loadMoreSearchResults);
     els.browseModal.addEventListener("click", handleBrowseClick);
     els.browseModal.addEventListener("change", handleBrowseChange);
     els.browseModal.addEventListener("keydown", handleBrowseKeydown);

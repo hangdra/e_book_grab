@@ -38,6 +38,7 @@ class Settings:
 
     data_dir: Path
     web_dir: Path
+    preprocess_dir: Path | None = None
     host: str = "127.0.0.1"
     port: int = 8111
     browse_url: str = "http://www.b111.net/toplist/class_all.htm"
@@ -46,8 +47,10 @@ class Settings:
         "www.b111.net",
         "b111.net",
         "tw.hjwzw.com",
+        "ixdzs8.com",
+        "down7.ixdzs8.com",
     )
-    crawl_workers: int = 2
+    crawl_workers: int = 10
     request_delay: float = 0.35
     request_interval: float = 3.0
     connect_timeout: float = 10.0
@@ -71,10 +74,16 @@ class Settings:
                 if host.strip()
             )
         else:
-            allowed_hosts = ("www.b111.net", "b111.net", "tw.hjwzw.com")
+            allowed_hosts = (
+                "www.b111.net",
+                "b111.net",
+                "tw.hjwzw.com",
+                "ixdzs8.com",
+                "down7.ixdzs8.com",
+            )
 
-        workers = _int_env("EBOOK_WORKERS", 2)
-        workers = max(1, min(workers, 8))
+        workers = _int_env("EBOOK_WORKERS", 10)
+        workers = max(1, min(workers, 10))
         delay = max(0.0, _float_env("EBOOK_REQUEST_DELAY", 0.35))
         interval = max(0.0, _float_env("EBOOK_REQUEST_INTERVAL", 3.0))
         interval = min(interval, 24 * 60 * 60.0)
@@ -86,6 +95,12 @@ class Settings:
         rank_url = (
             os.environ.get("EBOOK_RANK_URL", "").strip()
             or "http://www.b111.net/toplist/allvisit.htm"
+        )
+        preprocess_raw = os.environ.get("EBOOK_PREPROCESS_DIR", "").strip()
+        preprocess_dir = (
+            Path(preprocess_raw).expanduser().resolve()
+            if preprocess_raw
+            else (root / "deal_e_book").resolve()
         )
         proxy_raw = os.environ.get("EBOOK_PROXY_URL")
         if proxy_raw is None:
@@ -102,6 +117,7 @@ class Settings:
         return cls(
             data_dir=data_dir.resolve(),
             web_dir=root / "web",
+            preprocess_dir=preprocess_dir,
             host=os.environ.get("EBOOK_HOST", "127.0.0.1").strip() or "127.0.0.1",
             port=_int_env("EBOOK_PORT", 8111),
             browse_url=browse_url,
