@@ -1,0 +1,352 @@
+{
+  "voices": [
+    {
+      "preset_id": "preset_narrator_male_low",
+      "name": "旁白·低沉磁性",
+      "description": "中年男声，低沉有磁性，语速偏慢，适合长篇小说旁白",
+      "attributes": {
+        "gender": "male",
+        "age": "middle",
+        "pitch": "low",
+        "pace": "slow",
+        "timbre": [
+          "magnetic",
+          "deep"
+        ],
+        "accent": "mandarin",
+        "use": "narration",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 96,
+        "rate": 0.92,
+        "brightness": 0.3,
+        "husky": 0.06
+      },
+      "tags": [
+        "旁白",
+        "男声",
+        "低沉"
+      ],
+      "speaker": "Uncle_Fu"
+    },
+    {
+      "preset_id": "preset_narrator_male_warm",
+      "name": "旁白·温润男声",
+      "description": "成年男声，温和自然，适合都市/言情",
+      "attributes": {
+        "gender": "male",
+        "age": "adult",
+        "pitch": "mid",
+        "pace": "normal",
+        "timbre": [
+          "warm"
+        ],
+        "accent": "mandarin",
+        "use": "narration",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 118,
+        "rate": 1.0,
+        "brightness": 0.38,
+        "husky": 0.03
+      },
+      "tags": [
+        "旁白",
+        "男声",
+        "温润"
+      ],
+      "speaker": "Dylan"
+    },
+    {
+      "preset_id": "preset_narrator_female_warm",
+      "name": "旁白·温柔女声",
+      "description": "青年女声，温柔、亲和，适合情感类文本",
+      "attributes": {
+        "gender": "female",
+        "age": "young",
+        "pitch": "mid",
+        "pace": "normal",
+        "timbre": [
+          "warm"
+        ],
+        "accent": "mandarin",
+        "use": "narration",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 200,
+        "rate": 0.98,
+        "brightness": 0.42,
+        "husky": 0.02
+      },
+      "tags": [
+        "旁白",
+        "女声",
+        "温柔"
+      ],
+      "speaker": "Serena"
+    },
+    {
+      "preset_id": "preset_narrator_female_bright",
+      "name": "旁白·清亮女声",
+      "description": "青年女声，清亮、节奏明快，适合爽文/轻小说",
+      "attributes": {
+        "gender": "female",
+        "age": "young",
+        "pitch": "high",
+        "pace": "normal",
+        "timbre": [
+          "bright"
+        ],
+        "accent": "mandarin",
+        "use": "narration",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 232,
+        "rate": 1.04,
+        "brightness": 0.62,
+        "husky": 0.02
+      },
+      "tags": [
+        "旁白",
+        "女声",
+        "清亮"
+      ],
+      "speaker": "Vivian"
+    },
+    {
+      "preset_id": "preset_male_senior",
+      "name": "老者·沙哑",
+      "description": "老年男声，沙哑、缓慢，适合长辈/回忆段落",
+      "attributes": {
+        "gender": "male",
+        "age": "senior",
+        "pitch": "low",
+        "pace": "slow",
+        "timbre": [
+          "husky",
+          "deep"
+        ],
+        "accent": "mandarin",
+        "use": "storytelling",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 92,
+        "rate": 0.85,
+        "brightness": 0.3,
+        "husky": 0.32
+      },
+      "tags": [
+        "老者",
+        "男声",
+        "沙哑"
+      ],
+      "speaker": "Uncle_Fu"
+    },
+    {
+      "preset_id": "preset_male_teen",
+      "name": "少年·清亮",
+      "description": "少年男声，清亮、语速稍快，适合对白",
+      "attributes": {
+        "gender": "male",
+        "age": "teen",
+        "pitch": "high",
+        "pace": "fast",
+        "timbre": [
+          "bright"
+        ],
+        "accent": "mandarin",
+        "use": "dialogue",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 168,
+        "rate": 1.08,
+        "brightness": 0.6,
+        "husky": 0.02
+      },
+      "tags": [
+        "少年",
+        "对白",
+        "清亮"
+      ],
+      "speaker": "Dylan"
+    },
+    {
+      "preset_id": "preset_female_mature",
+      "name": "御姐·低回",
+      "description": "成熟女声，音高偏低、语速偏慢，适合旁白与对白",
+      "attributes": {
+        "gender": "female",
+        "age": "middle",
+        "pitch": "low",
+        "pace": "slow",
+        "timbre": [
+          "magnetic"
+        ],
+        "accent": "mandarin",
+        "use": "dialogue",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 174,
+        "rate": 0.9,
+        "brightness": 0.36,
+        "husky": 0.1
+      },
+      "tags": [
+        "御姐",
+        "女声",
+        "低回"
+      ],
+      "speaker": "Serena"
+    },
+    {
+      "preset_id": "preset_female_child",
+      "name": "童声·活泼",
+      "description": "儿童女声，音高明亮、语速快，适合童话",
+      "attributes": {
+        "gender": "female",
+        "age": "child",
+        "pitch": "high",
+        "pace": "fast",
+        "timbre": [
+          "bright"
+        ],
+        "accent": "mandarin",
+        "use": "storytelling",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 300,
+        "rate": 1.12,
+        "brightness": 0.66,
+        "husky": 0.01
+      },
+      "tags": [
+        "童声",
+        "童话",
+        "活泼"
+      ],
+      "speaker": "Vivian"
+    },
+    {
+      "preset_id": "preset_male_husky",
+      "name": "电台·沙哑男声",
+      "description": "深夜电台感，低沉沙哑，适合散文/独白",
+      "attributes": {
+        "gender": "male",
+        "age": "adult",
+        "pitch": "low",
+        "pace": "normal",
+        "timbre": [
+          "husky",
+          "magnetic"
+        ],
+        "accent": "mandarin",
+        "use": "narration",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 104,
+        "rate": 0.96,
+        "brightness": 0.34,
+        "husky": 0.34
+      },
+      "tags": [
+        "电台",
+        "男声",
+        "沙哑"
+      ],
+      "speaker": "Uncle_Fu"
+    },
+    {
+      "preset_id": "preset_male_story",
+      "name": "评书·浑厚",
+      "description": "浑厚男声，中气足，适合评书/武侠",
+      "attributes": {
+        "gender": "male",
+        "age": "middle",
+        "pitch": "low",
+        "pace": "normal",
+        "timbre": [
+          "deep"
+        ],
+        "accent": "mandarin",
+        "use": "storytelling",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 100,
+        "rate": 0.94,
+        "brightness": 0.28,
+        "husky": 0.08
+      },
+      "tags": [
+        "评书",
+        "男声",
+        "浑厚"
+      ],
+      "speaker": "Uncle_Fu"
+    },
+    {
+      "preset_id": "preset_female_news",
+      "name": "新闻·标准女声",
+      "description": "标准普通话女声，吐字清晰，适合新闻/说明文",
+      "attributes": {
+        "gender": "female",
+        "age": "adult",
+        "pitch": "mid",
+        "pace": "normal",
+        "timbre": [],
+        "accent": "mandarin",
+        "use": "news",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 206,
+        "rate": 1.02,
+        "brightness": 0.48,
+        "husky": 0.01
+      },
+      "tags": [
+        "新闻",
+        "女声",
+        "标准"
+      ],
+      "speaker": "Serena"
+    },
+    {
+      "preset_id": "preset_neutral_calm",
+      "name": "中性·平稳",
+      "description": "中性音色，平稳克制，适合技术文档/说明",
+      "attributes": {
+        "gender": "neutral",
+        "age": "adult",
+        "pitch": "mid",
+        "pace": "normal",
+        "timbre": [
+          "warm"
+        ],
+        "accent": "mandarin",
+        "use": "narration",
+        "emotion_baseline": "calm"
+      },
+      "design": {
+        "f0": 150,
+        "rate": 1.0,
+        "brightness": 0.4,
+        "husky": 0.03
+      },
+      "tags": [
+        "中性",
+        "平稳"
+      ],
+      "speaker": "Serena"
+    }
+  ]
+}

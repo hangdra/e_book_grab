@@ -1,0 +1,1033 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>语料管理 · 听书工坊</title>
+  <style>
+    :root{
+      --bg:#f6f2e9; --panel:#fffdf8; --line:#e5dccb; --text:#2b2820;
+      --muted:#7d7464; --accent:#9a5b2a; --ok:#2f7d4f; --danger:#b03a2e;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--bg);color:var(--text);
+      font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+    .wrap{max-width:1120px;margin:0 auto;padding:28px 20px 60px}
+    .top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:20px}
+    .top-actions{display:flex;gap:8px;flex-wrap:wrap}
+    h1{margin:0 0 4px;font-size:26px}
+    .sub{color:var(--muted);font-size:13px}
+    a{color:var(--accent);text-decoration:none}
+    .card{background:var(--panel);border:1px solid var(--line);border-radius:16px;
+      padding:20px;margin-bottom:16px;box-shadow:0 6px 22px rgba(80,55,20,.05)}
+    .card-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+    .card-head h2{margin:0;font-size:17px}
+    .spacer{flex:1 1 auto}
+    button,.btn{font:inherit;cursor:pointer;border:1px solid var(--line);background:#fff;
+      color:var(--text);border-radius:10px;padding:9px 14px}
+    button:hover{border-color:var(--accent);color:var(--accent)}
+    button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+    button.danger{background:#fff;border-color:#d9a69f;color:var(--danger)}
+    button.danger:hover{border-color:var(--danger);color:var(--danger)}
+    button:disabled{opacity:.45;cursor:not-allowed}
+    button.small{padding:5px 10px;font-size:12px;border-radius:8px}
+    .hint{font-size:12px;color:var(--muted)}
+    .check{display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;
+      white-space:nowrap;color:var(--text)}
+    input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent);cursor:pointer;flex:0 0 auto}
+    input[type=checkbox]:disabled{cursor:not-allowed}
+    .tag{font-size:11px;line-height:1.5;padding:1px 7px;border-radius:999px;
+      background:#f0e9dc;color:#7a6e5b;white-space:nowrap}
+    .tag.ok{background:#e5f4ea;color:#1f6a3a}
+    .tag.accent{background:#f7ead9;color:#9a5b2a}
+    .summary-line{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+    .pill{background:#faf6ee;border:1px solid var(--line);border-radius:999px;
+      padding:4px 10px;font-size:12px;color:var(--muted);white-space:nowrap}
+    .pill b{color:var(--text);font-variant-numeric:tabular-nums}
+    .book-list,.list{border:1px solid var(--line);border-radius:12px;background:#fff;overflow:auto}
+    .book-list{max-height:290px;padding:5px;margin-top:10px}
+    .book-row{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;cursor:pointer}
+    .book-row:hover{background:#faf6ee}
+    .book-row.active{background:#f7eddd;box-shadow:inset 0 0 0 1px #e3c9a4}
+    .book-row .info{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+    .book-row input{margin-top:1px}
+    .row-title{font-weight:600;font-size:14px;line-height:1.45;overflow-wrap:anywhere}
+    .sub-line{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:12px;
+      color:var(--muted);line-height:1.6}
+    .dir{max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .cols{display:grid;grid-template-columns:minmax(250px,.9fr) minmax(0,1.5fr);gap:14px;align-items:start}
+    .col-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+    .col-head strong{font-size:14px}
+    .list{max-height:560px;padding:5px}
+    .pick-row{display:flex;gap:9px;align-items:flex-start;padding:8px 9px;border-radius:10px;cursor:pointer}
+    .pick-row:hover{background:#faf6ee}
+    .pick-row.selected{background:#f7eddd}
+    .pick-row input{margin-top:3px}
+    .pick-row .info{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+    .progress{display:block;height:5px;border-radius:999px;background:#efe7d9;overflow:hidden;margin-top:3px}
+    .progress>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#c9853d,#9a5b2a)}
+    .preview-tag{font:inherit;font-size:11px;line-height:1.5;padding:1px 8px;border-radius:999px;
+      border:1px solid #bcd9c5;background:#e5f4ea;color:#1f6a3a;cursor:pointer;white-space:nowrap}
+    .preview-tag:hover{border-color:#2f7d4f;background:#d8efe1;color:#1f6a3a}
+    .preview-tag.on{border-color:#c9853d;background:#fbf0df;color:#8a4f20}
+    .notice{padding:10px 12px;border-radius:10px;background:#fff8e8;border:1px solid #e8c47a;
+      color:#7a4b13;font-size:13px;margin-bottom:12px;line-height:1.6}
+    .empty{padding:18px 12px;text-align:center;color:var(--muted);font-size:13px}
+    .player{margin-top:14px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;
+      background:#faf6ee}
+    .player-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .player-head strong{font-size:14px}
+    .player-info{font-size:13px;margin:8px 0;overflow-wrap:anywhere}
+    #previewAudio{width:100%;height:38px}
+    .action-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px;
+      padding-top:14px;border-top:1px dashed var(--line)}
+    .action-bar .summary{flex:1;min-width:220px;font-size:13px}
+    .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:#2b2820;
+      color:#f7f0e3;padding:10px 16px;border-radius:10px;font-size:13px;
+      box-shadow:0 8px 28px rgba(0,0,0,.2);max-width:80vw;z-index:50}
+    .toast.error{background:#8f2f25}
+    @media(max-width:800px){
+      .top{flex-direction:column}
+      .cols{grid-template-columns:1fr}
+      .list{max-height:420px}
+      .dir{max-width:100%}
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <h1>📚 语料管理</h1>
+      <div class="sub">管理服务端已经生成的朗读语料：电子书 → 章节列表 × AI 音色；支持全选、多选、试听与删除</div>
+    </div>
+    <div class="top-actions">
+      <a class="btn" href="/batch">⚡ 批量合成</a>
+      <a class="btn" href="/">← 返回朗读台</a>
+    </div>
+  </div>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>电子书</h2>
+      <label class="check"><input type="checkbox" id="allBooks"> 全选</label>
+      <button type="button" class="small danger" id="deleteBooksBtn" disabled>删除所选电子书语料</button>
+      <span class="spacer"></span>
+      <button type="button" class="small" id="refreshBtn">刷新</button>
+    </div>
+    <div class="hint" id="overviewHint">正在读取…</div>
+    <div class="summary-line" id="totalSummary"></div>
+    <div class="book-list" id="bookList"><div class="empty">正在读取…</div></div>
+  </section>
+
+  <section class="card" id="detailCard" hidden>
+    <div class="card-head">
+      <h2 id="detailTitle">选择电子书</h2>
+      <span class="spacer"></span>
+      <span class="hint dir" id="detailDir"></span>
+    </div>
+    <div class="notice" id="jobNotice" hidden></div>
+    <div class="cols">
+      <section class="col">
+        <div class="col-head">
+          <strong>AI 音色</strong>
+          <label class="check"><input type="checkbox" id="allVoices"> 全选</label>
+          <span class="spacer"></span>
+          <span class="hint" id="voiceCount"></span>
+        </div>
+        <div class="list" id="voiceList"></div>
+      </section>
+      <section class="col">
+        <div class="col-head">
+          <strong>章节列表</strong>
+          <label class="check"><input type="checkbox" id="allChapters"> 全选</label>
+          <span class="spacer"></span>
+          <span class="hint" id="chapterCount"></span>
+        </div>
+        <div class="list" id="chapterList"></div>
+      </section>
+    </div>
+
+    <div class="player" id="previewPlayer" hidden>
+      <div class="player-head">
+        <strong>试听</strong>
+        <button type="button" class="small" id="previewPrev" title="上一个块">◀ 上一块</button>
+        <button type="button" class="small" id="previewNext" title="下一个块">下一块 ▶</button>
+        <label class="check"><input type="checkbox" id="previewStep"> 逐块播放</label>
+        <span class="spacer"></span>
+        <button type="button" class="small" id="previewStop">停止试听</button>
+      </div>
+      <div class="player-info" id="previewInfo"></div>
+      <audio id="previewAudio" controls preload="none"></audio>
+      <div class="hint">点章节里的音色标签开始试听；勾选「逐块播放」后，每块播完会自动接着播放下一块；不勾选时只播当前块，可点「下一块」继续。</div>
+    </div>
+
+    <div class="action-bar">
+      <span class="summary" id="selectionSummary">勾选 AI 音色和章节后，可以删除对应语料。</span>
+      <button type="button" class="danger" id="deleteDetailBtn" disabled>删除所选语料</button>
+    </div>
+    <div class="action-bar" id="partialBar">
+      <span class="summary" id="partialInfo">中间生成数据：读取中…</span>
+      <button type="button" class="danger" id="deletePartialBtn" disabled>删除中间生成数据</button>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast" hidden></div>
+
+<script>
+(function () {
+  'use strict';
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => Array.from(document.querySelectorAll(s));
+
+  const S = {
+    books: [],
+    totals: {},
+    selectedBooks: new Set(),
+    activeBookId: '',
+    detail: null,
+    detailToken: 0,
+    selectedVoices: new Set(),
+    selectedChapters: new Set(),
+    deleting: false,
+    preview: null,
+    previewToken: 0,
+    canPlayOpus: null,
+    toastTimer: null
+  };
+
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+  }
+  function fmtInt(n) { return Number(n || 0).toLocaleString('zh-CN'); }
+  function fmtBytes(n) {
+    n = Number(n || 0);
+    if (!n) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+    return (i === 0 ? Math.round(n) : n.toFixed(n >= 100 ? 0 : 1)) + ' ' + units[i];
+  }
+  function fmtDuration(ms) {
+    const total = Math.round(Number(ms || 0) / 1000);
+    if (!total) return '0 秒';
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) return h + ' 小时 ' + m + ' 分';
+    if (m > 0) return m + ' 分 ' + s + ' 秒';
+    return s + ' 秒';
+  }
+  function dateLabel(value) {
+    if (!value) return '';
+    const d = new Date(value);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleString('zh-CN', {
+      hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+    });
+  }
+  function chapterLabel(chapter) {
+    const title = String((chapter && chapter.title) || '').trim();
+    return title || ('第 ' + (Number(chapter && chapter.index || 0) + 1) + ' 章');
+  }
+  function voiceLabel(voice) {
+    return (voice && (voice.voice_name || voice.voice_id || voice.variant_id)) || '未知音色';
+  }
+  function toast(text, isError) {
+    const el = $('#toast');
+    el.textContent = text;
+    el.className = 'toast' + (isError ? ' error' : '');
+    el.hidden = false;
+    clearTimeout(S.toastTimer);
+    S.toastTimer = setTimeout(() => { el.hidden = true; }, isError ? 5200 : 3400);
+  }
+  async function api(path, options) {
+    const res = await fetch(path, Object.assign({ cache: 'no-store' }, options || {}));
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (e) { data = {}; }
+    if (!res.ok) {
+      let detail = data.detail || data.error || data.message || (res.status + ' ' + res.statusText);
+      if (typeof detail !== 'string') detail = JSON.stringify(detail);
+      throw new Error(detail);
+    }
+    return data;
+  }
+
+  /* ---------------- 电子书列表 ---------------- */
+
+  function renderTotals() {
+    const t = S.totals || {};
+    $('#totalSummary').innerHTML =
+      '<span class="pill">电子书 <b>' + fmtInt(t.book_count || S.books.length) + '</b></span>' +
+      '<span class="pill">音色 <b>' + fmtInt(t.voice_count) + '</b></span>' +
+      '<span class="pill">已生成 <b>' + fmtInt(t.chunks_done) + '</b> 块</span>' +
+      '<span class="pill">总大小 <b>' + esc(fmtBytes(t.bytes)) + '</b></span>' +
+      '<span class="pill">总朗读时间 <b>' + esc(fmtDuration(t.duration_ms)) + '</b></span>';
+    $('#overviewHint').textContent = S.books.length
+      ? '已生成朗读语料的电子书共 ' + S.books.length + ' 本。勾选后可批量删除整本语料（只删朗读语料，保留电子书登记，仍可在「批量合成」页选择）；点击书名查看章节列表与 AI 音色明细。'
+      : '还没有已生成的朗读语料。先去「批量合成」生成一套，或从 ebook-library 触发合成。';
+  }
+
+  function updateBookHeader() {
+    const checks = $$('#bookList input[data-book-check]:not(:disabled)');
+    const all = $('#allBooks');
+    const selected = checks.filter(cb => cb.checked).length;
+    all.checked = checks.length > 0 && selected === checks.length;
+    all.indeterminate = selected > 0 && selected < checks.length;
+    all.disabled = !checks.length || S.deleting;
+    const btn = $('#deleteBooksBtn');
+    btn.disabled = S.deleting || S.selectedBooks.size === 0;
+    btn.textContent = S.selectedBooks.size
+      ? '删除所选电子书语料（' + S.selectedBooks.size + '）'
+      : '删除所选电子书语料';
+  }
+
+  function renderBooks() {
+    const box = $('#bookList');
+    if (!S.books.length) {
+      box.innerHTML = '<div class="empty">还没有已生成的朗读语料。先去「批量合成」生成一套，或从 ebook-library 触发合成。</div>';
+      updateBookHeader();
+      return;
+    }
+    box.innerHTML = S.books.map(book => {
+      const active = book.book_id === S.activeBookId;
+      const checked = S.selectedBooks.has(book.book_id) ? ' checked' : '';
+      const disabled = (book.generating || S.deleting) ? ' disabled' : '';
+      return '<div class="book-row' + (active ? ' active' : '') + '" data-book-row="' + esc(book.book_id) + '">' +
+        '<input type="checkbox" data-book-check="' + esc(book.book_id) + '"' + checked + disabled +
+          ' title="选中后可批量删除整本朗读语料">' +
+        '<div class="info">' +
+          '<div class="row-title">《' + esc(book.name || book.book_id) + '》' +
+            (book.generating ? ' <span class="tag accent">生成中</span>' : '') +
+          '</div>' +
+          '<div class="sub-line">' +
+            '<span>book_id：' + esc(book.book_id) + '</span>' +
+            '<span>' + fmtInt(book.total) + ' 章</span>' +
+            '<span>' + fmtInt(book.voice_count) + ' 个音色</span>' +
+            '<span>' + fmtInt(book.chunks_done) + ' 块</span>' +
+            '<span>' + esc(fmtBytes(book.bytes)) + '</span>' +
+            '<span>' + esc(fmtDuration(book.duration_ms)) + '</span>' +
+            (book.updated_at ? '<span>更新 ' + esc(dateLabel(book.updated_at)) + '</span>' : '') +
+          '</div>' +
+        '</div>' +
+        '<button type="button" class="small" data-book-open="' + esc(book.book_id) + '">' +
+          (active ? '当前' : '查看') +
+        '</button>' +
+      '</div>';
+    }).join('');
+    updateBookHeader();
+  }
+
+  /* ---------------- 明细：AI 音色 + 章节列表 ---------------- */
+
+  function hideDetail() {
+    S.detail = null;
+    $('#detailCard').hidden = true;
+  }
+
+  function renderDetailError(message) {
+    S.detail = null;
+    $('#detailCard').hidden = false;
+    $('#detailTitle').textContent = '读取失败';
+    $('#detailDir').textContent = '';
+    $('#detailDir').title = '';
+    $('#jobNotice').hidden = true;
+    $('#voiceList').innerHTML = '<div class="empty">' + esc(message) + '</div>';
+    $('#chapterList').innerHTML = '';
+    $('#voiceCount').textContent = '';
+    $('#chapterCount').textContent = '';
+    $('#selectionSummary').textContent = '';
+    $('#partialInfo').textContent = '';
+    $('#deleteDetailBtn').disabled = true;
+    $('#deletePartialBtn').disabled = true;
+    ['#allVoices', '#allChapters'].forEach(selector => {
+      const el = $(selector);
+      el.checked = false;
+      el.indeterminate = false;
+      el.disabled = true;
+    });
+  }
+
+  function renderDetail() {
+    const d = S.detail;
+    if (!d) { hideDetail(); return; }
+    $('#detailCard').hidden = false;
+    $('#detailTitle').textContent = '《' + (d.name || d.book_id) + '》';
+    const dirEl = $('#detailDir');
+    dirEl.textContent = d.storage_dir ? ('目录：' + d.storage_dir) : '';
+    dirEl.title = d.storage_dir || '';
+    const notice = $('#jobNotice');
+    if (d.generating) {
+      notice.hidden = false;
+      const job = d.active_job || {};
+      notice.textContent = '这本书正在生成朗读语料' +
+        (Number(job.total) ? '（' + fmtInt(job.done) + '/' + fmtInt(job.total) + ' 章）' : '') +
+        '，生成期间暂不能删除所选音色；可以先试听已生成的块，稍后刷新再删除。';
+    } else {
+      notice.hidden = true;
+    }
+    const partialFiles = Number(d.partial_files || 0);
+    const partialBytes = Number(d.partial_bytes || 0);
+    $('#partialInfo').textContent = partialFiles > 0
+      ? '本地中间生成数据（未最终落盘）：' + fmtInt(partialFiles) + ' 个文件，共 ' +
+        fmtBytes(partialBytes) + (d.generating ? '；本书正在生成，先停止任务后再删除' : '')
+      : '本地中间生成数据（未最终落盘）：无';
+    $('#deletePartialBtn').disabled = S.deleting || d.generating || partialFiles <= 0;
+    renderVoices();
+    renderChapters();
+    updateSelection();
+  }
+
+  function renderVoices() {
+    const d = S.detail;
+    if (!d) return;
+    const box = $('#voiceList');
+    if (!d.voices.length) {
+      box.innerHTML = '<div class="empty">这本书还没有任何 AI 音色的朗读语料。</div>';
+    } else {
+      box.innerHTML = d.voices.map(voice => {
+        const checked = S.selectedVoices.has(voice.variant_id);
+        const pct = Number(voice.chunks_total) > 0
+          ? Math.min(100, Math.round(Number(voice.chunks_done) / Number(voice.chunks_total) * 1000) / 10)
+          : (Number(voice.chunks_done) > 0 ? 100 : 0);
+        const speedTag = Math.abs(Number(voice.speed || 1) - 1) > 1e-6
+          ? ' <span class="tag">语速 ' + esc(voice.speed) + '</span>' : '';
+        return '<div class="pick-row' + (checked ? ' selected' : '') + '" data-voice-row="' + esc(voice.variant_id) + '">' +
+          '<input type="checkbox" data-voice="' + esc(voice.variant_id) + '"' +
+            (checked ? ' checked' : '') + (S.deleting ? ' disabled' : '') + '>' +
+          '<div class="info">' +
+            '<div class="row-title">' + esc(voiceLabel(voice)) +
+              (voice.default ? ' <span class="tag ok">默认</span>' : '') + speedTag +
+            '</div>' +
+            '<div class="sub-line">' +
+              '<span>' + esc(voice.variant_id) + '</span>' +
+              '<span>' + fmtInt(voice.done_chapters) + '/' + fmtInt(voice.total_chapters) + ' 章</span>' +
+              '<span>' + fmtInt(voice.chunks_done) + '/' + fmtInt(voice.chunks_total) + ' 块</span>' +
+              '<span>' + esc(fmtBytes(voice.bytes)) + '</span>' +
+              '<span>' + esc(fmtDuration(voice.duration_ms)) + '</span>' +
+            '</div>' +
+            '<span class="progress"><i style="width:' + pct + '%"></i></span>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+    $('#voiceCount').textContent = '共 ' + d.voices.length + ' 个';
+  }
+
+  function renderChapters() {
+    const d = S.detail;
+    if (!d) return;
+    const box = $('#chapterList');
+    if (!d.chapters.length) {
+      box.innerHTML = '<div class="empty">这本书没有可识别的章节。</div>';
+      $('#chapterCount').textContent = '';
+      return;
+    }
+    box.innerHTML = d.chapters.map(chapter => {
+      const index = Number(chapter.index);
+      const checked = S.selectedChapters.has(index);
+      const tags = [];
+      d.voices.forEach(voice => {
+        const cells = voice.chapters || {};
+        const cell = cells[String(index)];
+        if (!cell || !(Number(cell.chunks_done) > 0)) return;
+        const on = S.selectedVoices.has(voice.variant_id) ? ' on' : '';
+        tags.push('<button type="button" class="preview-tag voice-tag' + on + '"' +
+          ' data-preview-voice="' + esc(voice.variant_id) + '"' +
+          ' data-preview-chapter="' + index + '"' +
+          ' title="试听《' + esc(voiceLabel(voice)) + '》在本章的朗读内容，可按块逐步试听">▶ ' +
+          esc(voiceLabel(voice)) + ' · ' + fmtInt(cell.chunks_done) + ' 块' +
+          (cell.ready ? ' ✓' : '') + '</button>');
+      });
+      return '<div class="pick-row' + (checked ? ' selected' : '') + '" data-chapter-row="' + index + '">' +
+        '<input type="checkbox" data-chapter="' + index + '"' +
+          (checked ? ' checked' : '') + (S.deleting ? ' disabled' : '') + '>' +
+        '<div class="info">' +
+          '<div class="row-title">' + esc(chapterLabel(chapter)) + '</div>' +
+          '<div class="sub-line">' +
+            '<span>第 ' + (index + 1) + ' 章</span>' +
+            '<span>' + fmtInt(chapter.sentences) + ' 句</span>' +
+            '<span>' + fmtInt(chapter.chars) + ' 字</span>' +
+            tags.join('') +
+            (tags.length ? '' : '<span class="tag">暂无朗读数据</span>') +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+    $('#chapterCount').textContent = '共 ' + d.chapters.length + ' 章 · 点 ▶ 标签试听';
+  }
+
+  function selectionStats() {
+    const d = S.detail;
+    const out = { pairs: 0, chunks: 0, bytes: 0, voices: 0, chapters: S.selectedChapters.size, wholeVoice: false };
+    if (!d) return out;
+    out.wholeVoice = d.chapters.length > 0 && S.selectedChapters.size >= d.chapters.length;
+    d.voices.forEach(voice => {
+      if (!S.selectedVoices.has(voice.variant_id)) return;
+      out.voices += 1;
+      const cells = voice.chapters || {};
+      S.selectedChapters.forEach(index => {
+        const cell = cells[String(index)];
+        if (!cell || !(Number(cell.chunks_done) > 0)) return;
+        out.pairs += 1;
+        out.chunks += Number(cell.chunks_done);
+        out.bytes += Number(cell.bytes || 0);
+      });
+    });
+    return out;
+  }
+
+  function updateSelection() {
+    const d = S.detail;
+    const voiceChecks = d ? $$('#voiceList input[data-voice]') : [];
+    const chapterChecks = d ? $$('#chapterList input[data-chapter]') : [];
+    const stats = selectionStats();
+    const allVoices = $('#allVoices');
+    const allChapters = $('#allChapters');
+    allVoices.checked = voiceChecks.length > 0 && stats.voices === voiceChecks.length;
+    allVoices.indeterminate = stats.voices > 0 && stats.voices < voiceChecks.length;
+    allVoices.disabled = !d || !voiceChecks.length || S.deleting;
+    allChapters.checked = chapterChecks.length > 0 && S.selectedChapters.size === chapterChecks.length;
+    allChapters.indeterminate = S.selectedChapters.size > 0 && S.selectedChapters.size < chapterChecks.length;
+    allChapters.disabled = !d || !chapterChecks.length || S.deleting;
+    $$('#chapterList [data-preview-voice]').forEach(btn => {
+      btn.classList.toggle('on', S.selectedVoices.has(btn.dataset.previewVoice));
+    });
+    const summary = $('#selectionSummary');
+    const delBtn = $('#deleteDetailBtn');
+    delBtn.disabled = !d || S.deleting || !!(d && d.generating) ||
+      stats.voices <= 0 || S.selectedChapters.size <= 0 || stats.pairs <= 0;
+    if (!d) {
+      summary.textContent = '选择一本电子书查看章节与 AI 音色。';
+      return;
+    }
+    if (d.generating) {
+      summary.textContent = '这本书正在生成语料，生成期间暂不能删除。';
+      return;
+    }
+    if (!stats.voices && !S.selectedChapters.size) {
+      summary.textContent = '勾选 AI 音色和章节后，可以删除对应语料；点章节里的 ▶ 标签可以试听。';
+      return;
+    }
+    if (!stats.voices) {
+      summary.textContent = '已选 ' + S.selectedChapters.size + ' 章 · 请再勾选要删除的 AI 音色';
+      return;
+    }
+    if (!S.selectedChapters.size) {
+      summary.textContent = '已选 ' + stats.voices + ' 个音色 · 请再勾选要删除的章节';
+      return;
+    }
+    if (!stats.pairs) {
+      summary.textContent = '已选 ' + S.selectedChapters.size + ' 章 × ' + stats.voices +
+        ' 个音色：所选范围没有可删除的语料';
+      return;
+    }
+    const scope = stats.wholeVoice
+      ? ('全部 ' + d.chapters.length + ' 章（整套音色）')
+      : (S.selectedChapters.size + ' 章');
+    summary.textContent = '已选 ' + scope + ' × ' + stats.voices + ' 个音色：将删除 ' +
+      fmtInt(stats.pairs) + ' 个章节·音色条目，共 ' + fmtInt(stats.chunks) + ' 块、' +
+      esc(fmtBytes(stats.bytes));
+  }
+
+  /* ---------------- 试听（按块逐步播放） ---------------- */
+
+  function stopPreview() {
+    S.previewToken += 1;
+    const audio = $('#previewAudio');
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    S.preview = null;
+    $('#previewPlayer').hidden = true;
+  }
+
+  function previewChunkUrl(preview, chunk) {
+    const base = '/api/v1/reader/books/' + encodeURIComponent(preview.bookId) +
+      '/chapters/' + encodeURIComponent(preview.chapter) +
+      '/chunks/' + encodeURIComponent(chunk.index) +
+      '/audio?voice=' + encodeURIComponent(preview.variantId);
+    if (S.canPlayOpus == null) {
+      try {
+        const probe = document.createElement('audio');
+        S.canPlayOpus = !!(probe.canPlayType && probe.canPlayType('audio/ogg; codecs="opus"'));
+      } catch (e) {
+        S.canPlayOpus = false;
+      }
+    }
+    return base + (S.canPlayOpus ? '' : '&format=m4a');
+  }
+
+  function renderPreview() {
+    const p = S.preview;
+    const box = $('#previewPlayer');
+    if (!p) { box.hidden = true; return; }
+    box.hidden = false;
+    const audio = $('#previewAudio');
+    const chunk = p.chunks[p.pos];
+    const total = p.chunks.length;
+    let state = '';
+    if (p.finished) {
+      state = (p.pos + 1 >= total) ? ' · 本章已播放完' : ' · 本块播完，点「下一块」继续';
+    } else if (audio.paused) {
+      state = ' · 已暂停';
+    } else {
+      state = ' · 播放中';
+    }
+    const name = (S.detail && S.detail.book_id === p.bookId)
+      ? (S.detail.name || p.bookId)
+      : p.bookId;
+    $('#previewInfo').textContent = '试听《' + name + '》' + p.chapterTitle + ' · ' +
+      p.voiceName + ' · 第 ' + (p.pos + 1) + '/' + total + ' 块（块号 ' + chunk.index +
+      '，本块 ' + chunk.count + ' 句）' + state;
+    $('#previewPrev').disabled = p.pos <= 0;
+    $('#previewNext').disabled = p.pos >= total - 1;
+  }
+
+  function playPreviewChunk(pos) {
+    const p = S.preview;
+    if (!p || pos < 0 || pos >= p.chunks.length) return;
+    p.pos = pos;
+    p.finished = false;
+    const audio = $('#previewAudio');
+    audio.src = previewChunkUrl(p, p.chunks[pos]);
+    const attempt = audio.play();
+    if (attempt && typeof attempt.catch === 'function') {
+      attempt.catch(err => {
+        if (err && err.name === 'AbortError') return;
+        toast('播放失败：' + ((err && err.message) || '浏览器不允许自动播放，请点播放按钮'), true);
+      });
+    }
+    renderPreview();
+  }
+
+  async function startPreview(variantId, chapterIndex) {
+    const d = S.detail;
+    if (!d) return;
+    const voice = d.voices.find(v => v.variant_id === variantId);
+    const chapter = d.chapters.find(c => Number(c.index) === Number(chapterIndex));
+    if (!voice || !chapter) return;
+    const token = ++S.previewToken;
+    try {
+      const detail = await api('/api/v1/reader/books/' + encodeURIComponent(d.book_id) +
+        '/chapters/' + encodeURIComponent(chapterIndex) +
+        '?voice=' + encodeURIComponent(variantId));
+      if (token !== S.previewToken) return;
+      if (!S.detail || S.detail.book_id !== d.book_id) return;
+      const chunks = (detail.chunks || [])
+        .filter(chunk => chunk.ready)
+        .sort((a, b) => Number(a.index) - Number(b.index));
+      if (!chunks.length) {
+        toast('这一章在该音色下还没有可试听的块', true);
+        return;
+      }
+      S.preview = {
+        bookId: d.book_id,
+        variantId: variantId,
+        voiceName: voiceLabel(voice),
+        chapter: Number(chapterIndex),
+        chapterTitle: chapterLabel(chapter),
+        chunks: chunks,
+        pos: 0,
+        finished: false
+      };
+      $('#previewPlayer').hidden = false;
+      playPreviewChunk(0);
+    } catch (err) {
+      if (token !== S.previewToken) return;
+      toast('试听加载失败：' + err.message, true);
+    }
+  }
+
+  /* ---------------- 加载 / 切换电子书 ---------------- */
+
+  async function loadDetail(id) {
+    const token = ++S.detailToken;
+    stopPreview();
+    const card = $('#detailCard');
+    card.hidden = false;
+    $('#detailTitle').textContent = '读取中…';
+    $('#detailDir').textContent = '';
+    $('#detailDir').title = '';
+    $('#jobNotice').hidden = true;
+    $('#voiceList').innerHTML = '<div class="empty">读取中…</div>';
+    $('#chapterList').innerHTML = '<div class="empty">读取中…</div>';
+    $('#voiceCount').textContent = '';
+    $('#chapterCount').textContent = '';
+    $('#selectionSummary').textContent = '读取中…';
+    $('#partialInfo').textContent = '中间生成数据：读取中…';
+    $('#deleteDetailBtn').disabled = true;
+    $('#deletePartialBtn').disabled = true;
+    ['#allVoices', '#allChapters'].forEach(selector => {
+      const el = $(selector);
+      el.checked = false;
+      el.indeterminate = false;
+      el.disabled = true;
+    });
+    try {
+      const detail = await api('/api/v1/reader/books/' + encodeURIComponent(id) + '/corpus');
+      if (token !== S.detailToken || S.activeBookId !== id) return;
+      S.detail = detail;
+      const voiceIds = new Set(detail.voices.map(v => v.variant_id));
+      S.selectedVoices = new Set(Array.from(S.selectedVoices).filter(v => voiceIds.has(v)));
+      const chapterIds = new Set(detail.chapters.map(c => Number(c.index)));
+      S.selectedChapters = new Set(
+        Array.from(S.selectedChapters).map(Number).filter(i => chapterIds.has(i))
+      );
+      renderDetail();
+    } catch (err) {
+      if (token !== S.detailToken) return;
+      renderDetailError('读取语料明细失败：' + err.message);
+    }
+  }
+
+  function selectBook(id) {
+    if (!id || S.deleting || id === S.activeBookId) return;
+    S.activeBookId = id;
+    S.selectedVoices = new Set();
+    S.selectedChapters = new Set();
+    renderBooks();
+    loadDetail(id);
+  }
+
+  async function loadOverview() {
+    $('#overviewHint').textContent = '正在读取语料列表…';
+    $('#refreshBtn').disabled = true;
+    try {
+      const data = await api('/api/v1/reader/corpus');
+      S.books = data.books || [];
+      S.totals = data;
+      const byId = new Map(S.books.map(book => [book.book_id, book]));
+      S.selectedBooks = new Set(Array.from(S.selectedBooks).filter(id => {
+        const book = byId.get(id);
+        return book && !book.generating;
+      }));
+      if (!S.activeBookId || !byId.has(S.activeBookId)) {
+        S.activeBookId = S.books.length ? S.books[0].book_id : '';
+      }
+      renderTotals();
+      renderBooks();
+      if (S.activeBookId) {
+        await loadDetail(S.activeBookId);
+      } else {
+        stopPreview();
+        hideDetail();
+      }
+    } catch (err) {
+      $('#overviewHint').textContent = '';
+      $('#totalSummary').innerHTML = '';
+      $('#bookList').innerHTML = '<div class="empty">读取语料列表失败：' + esc(err.message) + '</div>';
+      const all = $('#allBooks');
+      all.checked = false;
+      all.indeterminate = false;
+      all.disabled = true;
+      $('#deleteBooksBtn').disabled = true;
+      stopPreview();
+      hideDetail();
+      toast('读取语料列表失败：' + err.message, true);
+    } finally {
+      $('#refreshBtn').disabled = false;
+    }
+  }
+
+  /* ---------------- 删除 ---------------- */
+
+  async function deleteSelectedBooks() {
+    if (S.deleting) return;
+    const books = S.books.filter(book => S.selectedBooks.has(book.book_id) && !book.generating);
+    if (!books.length) {
+      toast('先勾选要删除的电子书（正在生成的书不能删除）', true);
+      return;
+    }
+    const totalBytes = books.reduce((sum, book) => sum + Number(book.bytes || 0), 0);
+    const totalChunks = books.reduce((sum, book) => sum + Number(book.chunks_done || 0), 0);
+    const names = books.slice(0, 10).map(book => '《' + (book.name || book.book_id) + '》').join('、') +
+      (books.length > 10 ? ' 等 ' + books.length + ' 本' : '');
+    const message = '确定删除所选 ' + books.length + ' 本电子书的全部朗读语料？\n\n' + names +
+      '\n\n将删除约 ' + fmtBytes(totalBytes) + ' 语料（' + fmtInt(totalChunks) + ' 块）。' +
+      '\n只删除朗读语料（各音色版本的音频与块清单），保留电子书登记与章节文本，不动小说源文件；' +
+      '删除后这些电子书仍会出现在「批量合成」页的已收录列表里，需要重新合成才能恢复语料。';
+    if (!confirm(message)) return;
+    S.deleting = true;
+    stopPreview();
+    renderBooks();
+    if (S.detail) renderDetail();
+    const errors = [];
+    let done = 0;
+    for (const book of books) {
+      try {
+        const variantIds = (book.voices || [])
+          .map(voice => voice.variant_id)
+          .filter(Boolean);
+        if (variantIds.length) {
+          await api('/api/v1/reader/books/' + encodeURIComponent(book.book_id) + '/corpus/delete', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ voices: variantIds, chapters: null })
+          });
+        }
+        done += 1;
+        S.selectedBooks.delete(book.book_id);
+      } catch (err) {
+        errors.push('《' + (book.name || book.book_id) + '》：' + err.message);
+      }
+    }
+    S.deleting = false;
+    if (done > 0 && books.some(book => book.book_id === S.activeBookId)) {
+      S.activeBookId = '';
+      S.detail = null;
+      S.selectedVoices = new Set();
+      S.selectedChapters = new Set();
+    }
+    if (errors.length) {
+      toast('已删除 ' + done + ' 本，' + errors.length + ' 本失败：' + errors.join('；'), true);
+    } else {
+      toast('已删除 ' + done + ' 本电子书的朗读语料');
+    }
+    await loadOverview();
+  }
+
+  async function deleteSelectedCorpus() {
+    const d = S.detail;
+    if (!d || S.deleting || d.generating) return;
+    const variantIds = Array.from(S.selectedVoices)
+      .filter(id => d.voices.some(voice => voice.variant_id === id));
+    const chapterIds = Array.from(S.selectedChapters).map(Number)
+      .filter(index => d.chapters.some(chapter => Number(chapter.index) === index))
+      .sort((a, b) => a - b);
+    if (!variantIds.length) { toast('先勾选要删除的 AI 音色', true); return; }
+    if (!chapterIds.length) { toast('先勾选要删除的章节', true); return; }
+    const stats = selectionStats();
+    if (!stats.pairs) { toast('所选范围没有可删除的朗读语料', true); return; }
+    const whole = chapterIds.length >= d.chapters.length;
+    const names = d.voices
+      .filter(voice => variantIds.indexOf(voice.variant_id) >= 0)
+      .map(voiceLabel);
+    let chapterText;
+    if (whole) {
+      chapterText = '章节：全部 ' + chapterIds.length + ' 章（将删除所选音色的整套语料）';
+    } else if (chapterIds.length <= 12) {
+      chapterText = '章节：' + chapterIds.map(index => '第 ' + (index + 1) + ' 章').join('、');
+    } else {
+      chapterText = '章节：' + chapterIds.slice(0, 12)
+        .map(index => '第 ' + (index + 1) + ' 章').join('、') + ' 等 ' + chapterIds.length + ' 章';
+    }
+    const message = '确定删除《' + (d.name || d.book_id) + '》的朗读语料？\n\n' +
+      '音色：' + names.join('、') + '\n' + chapterText + '\n\n' +
+      '将删除 ' + fmtInt(stats.pairs) + ' 个章节·音色条目，共 ' + fmtInt(stats.chunks) +
+      ' 块、' + fmtBytes(stats.bytes) + '。\n' +
+      '只删除所选音色在所选章节下的语料，其它音色、其它章节不受影响；删除后需要重新合成才能恢复。';
+    if (!confirm(message)) return;
+    S.deleting = true;
+    stopPreview();
+    renderDetail();
+    updateBookHeader();
+    try {
+      const res = await api('/api/v1/reader/books/' + encodeURIComponent(d.book_id) + '/corpus/delete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          voices: variantIds,
+          chapters: whole ? null : chapterIds
+        })
+      });
+      S.selectedVoices = new Set();
+      S.selectedChapters = new Set();
+      toast('已删除 ' + fmtInt(res.deleted_chapters) + ' 个章节·音色条目，' +
+        fmtInt(res.deleted_chunks) + ' 块，释放 ' + fmtBytes(res.freed_bytes));
+    } catch (err) {
+      toast('删除失败：' + err.message, true);
+    } finally {
+      S.deleting = false;
+      await loadOverview();
+    }
+  }
+
+  async function deleteBookPartials() {
+    const d = S.detail;
+    if (!d || S.deleting) return;
+    if (d.generating) {
+      toast('这本书正在生成朗读语料，先停止任务再删除中间生成数据', true);
+      return;
+    }
+    const files = Number(d.partial_files || 0);
+    const bytes = Number(d.partial_bytes || 0);
+    if (files <= 0) {
+      toast('这本书没有可删除的中间生成数据');
+      return;
+    }
+    const message = '确定删除《' + (d.name || d.book_id) + '》的全部中间生成数据？\n\n' +
+      '将删除 ' + fmtInt(files) + ' 个未最终落盘的中间文件（' + fmtBytes(bytes) + '）。\n' +
+      '只删除本地中间文件，不影响已生成的最终语料；删除后这些块下次合成需要重新生成。';
+    if (!confirm(message)) return;
+    S.deleting = true;
+    stopPreview();
+    renderDetail();
+    updateBookHeader();
+    try {
+      const res = await api('/api/v1/reader/books/' + encodeURIComponent(d.book_id) +
+        '/corpus/partials/delete', { method: 'POST' });
+      toast('已删除 ' + fmtInt(res.deleted_files) + ' 个中间文件，释放 ' +
+        fmtBytes(res.freed_bytes));
+    } catch (err) {
+      toast('删除中间生成数据失败：' + err.message, true);
+    } finally {
+      S.deleting = false;
+      await loadOverview();
+    }
+  }
+
+  /* ---------------- 事件 ---------------- */
+
+  $('#allBooks').addEventListener('change', e => {
+    const checked = e.target.checked;
+    if (checked) {
+      S.books.forEach(book => { if (!book.generating) S.selectedBooks.add(book.book_id); });
+    } else {
+      S.selectedBooks.clear();
+    }
+    renderBooks();
+  });
+
+  $('#bookList').addEventListener('change', e => {
+    const cb = e.target.closest('input[data-book-check]');
+    if (!cb) return;
+    if (cb.checked) S.selectedBooks.add(cb.dataset.bookCheck);
+    else S.selectedBooks.delete(cb.dataset.bookCheck);
+    updateBookHeader();
+  });
+
+  $('#bookList').addEventListener('click', e => {
+    if (e.target.matches('input[type=checkbox]')) return;
+    const row = e.target.closest('[data-book-row]');
+    if (!row) return;
+    selectBook(row.dataset.bookRow);
+  });
+
+  $('#deleteBooksBtn').addEventListener('click', deleteSelectedBooks);
+  $('#deleteDetailBtn').addEventListener('click', deleteSelectedCorpus);
+  $('#deletePartialBtn').addEventListener('click', deleteBookPartials);
+  $('#refreshBtn').addEventListener('click', () => { if (!S.deleting) loadOverview(); });
+
+  $('#allVoices').addEventListener('change', e => {
+    const d = S.detail;
+    if (!d) return;
+    const checked = e.target.checked;
+    if (checked) d.voices.forEach(voice => S.selectedVoices.add(voice.variant_id));
+    else S.selectedVoices.clear();
+    $$('#voiceList input[data-voice]').forEach(cb => {
+      cb.checked = checked;
+      const row = cb.closest('.pick-row');
+      if (row) row.classList.toggle('selected', checked);
+    });
+    updateSelection();
+  });
+
+  $('#allChapters').addEventListener('change', e => {
+    const d = S.detail;
+    if (!d) return;
+    const checked = e.target.checked;
+    if (checked) d.chapters.forEach(chapter => S.selectedChapters.add(Number(chapter.index)));
+    else S.selectedChapters.clear();
+    $$('#chapterList input[data-chapter]').forEach(cb => {
+      cb.checked = checked;
+      const row = cb.closest('.pick-row');
+      if (row) row.classList.toggle('selected', checked);
+    });
+    updateSelection();
+  });
+
+  function applyVoiceCheck(cb) {
+    const id = cb.dataset.voice;
+    if (cb.checked) S.selectedVoices.add(id);
+    else S.selectedVoices.delete(id);
+    const row = cb.closest('.pick-row');
+    if (row) row.classList.toggle('selected', cb.checked);
+    updateSelection();
+  }
+
+  function applyChapterCheck(cb) {
+    const index = Number(cb.dataset.chapter);
+    if (cb.checked) S.selectedChapters.add(index);
+    else S.selectedChapters.delete(index);
+    const row = cb.closest('.pick-row');
+    if (row) row.classList.toggle('selected', cb.checked);
+    updateSelection();
+  }
+
+  $('#voiceList').addEventListener('change', e => {
+    const cb = e.target.closest('input[data-voice]');
+    if (cb) applyVoiceCheck(cb);
+  });
+  $('#voiceList').addEventListener('click', e => {
+    if (e.target.matches('input[type=checkbox]')) return;
+    const row = e.target.closest('[data-voice-row]');
+    if (!row) return;
+    const cb = row.querySelector('input[data-voice]');
+    if (!cb || cb.disabled) return;
+    cb.checked = !cb.checked;
+    applyVoiceCheck(cb);
+  });
+
+  $('#chapterList').addEventListener('change', e => {
+    const cb = e.target.closest('input[data-chapter]');
+    if (cb) applyChapterCheck(cb);
+  });
+  $('#chapterList').addEventListener('click', e => {
+    const previewBtn = e.target.closest('[data-preview-voice]');
+    if (previewBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      startPreview(previewBtn.dataset.previewVoice, Number(previewBtn.dataset.previewChapter));
+      return;
+    }
+    if (e.target.matches('input[type=checkbox]')) return;
+    const row = e.target.closest('[data-chapter-row]');
+    if (!row) return;
+    const cb = row.querySelector('input[data-chapter]');
+    if (!cb || cb.disabled) return;
+    cb.checked = !cb.checked;
+    applyChapterCheck(cb);
+  });
+
+  const previewAudio = $('#previewAudio');
+  previewAudio.addEventListener('ended', () => {
+    const p = S.preview;
+    if (!p) return;
+    p.finished = true;
+    if (p.pos + 1 < p.chunks.length && $('#previewStep').checked) {
+      playPreviewChunk(p.pos + 1);
+      return;
+    }
+    renderPreview();
+  });
+  previewAudio.addEventListener('play', renderPreview);
+  previewAudio.addEventListener('pause', renderPreview);
+  previewAudio.addEventListener('error', () => {
+    if (S.preview && previewAudio.getAttribute('src')) {
+      toast('试听音频加载失败：可能格式不受支持或服务端缺少 ffmpeg，可换一块/换浏览器重试', true);
+    }
+    renderPreview();
+  });
+  $('#previewPrev').addEventListener('click', () => {
+    const p = S.preview;
+    if (p && p.pos > 0) playPreviewChunk(p.pos - 1);
+  });
+  $('#previewNext').addEventListener('click', () => {
+    const p = S.preview;
+    if (p && p.pos + 1 < p.chunks.length) playPreviewChunk(p.pos + 1);
+  });
+  $('#previewStop').addEventListener('click', () => {
+    stopPreview();
+  });
+
+  loadOverview();
+})();
+</script>
+</body>
+</html>

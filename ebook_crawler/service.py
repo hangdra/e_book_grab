@@ -3938,6 +3938,7 @@ class LibraryService:
         active = self.db.active_tasks_for_book(book_id)
         return {
             "book": self._public_book(book, active[0] if active else None),
+            "last_listened": self.db.last_listened(book_id),
             "failed_count": sum(
                 1 for chapter in chapter_rows if not chapter["crawled"]
             ),

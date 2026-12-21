@@ -109,6 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", help="监听地址（默认 127.0.0.1）")
     parser.add_argument("--port", type=int, help="监听端口（默认 8111）")
     parser.add_argument("--open", action="store_true", help="启动后自动在浏览器打开后台")
+    parser.add_argument("--tts", action="store_true", help="启动本机语音合成子服务")
     args = parser.parse_args(argv)
 
     _configure_logging()
@@ -153,6 +154,11 @@ def main(argv: list[str] | None = None) -> int:
         print("请确认端口未被占用，或使用 --port 指定其他端口。", file=sys.stderr)
         return 1
 
+    if args.tts:
+        try:
+            server.local_speech.control("start")
+        except Exception as exc:
+            logger.warning("本机合成服务未启动：%s",exc)
     actual_host, actual_port = server.server_address[:2]
     display_host = "127.0.0.1" if actual_host in ("0.0.0.0", "::") else actual_host
     url = f"http://{display_host}:{actual_port}/"

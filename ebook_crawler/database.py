@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from .narration import SCHEMA as NARRATION_SCHEMA
+
 
 def now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -566,6 +568,7 @@ class Database:
                 connection.execute(
                     "ALTER TABLE chapter_contents ADD COLUMN simplified_at TEXT"
                 )
+            connection.executescript(NARRATION_SCHEMA)
             # 旧版本把卷条目也算进了 total_chapters / crawled_chapters，而
             # 目录接口和页面只把真正的章节当章。这里按同一口径重算已有书，
             # 避免书卡片上的总数和章节管理里的数量不一致。
@@ -1550,6 +1553,17 @@ class Database:
                 (book_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def last_listened(self, book_id: str) -> dict[str, Any] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT c.legacy_idx AS idx, c.title, m.edition
+                   FROM reading_marks m JOIN chapters c ON c.id=m.chapter_id
+                   JOIN chapter_contents cc ON cc.chapter_id=c.id
+                   WHERE c.book_id=? ORDER BY m.rowid DESC LIMIT 1""",
+                (book_id,),
+            ).fetchone()
+        return dict(row) if row else None
 
     def get_chapter_by_url(self, book_id: str, url: str) -> dict[str, Any] | None:
         with self._connection() as connection:
