@@ -3344,14 +3344,17 @@ class Library:
 
     def _tts_bytes(self, base: str, path: str, timeout: int = TTS_META_TIMEOUT,
                    limit: int = 64 * 1024 * 1024, method: str = "GET",
-                   payload: dict | None = None) -> tuple[bytes, dict]:
+                   payload: dict | bytes | None = None) -> tuple[bytes, dict]:
         url = base.rstrip("/") + path
         body = None
         headers = {
             "User-Agent": f"{APP_ID}/{APP_VERSION}",
             "Accept": "*/*",
         }
-        if payload is not None:
+        if isinstance(payload, bytes):
+            body = payload
+            headers["Content-Type"] = "application/octet-stream"
+        elif payload is not None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         try:
@@ -5157,6 +5160,34 @@ class Library:
             "local_books": self.local_books_brief(),
             "message": message,
         }
+
+    def push_ebook(self, service_id: str, book_id: str) -> dict:
+        base = normalize_service_url(self._service_raw(service_id)["url"])
+        book = self.get_book_raw(book_id)
+        path, sig = self._content_signature(book)
+        if not sig:
+            raise ApiError(404, "本地电子书文件不存在")
+        if sig[0] > 60 * 1024 * 1024:
+            raise ApiError(413, "电子书超过 60 MB")
+        # Keep one snapshot and avoid caching entire books during bulk uploads.
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise ApiError(400, "无法读取本地电子书") from exc
+        summary = bookid.parse_book_identity(bookid.decode_book_bytes(raw))["summary"]
+        endpoint = "/api/v1/reader/ebook-sync/" + summary["book_md5"]
+        check = self._tts_get_json(base, endpoint)
+        if check.get("exists") is True:
+            return {"imported": False}
+        if check.get("exists") is not False:
+            raise ApiError(502, "远端未确认电子书是否存在")
+        query = urlencode({"name": book["name"], "work_id": book.get("work_id") or ""})
+        data, _ = self._tts_bytes(base, endpoint + "?" + query, method="POST",
+                                  payload=raw, timeout=180)
+        result = self._tts_decode_json(data)
+        if not isinstance(result.get("imported"), bool):
+            raise ApiError(502, "远端未确认导入结果")
+        return {"imported": result["imported"]}
 
     def _remote_books(self, base: str) -> list[dict]:
         payload = self._tts_get_json(base, "/api/v1/reader/books")

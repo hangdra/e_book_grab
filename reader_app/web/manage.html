@@ -295,6 +295,10 @@
   .service-status{ flex:0 0 auto; font-size:11.5px; color:var(--muted); min-width:112px; text-align:right; }
   .service-status.ok{ color:var(--ok); }
   .service-status.off{ color:var(--danger); }
+  #pushList label{ padding:9px 0; border-bottom:1px solid var(--line); cursor:pointer; }
+  #pushList span{ flex:1; min-width:0; overflow-wrap:anywhere; color:var(--ink); }
+  #pushList small{ color:var(--muted); }
+  #pushList strong{ max-width:44%; overflow-wrap:anywhere; }
   .service-actions{ display:flex; gap:6px; flex-wrap:wrap; }
 
   /* ---------- 朗读数据同步 ---------- */
@@ -905,6 +909,18 @@
   </div>
 </dialog>
 
+<dialog id="pushDialog" aria-labelledby="pushTitle">
+  <div class="dlg-head"><h2 id="pushTitle">同步本地电子书</h2><button class="icon-btn x" data-close>×</button></div>
+  <div class="dlg-body">
+    <strong id="pushTarget"></strong>
+    <p class="hint">只上传 TXT，不同步朗读语料，也不启动合成。相同正文自动跳过。</p>
+    <div class="field"><input type="search" id="pushSearch" placeholder="搜索书名或文件名" aria-label="搜索书名或文件名"></div>
+    <label class="check" style="margin:12px 0"><input type="checkbox" id="pushAll"> 全选搜索结果</label>
+    <div id="pushList" style="max-height:38vh;overflow:auto"></div>
+    <p id="pushStatus" role="status" class="hint"></p>
+  </div>
+  <div class="dlg-foot"><button class="btn" data-close>关闭</button><button class="btn primary" id="pushStart">开始同步</button></div>
+</dialog>
 <dialog id="localDialog">
   <div class="dlg-head"><h2>本机语音合成</h2><button class="icon-btn x" data-close>×</button></div>
   <div class="dlg-body">
@@ -2344,6 +2360,7 @@
         '<div class="service-status ' + st.cls + '">' + esc(st.text) + '</div>' +
         '<div class="service-actions">' +
           '<button class="btn small" data-act="browse" title="查看这个朗读服务端有哪些书、音色和章节，可下载需要的语料">查看</button>' +
+          '<button class="btn small" data-act="push-ebook">同步本地电子书</button>' +
           '<button class="btn small" data-act="probe"' + (S.probing.has(s.id) ? ' disabled' : '') + '>测试连接</button>' +
           (s.is_default ? '' : '<button class="btn small" data-act="default">设为默认</button>') +
           '<button class="btn small" data-act="copy">复制</button>' +
@@ -2351,6 +2368,86 @@
           '<button class="btn small danger" data-act="delete">删除</button>' +
         '</div>' +
       '</article>';
+  }
+
+  function openPushDialog(service) {
+    const dlg = $('#pushDialog'), list = $('#pushList'), search = $('#pushSearch');
+    const all = $('#pushAll'), start = $('#pushStart'), status = $('#pushStatus');
+    $('#pushTarget').textContent = service.name + ' · ' + service.url;
+    search.value = '';
+    status.textContent = '';
+    const rows = S.data.books.map(book => {
+      const label = document.createElement('label');
+      label.className = 'check';
+      const name = book.name || '未命名';
+      label.innerHTML = '<input type="checkbox"><span>' + esc(name) +
+        '<br><small>' + esc(book.book_path || '') + '</small></span><strong></strong>';
+      const box = label.querySelector('input'), result = label.querySelector('strong');
+      box.disabled = !book.book_exists;
+      if (box.disabled) result.textContent = '文件缺失';
+      return {book, label, box, result, text: label.textContent.toLowerCase()};
+    });
+    list.replaceChildren(...rows.map(row => row.label));
+    const empty = document.createElement('p');
+    empty.textContent = rows.length ? '没有匹配的电子书' : '本地书架暂无电子书';
+    list.append(empty);
+    let busy = false;
+    function update() {
+      const visible = rows.filter(r => r.label.style.display !== 'none');
+      const available = visible.filter(r => !r.box.disabled);
+      empty.hidden = !!visible.length;
+      all.disabled = busy || !available.length;
+      all.checked = !!available.length && available.every(r => r.box.checked);
+      all.indeterminate = !all.checked && available.some(r => r.box.checked);
+      const count = rows.filter(r => r.box.checked).length;
+      start.disabled = busy || !count;
+      start.textContent = busy ? '同步中…' : '开始同步（' + count + '）';
+    }
+    search.oninput = () => {
+      const q = search.value.trim().toLowerCase();
+      rows.forEach(r => r.label.style.display = r.text.includes(q) ? '' : 'none');
+      update();
+    };
+    all.onchange = () => {
+      for (const r of rows) {
+        if (!r.box.disabled && r.label.style.display !== 'none') r.box.checked = all.checked;
+      }
+      update();
+    };
+    list.onchange = update;
+    dlg.oncancel = e => { if (busy) e.preventDefault(); };
+    start.onclick = async () => {
+      const selected = rows.filter(r => r.box.checked);
+      if (busy || !selected.length) return;
+      busy = true;
+      search.value = '';
+      search.oninput();
+      list.inert = search.disabled = true;
+      dlg.querySelectorAll('[data-close]').forEach(b => b.disabled = true);
+      let uploaded = 0, skipped = 0, failed = 0;
+      for (const r of selected) {
+        status.textContent = '正在检查 ' + (uploaded + skipped + failed + 1) + '/' + selected.length + ' · ' + r.book.name;
+        r.result.textContent = '同步中…';
+        try {
+          const data = await jsonApi('/api/library/services/' + encodeURIComponent(service.id) +
+            '/push-ebook', 'POST', {book_id:r.book.id});
+          if (data.imported) uploaded++; else skipped++;
+          r.result.textContent = data.imported ? '已上传' : '远端已有';
+          r.box.checked = false;
+          r.box.disabled = true;
+        } catch (err) {
+          failed++;
+          r.result.textContent = '失败：' + err.message;
+        }
+      }
+      status.textContent = '已上传 ' + uploaded + ' 本，跳过 ' + skipped + ' 本，失败 ' + failed + ' 本。';
+      busy = false;
+      list.inert = search.disabled = false;
+      dlg.querySelectorAll('[data-close]').forEach(b => b.disabled = false);
+      update();
+    };
+    update();
+    dlg.showModal();
   }
 
   async function onServiceAction(ev) {
@@ -2364,6 +2461,8 @@
     try {
       if (act === 'probe') {
         await probeService(id);
+      } else if (act === 'push-ebook') {
+        openPushDialog(service);
       } else if (act === 'browse') {
         openBrowseDialog(service);
       } else if (act === 'default') {
@@ -5558,6 +5657,7 @@
   $$('dialog').forEach(dlg => {
     dlg.addEventListener('click', e => {
       if (e.target !== dlg) return;
+      if (dlg.id === 'pushDialog' && $('#pushSearch').disabled) return;
       if (dlg.id === 'syncDialog' && !closeSyncDialog()) return;
       if (dlg.id === 'voicesDialog' && !closeVoicesDialog()) return;
       if (dlg.id === 'browseDialog' && !closeBrowseDialog()) return;

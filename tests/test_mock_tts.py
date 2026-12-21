@@ -50,9 +50,9 @@ class MockTtsRoundTrip(ApiTestBase):
     def register(self, admin):
         return self.api(admin + "/services", dict(name="占位", url=self.url, is_default=True))["service"]["id"]
 
-    def test_round_trip(self):
-        control = self.main + "/local-speech"
-        self.url = self.api(control, {"action":"start"})["url"]
+    def start_mock(self):
+        self.control = self.main + "/local-speech"
+        self.url = self.api(self.control, {"action":"start"})["url"]
         for _ in range(150):
             try:
                 if self.session.get(self.url + "/healthz", timeout=1).ok:
@@ -62,6 +62,34 @@ class MockTtsRoundTrip(ApiTestBase):
             time.sleep(.2)
         else:
             self.fail("Mock worker failed to start")
+
+    def test_ebook_only(self):
+        self.start_mock()
+        sid = self.register(self.main)
+        shelf = self.admin_server.library
+        text = "第一章 春天\n　　春风来了。阳光很好。\n第二章 夏天\n　　蝉鸣。下雨了。"
+        key = shelf.publish("source", "四季", text, "原版")["id"]
+        push = self.main + "/services/" + sid + "/push-ebook"
+        self.assertTrue(self.api(push, dict(book_id=key))["imported"])
+        with patch.object(shelf, "_tts_bytes", wraps=shelf._tts_bytes) as calls:
+            self.assertFalse(self.api(push, dict(book_id=key))["imported"])
+            self.assertEqual(calls.call_count, 1)
+        remote = self.url + "/api/v1/reader"
+        books = self.api(remote + "/books")["books"]
+        self.assertEqual(len(books), 1)
+        book = books[0]
+        self.assertEqual(book["name"], "四季")
+        self.assertEqual(book["work_id"], shelf.get_book_raw(key)["work_id"])
+        self.assertEqual(self.session.get(remote + "/books/" + book["book_id"] + "/ebook",
+                                          timeout=10).content.decode(), text)
+        self.assertFalse(self.api(remote + "/corpus")["books"])
+        response = self.session.post(remote + "/ebook-sync/" + "0"*32,
+                                     params={"name":"错误"}, data=text.encode(), timeout=10)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(len(self.api(remote + "/books")["books"]), 1)
+
+    def test_round_trip(self):
+        self.start_mock()
         voice = self.api(self.url + "/api/v1/voices")["voices"][0]["voice_id"]
         sid = self.register(self.main)
         self.assertTrue(self.api(self.main + "/services/" + sid + "/probe", {})["ok"])
@@ -145,4 +173,4 @@ class MockTtsRoundTrip(ApiTestBase):
         versions = synthesize(revised, ["第三章 秋天"])
         self.assertEqual(len({v["md5"] for v in versions}), 3)
         self.assertEqual({v["work_id"] for v in versions}, {rows[0]["work_id"]})
-        self.assertFalse(self.api(control, {"action":"block"})["running"])
+        self.assertFalse(self.api(self.control, {"action":"block"})["running"])

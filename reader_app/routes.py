@@ -12,6 +12,13 @@ class ReaderRequest(Handler):
         self.__dict__ = request.__dict__
 
     def _route(self, method, path, query):
+        push = re.fullmatch(r"/api/library/services/([^/]+)/push-ebook", path)
+        if method == "POST" and push:
+            if self.headers.get_content_type() != "application/json":
+                from .server import ApiError
+                raise ApiError(415, "请使用 JSON 提交书籍编号")
+            return self._send_json(self.library.push_ebook(
+                push.group(1), str(self._read_json().get("book_id") or "")))
         if path == "/api/library/local-speech":
             worker = self.server.local_speech
             if method == "GET":

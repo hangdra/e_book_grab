@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import re
+import threading
+from uuid import UUID
+from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 from urllib.parse import quote
 
@@ -264,6 +267,40 @@ def register_book(book_id: str, req: BookRegisterRequest) -> dict:
         raise _bad_request(exc) from exc
     except FileNotFoundError as exc:
         raise _not_found(exc) from exc
+
+
+_ebook_sync_lock = threading.Lock()
+
+
+@router.get("/ebook-sync/{digest}")
+def ebook_exists(digest: str) -> dict:
+    if not re.fullmatch("[a-f0-9]{32}", digest):
+        raise HTTPException(400, "无效的电子书指纹")
+    return {"exists": library._find_book_by_signature(digest) is not None}
+
+
+def _receive_ebook(digest: str, name: str, work_id: str, raw: bytes) -> dict:
+    with _ebook_sync_lock:
+        if ebook_exists(digest)["exists"]:
+            return {"imported": False}
+        try:
+            result = library.import_text_book(
+                digest + ".txt", raw, name=name, expected=digest,
+                work_id=str(UUID(work_id)) if work_id else None,
+            )
+        except ValueError as exc:
+            raise _bad_request(exc) from exc
+        return {"imported": result["imported"]}
+
+
+@router.post("/ebook-sync/{digest}")
+async def receive_ebook(digest: str, request: Request, name: str, work_id: str = "") -> dict:
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 60 * 1024 * 1024:
+            raise HTTPException(413, "电子书超过 60 MB")
+        raw.extend(chunk)
+    return await run_in_threadpool(_receive_ebook, digest, name, work_id, bytes(raw))
 
 
 @router.post("/import")
