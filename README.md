@@ -23,12 +23,11 @@
 
 1. 先备份旧合成项目的 `data`。若要使用同一个 8787 端口，等旧任务完成再正常停止旧服务。升级时保留原 Python 环境。
 2. 把原项目的 **`data\models` 整个文件夹复制到合并项目的 `data\synthesis\models`**。保留全部子目录、分词器和权重。只复制模型可以使用预置音色，但旧音色 ID、历史语料和服务身份也需要迁移时，建议首次启动前把旧 `data` 的内容完整复制到空的 `data\synthesis`。勿覆盖已有书库。若原索引记录了绝对路径，迁移后需检查书目和音频路径。
-3. 复用已安装 CUDA 版 PyTorch、Qwen3-TTS 和 Web 依赖的旧 Python。需要可用的 NVIDIA 驱动和 FFmpeg。Git 不包含这些环境、模型及用户数据。根目录的 `.venv` 专供书屋使用。
-4. 在 PowerShell 执行以下命令。示例路径按旧机器实际位置修改。若脚本能自动找到环境，可跳过前两行。
+3. 在同一台 Windows 电脑上，将原来的 `F:\code\TrainModel\.venv` 完整复制为 `F:\code\download_e_book\.venv`。已有环境请先备份，避免混合两个环境的包。保留原环境和基础 Python。虚拟环境复制后可能仍引用旧路径，尤其是激活脚本和 pip.exe。无需激活，安装依赖时用 `.\.venv\Scripts\python.exe -m pip`。
+4. 新开 PowerShell，在项目根目录检查解释器、CUDA 和合成依赖。通过后再启动。FFmpeg 可放在 PATH 中或通过 `NOVEL_TTS_FFMPEG` 指定。
 
 ```powershell
-$env:EBOOK_TTS_PYTHON = 'F:\code\novel-tts-mac\.venv\Scripts\python.exe'
-$env:NOVEL_TTS_FFMPEG = 'F:\code\ffmpeg\bin\ffmpeg.exe'
+.\.venv\Scripts\python.exe -c "import sys; print(sys.executable)"
 .\scripts\fast.ps1 -CheckOnly
 .\scripts\fast.ps1 -Lan
 ```
@@ -75,7 +74,7 @@ $env:NOVEL_TTS_FFMPEG = 'F:\code\ffmpeg\bin\ffmpeg.exe'
 | `--tts` | 同时启动本机合成，如 `./start.sh --tts` 或 `.\start.bat --tts`。普通启动不加载 fast.ps1 的 GPU 配置 |
 | `EBOOK_DATA_DIR` | 书屋数据根目录，默认仓库下的 data |
 | `EBOOK_TTS_LOCAL_HOST`、`EBOOK_TTS_LOCAL_PORT` | 普通启动的本机合成地址和端口，默认 127.0.0.1 和 8787 |
-| `EBOOK_TTS_PYTHON` | 合成 Python 绝对路径。快速脚本未显式指定时依次检查 synthesis 下的 .venv、同级 novel-tts-mac 环境、NOVEL_TTS_PYTHON 和 F 盘 TrainModel 环境 |
+| `EBOOK_TTS_PYTHON` | Windows 优先使用项目根目录的 `.venv\Scripts\python.exe`，仅当该文件不存在时使用显式指定的合成解释器。Mac 可用此变量指定独立合成环境。 |
 
 ## 数据与项目结构
 

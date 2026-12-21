@@ -5,6 +5,12 @@ cd /d "%~dp0"
 title 云台书屋 · 电子书采集台
 set "PYTHONUTF8=1"
 
+if exist ".venv\Scripts\python.exe" goto check_deps
+if exist ".venv" (
+    echo 现有 .venv 缺少 Scripts\python.exe，请检查复制的环境。已停止启动。
+    exit /b 1
+)
+
 where py >nul 2>nul
 if errorlevel 1 (
     where python >nul 2>nul
@@ -22,7 +28,7 @@ if errorlevel 1 (
 
 if not exist ".venv\Scripts\python.exe" (
     echo [1/3] 正在创建虚拟环境...
-    %PY_BOOT% -m venv --clear .venv
+    %PY_BOOT% -m venv .venv
     if errorlevel 1 (
         echo 创建虚拟环境失败，请检查 Python 安装。
         pause
@@ -30,8 +36,14 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
+:check_deps
+".venv\Scripts\python.exe" -c "import sys; print(sys.executable)"
+if errorlevel 1 (
+    echo 项目 Python 无法运行，请检查 .venv\pyvenv.cfg 指向的基础 Python 是否存在。
+    exit /b 1
+)
 echo [2/3] 检查运行依赖...
-".venv\Scripts\python.exe" -c "import requests, bs4" >nul 2>nul
+".venv\Scripts\python.exe" -c "import requests, bs4, httpx, h2, charset_normalizer" >nul 2>nul
 if errorlevel 1 (
     echo 正在安装依赖，首次运行可能需要一两分钟...
     ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --retries 5 --timeout 30 -r requirements.txt

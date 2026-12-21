@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 if ($Port -eq $WebPort) { throw 'WebPort and Port must differ.' }
 . (Join-Path $PSScriptRoot 'env.ps1')
 if (!$env:EBOOK_TTS_PYTHON -or !(Test-Path -LiteralPath $env:EBOOK_TTS_PYTHON -PathType Leaf)) {
-    throw 'Set EBOOK_TTS_PYTHON to the existing CUDA environment python.exe. See README.md.'
+    throw "Missing Python: $projectPython. Check the copied .venv folder."
 }
 $env:EBOOK_TTS_LOCAL_HOST = if ($Lan) { '0.0.0.0' } else { '127.0.0.1' }
 $env:EBOOK_TTS_LOCAL_PORT = "$Port"

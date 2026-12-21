@@ -1,4 +1,4 @@
-# Dot-source from PowerShell. Keep the reader and GPU Python environments separate.
+# Dot-source from PowerShell. Use the project Python for both processes on Windows.
 $BookRoot = Split-Path -Parent $PSScriptRoot
 $env:NOVEL_TTS_HOME = Join-Path $BookRoot 'synthesis'
 if (!$env:EBOOK_TTS_DATA_DIR) {
@@ -25,14 +25,9 @@ $cacheNames = @{
 foreach ($key in $cacheNames.Keys) {
     Set-Item -Path "Env:$key" -Value (Join-Path $cacheRoot $cacheNames[$key])
 }
-if (!$env:EBOOK_TTS_PYTHON) {
-    $candidates = @(
-        (Join-Path $env:NOVEL_TTS_HOME '.venv\Scripts\python.exe')
-        (Join-Path (Split-Path -Parent $BookRoot) 'novel-tts-mac\.venv\Scripts\python.exe')
-        $env:NOVEL_TTS_PYTHON
-        'F:\code\TrainModel\.venv\Scripts\python.exe'
-    )
-    $env:EBOOK_TTS_PYTHON = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+$projectPython = Join-Path $BookRoot '.venv\Scripts\python.exe'
+if (Test-Path -LiteralPath $projectPython -PathType Leaf) {
+    $env:EBOOK_TTS_PYTHON = $projectPython
 }
 $env:NOVEL_TTS_PYTHON = $env:EBOOK_TTS_PYTHON
 if (!$env:NOVEL_TTS_FFMPEG) {

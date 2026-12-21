@@ -54,6 +54,10 @@ class LocalSpeech:
                 python = os.getenv("EBOOK_TTS_PYTHON") or next((str(p) for p in
                     [ROOT/".venv"/venv,ROOT.parents[2]/"novel-tts-mac"/".venv"/venv]
                     if p.is_file()),sys.executable)
+                if os.name == "nt":
+                    project_python = ROOT.parent / ".venv" / venv
+                    if project_python.is_file():
+                        python = str(project_python)
                 self.directory.mkdir(parents=True, exist_ok=True)
                 env = dict(os.environ, PYTHONPATH=str(ROOT/"src"), NOVEL_TTS_HOME=str(ROOT),
                            NOVEL_TTS_DATA_DIR=str(self.directory),PYTHONDONTWRITEBYTECODE="1")
