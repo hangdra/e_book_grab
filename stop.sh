@@ -3,11 +3,11 @@
 #
 # 用法：./stop.sh [--port 8111]
 # 会综合 run/server.pid、run/server.json、监听端口和本项目 app.py 进程来定位服务
-#（PID 文件丢失或换过端口时也能找到），先发 SIGTERM，10 秒内没退出再 SIGKILL。
+#（PID 文件丢失或换过端口时也能找到），先发 SIGTERM，15 秒内没退出再 SIGKILL。
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PID_FILE="$ROOT/run/server.pid"
 STATE_FILE="$ROOT/run/server.json"
 PORT=""
@@ -28,7 +28,7 @@ usage() {
 停止云台书屋电子书采集台。
 
 用法：
-  ./stop.sh                使用默认端口 8111 定位服务
+  ./stop.sh                停止本项目所有书屋实例及托管的本机合成进程
   ./stop.sh --port 8123    同时按指定端口定位服务
 EOF
 }
@@ -100,41 +100,42 @@ if (( PORT_EXPLICIT == 0 )); then
 fi
 
 cwd_of() {
-  lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true
+  if [[ -d "/proc/$1" ]]; then
+    readlink "/proc/$1/cwd" 2>/dev/null || true
+  else
+    lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true
+  fi
 }
 
+# macOS 的 comm 可能截断路径。只接受 Python 直接运行的入口，排除
+# 命令参数中偶然出现 app.py 的编辑器、测试命令和其他项目。
 is_project_server() {
-  local pid="$1" cmd="" cwd="" exe=""
-  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-  kill -0 "$pid" 2>/dev/null || return 1
-
-  cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null || true)"
+  local pid="$1" cmd args exe
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null)" || return 1
   cmd="$(strip_lead_ws "$cmd")"
-  if [[ -n "$cmd" ]]; then
-    exe="$(strip_lead_ws "$(ps -p "$pid" -o comm= 2>/dev/null || true)")"
-    if [[ -z "$exe" ]]; then
-      exe="${cmd%% *}"
-    fi
-    exe="${exe##*/}"
-    case "$exe" in
-      python*|py|py3*) ;;
-      *) return 1 ;;
-    esac
-    [[ "$cmd" == *"app.py"* ]] || return 1
-    if [[ "$cmd" == *"$ROOT/app.py"* ]]; then
-      return 0
-    fi
-    cwd="$(cwd_of "$pid")"
-    [[ "$cwd" == "$ROOT" ]]
-    return
+  exe="$(ps -ww -p "$pid" -o comm= 2>/dev/null)" || return 1
+  exe="$(strip_lead_ws "$exe")"
+  [[ "${exe##*/}" =~ ^[Pp]ython([0-9.]+)?$ ]] || return 1
+  if [[ "$cmd" == "$exe "* ]]; then
+    args="${cmd#"$exe "}"
+  elif [[ -r "/proc/$pid/cmdline" ]]; then
+    # Linux comm 通常只返回解释器的文件名。
+    IFS= read -r -d '' exe < "/proc/$pid/cmdline" || return 1
+    args="${cmd#"$exe "}"
+  else
+    local python_re='^([^[:space:]]*/)?[Pp]ython([0-9.]+)?[[:space:]]+'
+    [[ "$cmd" =~ $python_re ]] || return 1
+    args="${cmd:${#BASH_REMATCH[0]}}"
   fi
-
-  cwd="$(cwd_of "$pid")"
-  [[ "$cwd" == "$ROOT" ]] || return 1
-  exe="$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true)"
-  exe="${exe##*/}"
-  case "$exe" in
-    python*|py|py3*) return 0 ;;
+  while [[ "$args" =~ ^-[BuEOIs]+[[:space:]]+ ]]; do
+    args="${args:${#BASH_REMATCH[0]}}"
+  done
+  case "$args " in
+    "$ROOT/app.py "*) return 0 ;;
+    "app.py "*|"./app.py "*) [[ "$(cwd_of "$pid")" == "$ROOT" ]] ;;
+    "-m novel_tts serve --host "*" --port "*" --no-open --no-supervisor --no-firewall ")
+      [[ "$(cwd_of "$pid")" == "$ROOT/synthesis" ]] ;;
     *) return 1 ;;
   esac
 }
@@ -172,29 +173,19 @@ for p in "$PORT" "$STATE_PORT"; do
   done < <(lsof -nP -t -iTCP:"$p" -sTCP:LISTEN 2>/dev/null || true)
 done
 
-# 4) 本项目所有 app.py 进程（覆盖前台启动、换了端口、PID 文件丢失等情况）
-while IFS= read -r line; do
-  line="$(strip_lead_ws "$line")"
-  [[ -n "$line" ]] || continue
-  pid="${line%% *}"
-  cmd="${line#* }"
-  cmd="$(strip_lead_ws "$cmd")"
-  [[ -n "$pid" ]] || continue
+# 4) 跨端口查找其他实例，以及主进程异常退出后留下的本机合成进程。
+if ! processes="$(ps -axww -o pid=,command=)"; then
+  echo "无法读取进程列表，取消停止。" >&2
+  exit 1
+fi
+while read -r pid cmd; do
   case "$cmd" in
-    *app.py*) ;;
-    *) continue ;;
+    *app.py*|*"-m novel_tts serve "*)
+      if is_project_server "$pid"; then
+        add_pid "$pid"
+      fi ;;
   esac
-  if [[ "$cmd" == *"$ROOT/app.py"* ]]; then
-    if is_project_server "$pid"; then
-      add_pid "$pid"
-    fi
-  else
-    cwd="$(cwd_of "$pid")"
-    if [[ "$cwd" == "$ROOT" ]] && is_project_server "$pid"; then
-      add_pid "$pid"
-    fi
-  fi
-done < <(ps -axww -o pid=,command= 2>/dev/null || true)
+done <<< "$processes"
 
 TARGETS="${PIDS# }"
 TARGETS="${TARGETS% }"
@@ -202,26 +193,24 @@ TARGETS="${TARGETS% }"
 if [[ -z "$TARGETS" ]]; then
   if [[ -f "$PID_FILE" ]]; then
     FILE_PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-    if [[ -n "$FILE_PID" ]] && kill -0 "$FILE_PID" 2>/dev/null; then
+    if [[ "$FILE_PID" =~ ^[1-9][0-9]*$ ]] && kill -0 "$FILE_PID" 2>/dev/null; then
       echo "PID 文件里的进程 ${FILE_PID} 不是本项目服务，未执行停止。"
-      echo "如确认要清理，请手动删除 ${PID_FILE}。"
       exit 1
     fi
   fi
   echo "没有发现正在运行的电子书采集台服务。"
-  rm -f "$PID_FILE" "$STATE_FILE" 2>/dev/null || true
   exit 0
 fi
 
 echo "正在停止电子书采集台（PID ${TARGETS// /、}）…"
 for pid in $TARGETS; do
-  kill -TERM "$pid" 2>/dev/null || true
+  if is_project_server "$pid"; then kill -TERM "$pid" 2>/dev/null || true; fi
 done
 
 alive_pids() {
   local out="" pid
   for pid in "$@"; do
-    if kill -0 "$pid" 2>/dev/null; then
+    if kill -0 "$pid" 2>/dev/null && [[ "$(ps -p "$pid" -o stat= 2>/dev/null || true)" != *Z* ]]; then
       out="$out $pid"
     fi
   done
@@ -229,7 +218,7 @@ alive_pids() {
 }
 
 ALIVE=""
-for ((i = 0; i < 50; i++)); do
+for ((i = 0; i < 75; i++)); do
   ALIVE="$(alive_pids $TARGETS)"
   if [[ -z "$ALIVE" ]]; then
     break
@@ -238,9 +227,9 @@ for ((i = 0; i < 50; i++)); do
 done
 
 if [[ -n "$ALIVE" ]]; then
-  echo "10 秒内没有退出，发送 SIGKILL：${ALIVE}"
+  echo "15 秒内没有退出，发送 SIGKILL：${ALIVE}"
   for pid in $ALIVE; do
-    kill -KILL "$pid" 2>/dev/null || true
+    if is_project_server "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
   done
   for ((i = 0; i < 10; i++)); do
     ALIVE="$(alive_pids $TARGETS)"
@@ -253,9 +242,20 @@ fi
 
 if [[ -n "$ALIVE" ]]; then
   echo "无法停止进程：${ALIVE}"
-  echo "请检查是否有权限结束这些进程，或手动执行：kill -9 ${ALIVE}"
+  echo "请核对进程身份和权限。"
   exit 1
 fi
 
-rm -f "$PID_FILE" "$STATE_FILE"
+# 正常退出由 app.py 清理。强制停止时只处理本次目标的状态文件。
+if [[ -f "$PID_FILE" ]]; then
+  current="$(tr -d '[:space:]' < "$PID_FILE")"
+  if [[ "$current" =~ ^[1-9][0-9]*$ && "$PIDS" == *" $current "* ]]; then
+    rm -f "$PID_FILE"
+  fi
+fi
+if [[ "$STATE_PID" =~ ^[1-9][0-9]*$ && "$PIDS" == *" $STATE_PID "* && -f "$STATE_FILE" ]]; then
+  if grep -Eq '"pid"[[:space:]]*:[[:space:]]*'"$STATE_PID"'[,}]' "$STATE_FILE"; then
+    rm -f "$STATE_FILE"
+  fi
+fi
 echo "已停止。"

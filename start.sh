@@ -17,7 +17,7 @@ set -euo pipefail
 # 与 start.bat 保持一致：让 Python 始终使用 UTF-8。
 export PYTHONUTF8=1
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 HOST="${EBOOK_HOST:-127.0.0.1}"
 PORT="${EBOOK_PORT:-8111}"
 if [[ -n "${PYTHON:-}" ]]; then
@@ -40,7 +40,7 @@ VENV_PY="$VENV_DIR/bin/python"
 
 usage() {
   cat <<'EOF'
-启动云台书屋电子书采集台（默认后台运行）。
+启动云台书屋电子书采集台（默认后台运行，启动前自动停止本项目旧服务）。
 
 用法：
   ./start.sh                       127.0.0.1:8111 后台运行
@@ -122,31 +122,13 @@ fi
 
 mkdir -p "$ROOT/run" "$ROOT/logs"
 
-# 已有本项目的实例在运行？
-if [[ -f "$PID_FILE" ]]; then
-  OLD_PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-  if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
-    OLD_CMD="$(ps -ww -p "$OLD_PID" -o command= 2>/dev/null || true)"
-    if [[ -z "$OLD_CMD" || "$OLD_CMD" == *"app.py"* ]]; then
-      OLD_PORT="$PORT"
-      if [[ -f "$STATE_FILE" ]]; then
-        STATE_PORT="$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$STATE_FILE" 2>/dev/null | head -n 1 || true)"
-        if [[ -n "$STATE_PORT" ]]; then
-          OLD_PORT="$STATE_PORT"
-        fi
-      fi
-      echo "电子书采集台已经在运行（PID ${OLD_PID}）。"
-      echo "  后台：http://127.0.0.1:${OLD_PORT}/"
-      echo "如需重启：./stop.sh && ./start.sh"
-      exit 0
-    fi
-  fi
-  rm -f "$PID_FILE" "$STATE_FILE"
-fi
-
 if [[ ! -x "$VENV_PY" ]] || ! "$VENV_PY" -c 'import sys' >/dev/null 2>&1; then
+  if [[ -e "$VENV_DIR" ]]; then
+    echo "现有虚拟环境不可用，已保留原目录。请检查 $VENV_PY" >&2
+    exit 1
+  fi
   echo "正在准备 Python 虚拟环境..."
-  if ! "$BASE_PYTHON" -m venv --clear "$VENV_DIR"; then
+  if ! "$BASE_PYTHON" -m venv "$VENV_DIR"; then
     echo "创建虚拟环境失败。请确认 Python 带有 venv 模块，并检查目录权限。"
     exit 1
   fi
@@ -159,6 +141,12 @@ if ! "$VENV_PY" -c "import requests, bs4" >/dev/null 2>&1; then
     echo "  \"$VENV_PY\" -m pip install -r \"$ROOT/requirements.txt\""
     exit 1
   fi
+fi
+
+# 先完成参数和依赖检查。即使状态文件丢失，也由 stop.sh 查找本项目旧实例。
+if ! bash "$ROOT/stop.sh" --port "$PORT"; then
+  echo "无法确认旧服务已停止，取消启动。" >&2
+  exit 1
 fi
 
 HEALTH_HOST="$HOST"
@@ -201,7 +189,7 @@ fi
 
 echo "===== start $(date '+%Y-%m-%d %H:%M:%S') =====" >> "$LOG_FILE"
 cd "$ROOT"
-  nohup "$VENV_PY" "$ROOT/app.py" "${APP_ARGS[@]}" < /dev/null >> "$LOG_FILE" 2>&1 &
+nohup "$VENV_PY" "$ROOT/app.py" "${APP_ARGS[@]}" < /dev/null >> "$LOG_FILE" 2>&1 &
 PID=$!
 
 READY=0
