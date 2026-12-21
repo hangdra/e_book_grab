@@ -5522,6 +5522,9 @@
     });
   });
 
+  if (location.hash === '#services') switchTab('services');
+  if (location.hash === '#local-speech') $('#localControl').click();
+
   $('#btnSavePauses').addEventListener('click', savePauseSettings);
   $('#btnResetPauses').addEventListener('click', resetPauseSettings);
   $('#pauseGrid').addEventListener('change', e => {

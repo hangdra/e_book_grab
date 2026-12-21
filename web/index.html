@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>云台书屋 · 电子书采集台</title>
+  <title>云台书屋</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
 </head>
@@ -138,9 +138,29 @@
         <a href="/reader"><small>01　阅读</small><strong>书籍阅读</strong><span>继续阅读、听书，逐句修订</span></a>
         <a href="/manage"><small>02　收藏</small><strong>书籍管理</strong><span>整理阅读库，管理音色与语料</span></a>
         <a href="#library"><small>03　整理</small><strong>抓取与清洗</strong><span>下载、校对、转简体，推送定稿</span></a>
+        <a href="#synthesis" aria-haspopup="dialog" aria-controls="synthDesk"><small>04　声音</small><strong>语料合成</strong><span>批量配音、试听语料，制作音色</span></a>
       </nav>
     </div>
   </main>
+  <dialog id="synthDesk" aria-labelledby="synthTitle">
+    <header><h2 id="synthTitle">语料合成</h2>
+      <form method="dialog"><button aria-label="关闭合成面板" autofocus>×</button></form>
+    </header>
+    <div class="synth-source">
+      <label for="synthServer">合成服务</label>
+      <select id="synthServer" disabled></select>
+      <button type="button" id="synthReload">刷新</button>
+    </div>
+    <p id="synthHint" role="status"></p>
+    <div class="synth-tools">
+      <a data-tool="/batch" target="_blank" rel="noopener"><strong>批量合成</strong>选书、选章节与音色，查看任务进度</a>
+      <a data-tool="/corpus" target="_blank" rel="noopener"><strong>语料管理</strong>按书籍、章节和音色查找与试听录音</a>
+      <a data-tool="/#reader" target="_blank" rel="noopener"><strong>朗读台</strong>输入文本，试听并下载 WAV</a>
+      <a data-tool="/#studio" target="_blank" rel="noopener"><strong>音色工坊</strong>录制、上传或生成新音色</a>
+      <a data-tool="/#training" target="_blank" rel="noopener"><strong>读音训练场</strong>调试读音与文本标记</a>
+    </div>
+    <footer><a href="/manage#services">管理朗读服务</a><a href="/manage#local-speech">本机合成开关</a></footer>
+  </dialog>
   <div class="app-shell" hidden>
     <aside class="sidebar">
       <a class="brand" href="#top" aria-label="云台书屋电子书采集台">

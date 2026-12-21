@@ -6852,11 +6852,74 @@
     refreshDashboard();
   }
 
+  const synthDesk = $("#synthDesk");
+  const synthServer = $("#synthServer");
+  let synthLoad = 0;
+  function setSynthLinks() {
+    for (const link of synthDesk.querySelectorAll("[data-tool]")) {
+      if (synthServer.value) link.href = synthServer.value + link.dataset.tool;
+      else link.removeAttribute("href");
+    }
+  }
+
+  async function loadSynthDesk() {
+    const id = ++synthLoad;
+    const previous = synthServer.value;
+    synthServer.disabled = true;
+    synthServer.replaceChildren();
+    setSynthLinks();
+    const hint = $("#synthHint");
+    hint.textContent = "正在读取服务配置…";
+    async function read(path) {
+      const response = await fetch("/api/library/" + path, {cache: "no-store"});
+      if (!response.ok) throw Error(response.status);
+      return response.json();
+    }
+    const [local, catalog] = await Promise.all([
+      read("local-speech").catch(() => null), read("services").catch(() => null)
+    ]);
+    if (id !== synthLoad || !synthDesk.open) return;
+    const services = new Map();
+    function add(name, address) {
+      let url;
+      try { url = new URL(address); } catch { return; }
+      if (!["https:", "http:"].includes(url.protocol)) return;
+      const base = url.href.replace(/\/+$/, "");
+      if (!services.has(base)) services.set(base, name + " · " + url.host);
+    }
+    if (local?.running) {
+      const localUrl = new URL(local.url);
+      if (localUrl.hostname === "127.0.0.1") localUrl.hostname = location.hostname;
+      add("本机合成", localUrl.href);
+    }
+    const rows = catalog?.services || [];
+    for (const row of rows.sort((a,b) => Number(b.is_default) - Number(a.is_default))) {
+      add(row.name, row.url);
+    }
+    for (const [url, name] of services) synthServer.add(new Option(name, url));
+    if (services.has(previous)) synthServer.value = previous;
+    synthServer.disabled = !services.size;
+    hint.textContent = services.size ? "工具将在新标签页中打开。" :
+      (!catalog || !local) ? "服务配置读取失败，请刷新重试。" :
+      "请先添加远程朗读服务，或在本机合成开关中启动服务。";
+    setSynthLinks();
+  }
+  synthServer.addEventListener("change", setSynthLinks);
+  $("#synthReload").addEventListener("click", loadSynthDesk);
+  synthDesk.addEventListener("close", () => {
+    if (location.hash === "#synthesis") history.replaceState(null, "", location.pathname + location.search);
+  });
   let deskStarted = false;
   function enterDesk() {
-    const home = !location.hash;
+    const synthesis = location.hash === "#synthesis";
+    const home = !location.hash || synthesis;
+    if (!synthesis && synthDesk.open) synthDesk.close();
     $("#homeDesk").hidden = !home;
     $(".app-shell").hidden = home;
+    if (synthesis && !synthDesk.open) {
+      synthDesk.showModal();
+      loadSynthDesk();
+    }
     if (!home && !deskStarted) {
       deskStarted = true;
       init();
