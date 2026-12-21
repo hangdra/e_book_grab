@@ -41,6 +41,8 @@
 
 不想重复复制大文件时，可单独设置 `NOVEL_TTS_QWEN_CUSTOM_MODEL` 和 `NOVEL_TTS_QWEN_MODEL` 指向旧模型的两个绝对目录。要沿用原合成数据根目录可设置 `EBOOK_TTS_DATA_DIR`，先备份且确保没有其他进程写入。不要将其指向合并项目的书屋数据根目录。
 
+遇到 TorchInductor 报 `WinError 5` 时，快速脚本会用合成 Python 检查 GPU 缓存写权限。项目缓存不可写时自动尝试 `%LOCALAPPDATA%\EBookTTS\GPUCache`。也可先运行 `$env:EBOOK_TTS_GPU_CACHE = 'F:\tts-cache'` 指定可写目录，再运行自检。此设置不改变模型、音色和书库路径。
+
 ## Windows 快速启动参数
 
 [fast.ps1](scripts/fast.ps1) 启动书屋并通过 `--tts` 托管合成进程。默认启用 CUDA Graph、模型预热、合成期间暂停自动垃圾回收和流式批量合成。batch 是批量推理上限，实际每批大小由待处理片段数决定。

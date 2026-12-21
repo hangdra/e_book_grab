@@ -17,6 +17,14 @@ if (!$env:EBOOK_TTS_PYTHON -or !(Test-Path -LiteralPath $env:EBOOK_TTS_PYTHON -P
 }
 $env:EBOOK_TTS_LOCAL_HOST = if ($Lan) { '0.0.0.0' } else { '127.0.0.1' }
 $env:EBOOK_TTS_LOCAL_PORT = "$Port"
+# Probe with the same python.exe that imports torch. Both processes inherit these paths.
+$gpuRoot = & $env:EBOOK_TTS_PYTHON -B (Join-Path $PSScriptRoot 'tts_cache_path.py')
+if ($LASTEXITCODE -ne 0 -or !$gpuRoot) { throw 'No writable GPU compiler cache.' }
+$env:TORCHINDUCTOR_CACHE_DIR = Join-Path $gpuRoot 'torchinductor'
+$env:TRITON_CACHE_DIR = Join-Path $gpuRoot 'triton'
+$env:TORCH_EXTENSIONS_DIR = Join-Path $gpuRoot 'torch_ext'
+$env:CUDA_CACHE_PATH = Join-Path $gpuRoot 'cuda'
+Write-Host "[fast] GPU cache = $gpuRoot"
 $env:NOVEL_TTS_ENGINE = 'qwen3tts'
 $env:NOVEL_TTS_GPU_GRAPH = '1'
 $env:NOVEL_TTS_GRAPH_MAX_FRAMES = "$GraphFrames"

@@ -14,13 +14,12 @@ $env:NOVEL_TTS_CACHE_DIR = $cacheRoot
 $env:NOVEL_TTS_TMP = Join-Path $env:EBOOK_TTS_DATA_DIR 'tmp'
 $env:NOVEL_TTS_EXPORTS = Join-Path $env:EBOOK_TTS_DATA_DIR 'exports'
 $env:NOVEL_TTS_BACKUPS = Join-Path $env:EBOOK_TTS_DATA_DIR 'backups'
-New-Item -ItemType Directory -Force -Path $env:NOVEL_TTS_TMP,$cacheRoot | Out-Null
+New-Item -ItemType Directory -Force -Path $env:NOVEL_TTS_TMP | Out-Null
 $env:TMP = $env:TEMP = $env:TMPDIR = $env:NOVEL_TTS_TMP
 $cacheNames = @{
     PIP_CACHE_DIR='pip'; UV_CACHE_DIR='uv'; HF_HOME='hf'; HUGGINGFACE_HUB_CACHE='hf\hub'
-    MODELSCOPE_CACHE='modelscope'; TORCH_HOME='torch'; TORCH_EXTENSIONS_DIR='torch_ext'
-    TORCHINDUCTOR_CACHE_DIR='torchinductor'; TRITON_CACHE_DIR='triton'
-    CUDA_CACHE_PATH='cuda'; MPLCONFIGDIR='matplotlib'; npm_config_cache='npm'; PNPM_HOME='pnpm'
+    MODELSCOPE_CACHE='modelscope'; TORCH_HOME='torch'
+    MPLCONFIGDIR='matplotlib'; npm_config_cache='npm'; PNPM_HOME='pnpm'
 }
 foreach ($key in $cacheNames.Keys) {
     Set-Item -Path "Env:$key" -Value (Join-Path $cacheRoot $cacheNames[$key])
