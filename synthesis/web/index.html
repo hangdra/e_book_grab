@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>听书工坊 · 本地朗读</title>
+  <link rel="stylesheet" href="/static/style.css?v=20261217" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">🎙</span>
+      <div>
+        <h1>听书工坊</h1>
+        <p>本地 · 录音色 / 摇音色 / 朗读全书</p>
+      </div>
+    </div>
+    <nav class="tabs" id="mainTabs">
+      <button class="tab-btn active" data-view="reader">朗读台</button>
+      <button class="tab-btn" data-view="training">读音训练场</button>
+      <button class="tab-btn" data-view="studio">音色工坊</button>
+    </nav>
+    <div class="badges">
+      <a class="badge" href="/batch" style="text-decoration:none" title="上传 TXT → 选音色/语料类型 → 批量合成">⚡ 批量合成</a>
+      <a class="badge" href="/corpus" style="text-decoration:none" title="查看、试听并删除已经生成的朗读语料（按电子书 → 章节 × AI 音色）">📚 语料管理</a>
+      <span class="badge" id="engineBadge">引擎检测中…</span>
+      <span class="badge ok" id="cBadge">C 盘：检查中</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- ================= 朗读台 ================= -->
+    <section class="view active" id="view-reader">
+      <div class="reader-grid">
+        <div class="card">
+          <div class="card-head">
+            <h2>要读的文本</h2>
+            <span class="hint">按句合成 · 每组 1/3/6 句 · 单次 ≤ 4096 字</span>
+          </div>
+          <textarea id="readerText" spellcheck="false">第一章 风起
+
+他重新拾起那柄重剑，抬头看了看天，沉默了很久。
+“要下雨了。”身后的少年低声说。
+银行门口排着长队，行人来来往往，谁也不认识谁。</textarea>
+          <div class="reader-actions">
+            <button class="btn primary" id="playBtn">▶ 开始朗读</button>
+            <button class="btn" id="stopBtn">停止</button>
+            <button class="btn ghost" id="downloadBtn">下载 WAV</button>
+            <button class="btn ghost" id="readerMarkupBtn" title="分析前后句，给双引号对白加内联情绪标记">查看内联标记后文本</button>
+            <span class="status" id="readerStatus"></span>
+          </div>
+          <div class="markup-panel hidden" id="readerMarkupPanel">
+            <div class="markup-panel-head">
+              <b>内联标记后文本（与合成请求一致）</b>
+              <button class="mini" id="readerMarkupClose" type="button">收起</button>
+            </div>
+            <pre class="markup-text" id="readerMarkupOutput"></pre>
+            <div class="markup-details" id="readerMarkupDetails"></div>
+          </div>
+          <div class="player-wrap">
+            <audio id="player" controls hidden></audio>
+          </div>
+          <div class="format-results" id="readerFormatResults"></div>
+        </div>
+
+        <aside class="card controls">
+          <h2>朗读设置</h2>
+          <label for="voiceSelect">音色</label>
+          <select id="voiceSelect"></select>
+          <div class="voice-quick" id="voiceQuick"></div>
+
+          <label for="speed">语速 <b id="speedVal">1.00×</b></label>
+          <input type="range" id="speed" min="0.5" max="2" step="0.05" value="1" />
+
+          <div class="format-picker">
+            <div class="format-title">输出文件类型（可多选）</div>
+            <div class="format-list" id="readerFormatList"></div>
+            <p class="hint">多选后点「开始朗读」会分别合成所选格式；每种格式可在下方单独「开始朗读」试听、下载。</p>
+          </div>
+
+          <div class="meta" id="readerMeta">等待朗读…</div>
+          <p class="tip">提示：先到「音色工坊」录一段或摇一个音色，再回来朗读。</p>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================= 读音训练场 ================= -->
+    <section class="view" id="view-training">
+      <div class="reader-grid">
+        <div class="card">
+          <div class="card-head">
+            <h2>读音训练场</h2>
+            <span class="hint">分析上一句 / 本句 / 下一句 · 只给双引号对白加情绪标记</span>
+          </div>
+          <textarea id="trainingText" spellcheck="false">雨下了一整夜。
+
+他推开门，怒吼道：“滚出去！”
+
+她低下头，把信纸折好：“对不起，我必须离开。”
+
+“我们赢了！”少年兴奋地跳了起来。</textarea>
+          <div class="reader-actions">
+            <button class="btn" id="trainingMarkupBtn">查看内联标记后文本</button>
+            <button class="btn primary" id="trainingPlayBtn">▶ 按标记文本朗读</button>
+            <button class="btn ghost" id="trainingStopBtn">停止</button>
+            <span class="status" id="trainingStatus"></span>
+          </div>
+          <div class="markup-panel hidden" id="trainingMarkupPanel">
+            <div class="markup-panel-head">
+              <b>内联标记后文本（合成时使用）</b>
+            </div>
+            <pre class="markup-text" id="trainingMarkupOutput"></pre>
+            <div class="markup-details" id="trainingMarkupDetails"></div>
+          </div>
+          <div class="player-wrap">
+            <audio id="trainingPlayer" controls hidden></audio>
+          </div>
+        </div>
+
+        <aside class="card controls">
+          <h2>训练设置</h2>
+          <label for="trainingVoiceSelect">音色</label>
+          <select id="trainingVoiceSelect"></select>
+          <label for="trainingSpeed">语速 <b id="trainingSpeedVal">1.00×</b></label>
+          <input type="range" id="trainingSpeed" min="0.5" max="2" step="0.05" value="1" />
+
+          <div class="format-picker">
+            <div class="format-title">支持的情绪标签</div>
+            <div class="tag-list" id="trainingTagList"></div>
+            <p class="hint">标签只影响朗读语气，不会被读出来；标签作用不到引号外的旁白。</p>
+            <div class="row">
+              <a class="btn ghost" id="trainingSpecLink" href="/api/v1/tts/markup/spec.md" target="_blank" rel="noopener">查看标记规范 .md</a>
+            </div>
+          </div>
+
+          <div class="meta" id="trainingMeta">等待分析…</div>
+          <p class="tip">先点「查看内联标记后文本」确认标记，再点「按标记文本朗读」；合成请求会原样携带这份标记后文本。</p>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================= 音色工坊 ================= -->
+    <section class="view" id="view-studio">
+      <div class="studio-grid">
+        <aside class="card voices-panel">
+          <div class="card-head">
+            <h2>我的音色</h2>
+            <span class="pill" id="voiceCount">0</span>
+          </div>
+          <div class="voice-list" id="voiceList"></div>
+        </aside>
+
+        <div class="card studio-main">
+          <div class="format-picker">
+            <div class="format-title">试听输出类型（可多选）</div>
+            <div class="format-list" id="studioFormatList"></div>
+            <p class="hint">勾选后点「试听」，会按所选格式分别生成；在下方结果里每种格式可单独「开始朗读」。</p>
+          </div>
+          <div class="subtabs" id="studioTabs">
+            <button class="subtab active" data-tab="random">🎲 随机生成</button>
+            <button class="subtab" data-tab="record">🎤 录制音色</button>
+            <button class="subtab" data-tab="upload">📁 上传音频</button>
+          </div>
+
+          <!-- 随机 -->
+          <div class="tab-panel active" id="tab-random">
+            <p class="tip">限定条件后摇一摇；每次 3 个候选，试听保留。seed 可复现。</p>
+            <div class="filter-grid">
+              <label>性别<select id="fGender"><option value="">不限</option></select></label>
+              <label>年龄<select id="fAge"><option value="">不限</option></select></label>
+              <label>音高<select id="fPitch"><option value="">不限</option></select></label>
+              <label>语速<select id="fPace"><option value="">不限</option></select></label>
+              <label>气质<select id="fTimbre"><option value="">不限</option></select></label>
+              <label>用途<select id="fUse"><option value="">不限</option></select></label>
+            </div>
+            <div class="row">
+              <button class="btn primary" id="shakeBtn">🎲 摇一摇</button>
+              <span class="seed" id="seedLabel">seed —</span>
+            </div>
+            <div class="candidates" id="candidates">
+              <p class="hint">点上方「摇一摇」，生成 3 个候选音色；试听后保留喜欢的。</p>
+            </div>
+          </div>
+
+          <!-- 录制 -->
+          <div class="tab-panel" id="tab-record">
+            <p class="tip">安静环境下，照着下面这段念 30 秒；会自动切片与质检。</p>
+            <blockquote class="script" id="recordingScript">正在加载引导文本…</blockquote>
+            <div class="record-row">
+              <button class="btn record" id="recordBtn">● 开始录制</button>
+              <span class="rec-timer" id="recTimer">00:00</span>
+              <div class="level"><i id="levelBar"></i></div>
+            </div>
+            <div class="status" id="recordStatus"></div>
+          </div>
+
+          <!-- 上传 -->
+          <div class="tab-panel" id="tab-upload">
+            <p class="tip">支持 wav / mp3 / m4a / webm / flac，≤ 50 MB。会自动转 24k 单声道并质检。</p>
+            <input type="file" id="uploadFile" accept="audio/*,video/mp4" />
+            <button class="btn" id="uploadBtn">上传并质检</button>
+            <div class="status" id="uploadStatus"></div>
+          </div>
+
+          <!-- 共用：质检结果 + 保存 -->
+          <div class="result hidden" id="resultArea">
+            <div class="card-head">
+              <h2>质检结果</h2>
+              <span class="quality" id="qualityBadge"></span>
+            </div>
+            <ul class="notes" id="qualityNotes"></ul>
+            <audio id="sessionPlayer" controls></audio>
+            <div class="row">
+              <button class="btn" id="sessionFormatBtn">按所选格式生成试听</button>
+            </div>
+            <div class="save-row">
+              <input type="text" id="voiceName" placeholder="给这个音色起个名字" />
+              <button class="btn primary" id="saveVoiceBtn">保存为音色</button>
+            </div>
+          </div>
+          <div class="format-results" id="studioFormatResults"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="/static/sentence-splitter.js?v=20261216"></script>
+  <script src="/static/app.js?v=20261217"></script>
+</body>
+</html>

@@ -9,6 +9,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .errors import ApiError
+from reader_app.worker import LocalSpeech
+from reader_app.routes import dispatch_reader
+from reader_app.shelf import Shelf, publish_cleaned
+from .narration import Narration
 from .service import LibraryService
 
 
@@ -31,8 +35,17 @@ class AdminServer(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler], service: LibraryService, web_dir: Path) -> None:
         self.service = service
+        self.narration = Narration(service.db)
+        self.library = Shelf(service.data_dir / "reader")
+        self.library.narration = self.narration
+        self.local_speech = LocalSpeech(service.db)
         self.web_dir = Path(web_dir).resolve()
         super().__init__(address, handler)
+
+
+    def server_close(self):
+        self.local_speech.stop()
+        super().server_close()
 
 
 class AdminHandler(BaseHTTPRequestHandler):
@@ -150,6 +163,8 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ GET
     def do_GET(self) -> None:  # noqa: N802
         try:
+            if dispatch_reader(self):
+                return
             path = self._route_path()
             if path in ("/", "/index.html"):
                 self._send_file(self.server.web_dir / "index.html")
@@ -159,6 +174,25 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/static/"):
                 self._serve_static(path[len("/static/"):])
+                return
+            match = re.fullmatch(r"/api/speech/([a-f0-9]{64})", path)
+            if match:
+                target = self.server.narration.path(match[1])
+                if not target.is_file():
+                    raise ApiError("本地音频不存在。", 404)
+                data = target.read_bytes()
+                headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=86400"}
+                interval = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+                status = 200
+                if interval:
+                    start = int(interval[1])
+                    end = min(int(interval[2] or len(data)), len(data)-1)
+                    if start > end:
+                        raise ApiError("音频范围无效。", 416)
+                    headers["Content-Range"] = f"bytes {start}-{end}/{len(data)}"
+                    data = data[start:end+1]
+                    status = 206
+                self._send_bytes(data, status=status, content_type="audio/wav", headers=headers)
                 return
             if path == "/api/dashboard":
                 self._send_json(200, self.server.service.dashboard())
@@ -277,7 +311,21 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ POST
     def do_POST(self) -> None:  # noqa: N802
         try:
+            if dispatch_reader(self):
+                return
             path = self._route_path()
+            match = re.fullmatch(r"/api/books/([0-9a-f]+)/chapters/(\d+)/speech", path)
+            if match:
+                payload = self._read_json()
+                self._send_json(200, self.server.narration.request(match[1], int(match[2]), payload))
+                return
+            match = re.fullmatch(r"/api/books/([0-9a-f]+)/publish", path)
+            if match:
+                payload = self._read_json()
+                result = publish_cleaned(self.server.service, self.server.library, match[1],
+                                         payload.get("format", "original"))
+                self._send_json(200, result)
+                return
             if path == "/api/library/upload":
                 payload = self._read_json(max_bytes=80 * 1024 * 1024)
                 result = self.server.service.import_txt_book(
@@ -451,6 +499,8 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ PATCH
     def do_PATCH(self) -> None:  # noqa: N802
         try:
+            if dispatch_reader(self):
+                return
             path = self._route_path()
             match = re.fullmatch(
                 r"/api/books/([0-9a-f]+)/serial[-_]?status", path
@@ -473,8 +523,14 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_api_error(500, "服务器内部错误，请查看服务端日志。")
 
     # ------------------------------------------------------------------ DELETE
+    def do_PUT(self) -> None:
+        if not dispatch_reader(self):
+            self._send_api_error(404, "页面不存在。")
+
     def do_DELETE(self) -> None:  # noqa: N802
         try:
+            if dispatch_reader(self):
+                return
             path = self._route_path()
             match = re.fullmatch(r"/api/books/([0-9a-f]+)", path)
             if match:

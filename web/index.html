@@ -130,7 +130,18 @@
     </symbol>
   </svg>
 
-  <div class="app-shell">
+  <main id="homeDesk" class="home-desk">
+    <div class="home-inner">
+      <p class="home-brand">云 台 书 屋</p>
+      <h1>今天想做什么？</h1>
+      <nav aria-label="书屋入口">
+        <a href="/reader"><small>01　阅读</small><strong>书籍阅读</strong><span>继续阅读、听书，逐句修订</span></a>
+        <a href="/manage"><small>02　收藏</small><strong>书籍管理</strong><span>整理阅读库，管理音色与语料</span></a>
+        <a href="#library"><small>03　整理</small><strong>抓取与清洗</strong><span>下载、校对、转简体，推送定稿</span></a>
+      </nav>
+    </div>
+  </main>
+  <div class="app-shell" hidden>
     <aside class="sidebar">
       <a class="brand" href="#top" aria-label="云台书屋电子书采集台">
         <span class="brand-mark">
@@ -155,7 +166,7 @@
           <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <use href="#i-library"></use>
           </svg>
-          <span>电子书库</span>
+          <span>清洗工作区</span>
           <span class="nav-badge" id="navTaskCount" hidden></span>
         </a>
         <button class="nav-item nav-action" id="browseNavBtn" type="button">
@@ -190,6 +201,8 @@
           <h1>电子书工作台</h1>
         </div>
         <div class="topbar-actions">
+          <a class="btn btn-secondary btn-sm" href="/">首页</a>
+          <a class="btn btn-secondary btn-sm" href="/manage">阅读库</a>
           <button type="button" class="keyword-top-btn" id="settingsTopBtn" aria-label="设置" title="设置">
             <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <use href="#i-settings"></use>
@@ -371,7 +384,7 @@
         <div class="section-heading library-heading">
           <div>
             <p class="eyebrow">LIBRARY</p>
-            <h2 id="libraryTitle">我的电子书库 <span class="count-pill" id="libraryCount">0 本</span></h2>
+            <h2 id="libraryTitle">清洗工作区 <span class="count-pill" id="libraryCount">0 本</span></h2>
           </div>
           <div class="library-tools">
             <button type="button" class="btn btn-primary btn-sm" id="uploadBookBtn">
@@ -606,6 +619,7 @@
             已下载章节 <span class="chapter-tab-count" id="chapterDownloadedCount">0</span>
           </button>
         </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="resumeSpeech" hidden>继续听书</button>
         <label class="chapter-search">
           <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <use href="#i-search"></use>
@@ -667,6 +681,15 @@
           </div>
           <p class="chapter-reader-notice" id="chapterReaderNotice" aria-live="polite" hidden></p>
           <p class="modal-error chapter-reader-error" id="chapterReaderError" role="alert" hidden></p>
+          <div id="speechBar" hidden>
+            <button type="button" class="btn btn-primary btn-sm" id="speechPlay">朗读</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="speechFill">补齐本章</button>
+            <select id="speechRate" aria-label="语速">
+              <option>0.8×</option><option selected>1×</option><option>1.25×</option><option>1.5×</option><option>2×</option>
+            </select>
+            <label><input type="checkbox" id="speechNext"> 连播</label>
+            <span id="speechStatus" role="status"></span>
+          </div>
           <div class="chapter-reader-pane" id="chapterReaderPane" tabindex="0" aria-label="章节正文"></div>
         </section>
       </div>
@@ -1253,6 +1276,8 @@
       </footer>
     </section>
   </div>
+  <script src="/static/pause-settings.js" defer></script>
+  <script src="/static/narration.js" defer></script>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

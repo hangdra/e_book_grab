@@ -1,0 +1,28 @@
+[project]
+name = "novel-tts"
+version = "0.1.0"
+description = "本地中文小说朗读服务：录音色 / 随机音色 / 朗读，Windows + macOS"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "pydantic>=2.7",
+  "python-multipart>=0.0.9",
+  "soundfile>=0.12",
+  "numpy>=1.26",
+  "pypinyin>=0.51",
+]
+
+[project.scripts]
+novel-tts = "novel_tts.cli.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,13 @@
+# 真实引擎依赖（Qwen3-TTS）。先装 requirements.txt，再装本文件。
+# 注意：qwen-tts 的 gradio 只用于官方 demo，本服务不用，可忽略 "gradio not installed" 警告。
+qwen-tts==0.1.1
+transformers==4.57.3
+accelerate==1.12.0
+librosa>=1.0
+einops>=0.8
+onnxruntime>=1.20
+sox>=1.5
+huggingface_hub>=0.36,<1.0
+
+# 可选：参考音频/合成结果的 ASR 质检
+faster-whisper>=1.2

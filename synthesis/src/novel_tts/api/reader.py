@@ -1,0 +1,1094 @@
+"""阅读器接口：本机书架 + 预生成朗读数据（登记 / 状态 / 任务 / 分块音频）。
+
+同一本书、同一章可以有多套 AI 音色朗读数据。所有"读"的接口都接受 `?voice=`
+（音色版本 ID、`voice_id` 或音色名，不传用默认版本），`GET .../voices` 列版本，
+`GET .../export` 按需下载（可指定章节子集 / 转码格式）。
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
+
+from ..platform import audio
+from ..services import (
+    library,
+    markup_config,
+    pauses as pause_service,
+    storage,
+    synth_stats,
+)
+
+router = APIRouter(tags=["reader"], prefix="/api/v1/reader")
+
+_NO_STORE = {"cache-control": "no-store"}
+
+
+class ChapterIn(BaseModel):
+    source_text: str | None = None
+    index: int = Field(ge=0)
+    title: str = ""
+    sentences: list[str] = Field(default_factory=list)
+
+
+class BookRegisterRequest(BaseModel):
+    work_id: str | None = None
+    name: str = ""
+    total: int | None = Field(default=None, ge=0)
+    source_novel_id: str | None = None
+    chapters: list[ChapterIn] = Field(min_length=1)
+
+
+class JobRequest(BaseModel):
+    chapters: list[int] | None = None
+    voice_id: str | None = None
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    overwrite: bool = False
+    engine: str | None = None
+    profile: str | None = Field(default=None, description="生成类型预设 ID，如 opus-24 / m4a-48")
+    format: str | None = Field(default=None, description="不想用预设时直接给格式：opus/m4a/mp3/flac/wav")
+    bitrate: int | None = Field(default=None, ge=0, description="有损格式码率 bps；不传用该格式默认")
+
+
+class ReaderSettingsRequest(BaseModel):
+    profile: str | None = Field(default=None, description="生成类型预设 ID（推荐）")
+    format: str | None = Field(default=None, description="或只改格式：opus/m4a/mp3/flac/wav")
+    bitrate: int | None = Field(default=None, ge=0, description="有损格式码率 bps")
+
+
+class PauseSettingsRequest(BaseModel):
+    pauses: dict[str, int] = Field(
+        default_factory=dict,
+        description="句末符号 → 停顿时长（毫秒）。支持 。！？!?…‥；;，,、：:. 以及 default / empty",
+    )
+
+
+class InlineMarkupSettingsRequest(BaseModel):
+    engines: dict[str, bool] = Field(
+        default_factory=dict,
+        description="引擎名 → 是否启用内联标记/instruct；只更新传入的引擎",
+    )
+    default: bool | None = Field(
+        default=None,
+        description="未列出的引擎默认是否启用；不传则保持当前值",
+    )
+    quote_aware: dict[str, bool] = Field(
+        default_factory=dict,
+        description="引擎名 → 是否能把双引号内容识别为连续对白；只更新传入的引擎",
+    )
+    quote_default: bool | None = Field(
+        default=None,
+        description="未列出的引擎默认是否识别双引号对白；不传则保持当前值",
+    )
+
+
+class StorageCompactRequest(BaseModel):
+    profile: str | None = Field(default=None, description="目标生成类型预设；不传用当前设置")
+    format: str | None = Field(default=None, description="或直接指定目标格式")
+    bitrate: int | None = Field(default=None, ge=0, description="目标码率 bps")
+    keep_wav: bool = False
+    clean_temp: bool = True
+    purge_cache: bool = False
+
+
+class CorpusDeleteRequest(BaseModel):
+    voices: list[str] = Field(
+        default_factory=list, description="要删除的音色版本 variant_id 列表"
+    )
+    chapters: list[int] | None = Field(
+        default=None,
+        description="章节下标列表；不传（或覆盖全部章节）表示删除这些音色版本的整套语料",
+    )
+
+
+class SentenceMatchRequest(BaseModel):
+    voice: str | None = Field(default=None, description="音色版本 ID / voice_id / 音色名")
+    sentences: list[str] = Field(default_factory=list, description="按句子文本查（服务端算 md5）")
+    md5s: list[str] = Field(default_factory=list, description="也可以直接给句子 md5")
+    chapters: list[int] | None = Field(default=None, description="只在这些章里找")
+
+
+class ChapterMd5BatchRequest(BaseModel):
+    md5s: list[str] = Field(default_factory=list, description="章节 md5 列表（最多 2000 个）")
+    book_id: str | None = Field(default=None, description="只在这本书里找")
+
+
+class Md5JobRequest(BaseModel):
+    book_id: str | None = Field(default=None, description="同一 md5 命中多本书时指定哪本")
+    chapters: list[int] | None = Field(default=None, description="按章节下标选章")
+    chapter_md5s: list[str] | None = Field(default=None, description="按章节 md5 选章（优先于 chapters）")
+    voice_id: str | None = Field(default=None, description="音色 ID；不传用服务端第一个可用音色")
+    voice_name: str | None = Field(default=None, description="音色名（只用于展示/回填）")
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    overwrite: bool = False
+    engine: str | None = None
+    profile: str | None = Field(default=None, description="生成类型预设 ID，如 opus-24 / m4a-48")
+    format: str | None = Field(default=None, description="可选：直接指定生成格式")
+    bitrate: int | None = Field(default=None, ge=0, description="可选：有损格式码率 bps")
+
+
+class BatchBookItem(BaseModel):
+    book_id: str = Field(description="已收录电子书的 book_id")
+    chapters: list[int] | None = Field(
+        default=None, description="只合成这些章（按数组顺序执行）；不传表示整本"
+    )
+
+
+class BatchJobRequest(BaseModel):
+    books: list[BatchBookItem] = Field(
+        min_length=1, description="要按顺序合成的电子书列表（每本可单独选章）"
+    )
+    voice_id: str | None = Field(default=None, description="音色 ID；整批共用")
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    overwrite: bool = False
+    engine: str | None = None
+    profile: str | None = Field(default=None, description="生成类型预设 ID，如 opus-24 / m4a-48")
+    format: str | None = Field(default=None, description="可选：直接指定生成格式")
+    bitrate: int | None = Field(default=None, ge=0, description="可选：有损格式码率 bps")
+
+
+def _not_found(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=404, detail=str(exc))
+
+
+def _bad_request(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/shelf")
+def shelf() -> dict:
+    novels = library.list_novels()
+    return {"novels": novels, "roots": [str(p) for p in library.novel_roots()]}
+
+
+@router.get("/shelf/{novel_id}")
+def shelf_novel(novel_id: str) -> dict:
+    try:
+        return library.read_novel(novel_id)
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.get("/books")
+def books() -> dict:
+    return {"books": library.list_books()}
+
+
+@router.get("/jobs/active")
+def active_job() -> dict:
+    """当前正在运行的合成任务；页面刷新后用它接上进度并允许停止。
+
+    `batch` 是最近一次批量合成任务（可跨多本电子书），页面用它恢复多选
+    书本与章节、汇总进度；没有批量任务时为 null。
+    """
+    return {"job": library.active_job(), "batch": library.batch_state()}
+
+
+@router.post("/batch/job")
+def start_batch_job(req: BatchJobRequest) -> dict:
+    """开始多本电子书的批量合成（按 books 顺序逐本执行）。"""
+    try:
+        return library.start_batch_job(
+            [item.model_dump() for item in req.books],
+            voice_id=req.voice_id,
+            speed=req.speed,
+            overwrite=req.overwrite,
+            engine=req.engine,
+            profile_id=req.profile,
+            fmt=req.format,
+            bitrate=req.bitrate,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/batch/job")
+def get_batch_job() -> dict:
+    """最近一次批量合成任务（含逐书进度；服务重启后显示 interrupted）。"""
+    return {"batch": library.batch_state()}
+
+
+@router.post("/batch/job/stop")
+def stop_batch_job() -> dict:
+    """停止批量任务：不再开始下一本，当前书完成当前块后停下。"""
+    return {"batch": library.stop_batch_job()}
+
+
+@router.get("/corpus")
+def corpus_overview() -> dict:
+    """后台「语料管理」：已生成朗读数据的电子书、音色汇总与总大小。"""
+    items = library.corpus_overview()
+    return {
+        "books": items,
+        "book_count": len(items),
+        "voice_count": sum(len(item["voices"]) for item in items),
+        "chunks_done": sum(int(item["chunks_done"]) for item in items),
+        "bytes": sum(int(item["bytes"]) for item in items),
+        "duration_ms": sum(int(item["duration_ms"]) for item in items),
+    }
+
+
+@router.get("/synth-stats")
+def synth_stats_api(
+    limit: int = Query(default=5, ge=1, le=50, description="取最近多少条真实合成记录"),
+) -> dict:
+    """最近 N 条稳态真实合成：纯合成耗时 / 音频时长（RTF）。
+
+    缓存命中、Opus 编码和一次性的模型加载/预热都不计入。
+    """
+    return synth_stats.recent(limit, backfill=True)
+
+
+@router.put("/books/{book_id}")
+def register_book(book_id: str, req: BookRegisterRequest) -> dict:
+    try:
+        return library.register(
+            book_id,
+            req.name,
+            [chapter.model_dump() for chapter in req.chapters],
+            total=req.total,
+            source_novel_id=req.source_novel_id,
+            work_id=req.work_id,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.post("/import")
+async def import_book(
+    request: Request,
+    filename: str = Query(description="上传的 TXT 文件名"),
+    name: str | None = Query(default=None, description="可选书名；不传用文件名词干"),
+) -> dict:
+    """服务端批量合成页：直接上传 TXT，解析章节并登记成可合成的书。"""
+    raw = await request.body()
+    if len(raw) > 60 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="TXT 文件超过 60 MB，请拆分后上传")
+    try:
+        if filename.lower().endswith(".zip"):
+            return library.import_edition_zip(raw)
+        return library.import_text_book(filename, raw, name=name)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"保存/登记 TXT 失败：{exc}") from exc
+
+
+@router.post("/books/{book_id}/link-version")
+def link_version(book_id: str, parent: str) -> dict:
+    try:
+        return library.link_edition(book_id, parent)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.get("/books/{book_id}/status")
+def book_status(
+    book_id: str,
+    voice: str | None = Query(default=None, description="音色版本 ID / voice_id / 音色名，默认版本可省略"),
+) -> dict:
+    try:
+        data = library.status(book_id, voice)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    if data is None:
+        raise HTTPException(status_code=404, detail="这本书还没有预生成数据")
+    return data
+
+
+@router.get("/books/{book_id}/estimate")
+def book_estimate(
+    book_id: str,
+    voice: str | None = Query(default=None, description="音色 ID / 音色名（与 voice_id 等价）"),
+    voice_id: str | None = Query(default=None, description="音色 ID"),
+    speed: float = Query(default=1.0, ge=0.25, le=4.0, description="生成语速"),
+    profile: str | None = Query(default=None, description="生成类型预设 ID，如 opus-24 / m4a-48"),
+    format: str | None = Query(default=None, description="或只指定格式：opus/m4a/mp3/flac/wav", alias="format"),
+    bitrate: int | None = Query(default=None, ge=0, description="有损格式码率 bps"),
+    chapter: int | None = Query(default=None, ge=0, description="要预估的章节下标，默认第一章"),
+    overwrite: bool = Query(default=False, description="按全部重新生成计算（否则只算尚未生成部分）"),
+    engine: str | None = Query(default=None, description="引擎名；默认使用音色自带引擎"),
+    probe: bool = Query(
+        default=True,
+        description="音色没有历史耗时样本时，后台执行一次简单合成评估，完成后预估自动修正",
+    ),
+) -> dict:
+    """本章与整书剩余生成量、耗时、语料体积（按音色校准，真实合成后自动修正）。"""
+    try:
+        return library.estimate_book(
+            book_id,
+            voice_id=voice_id or voice,
+            speed=speed,
+            profile_id=profile,
+            fmt=format,
+            bitrate=bitrate,
+            chapter=chapter,
+            overwrite=overwrite,
+            engine=engine,
+            probe=probe,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.get("/books/{book_id}/voices")
+def book_voices(book_id: str) -> dict:
+    """这本书已保存的所有 AI 音色朗读版本（需求端按版本下载/试听）。"""
+    try:
+        variants = library.list_variants(book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    if library.locate(book_id) is None:
+        raise HTTPException(status_code=404, detail="这本书还没有预生成数据")
+    return {
+        "book_id": book_id,
+        "default": library.resolve_variant(book_id) if variants else "",
+        "voices": variants,
+        "count": len(variants),
+    }
+
+
+@router.delete("/books/{book_id}/voices/{variant}")
+def delete_book_voice(book_id: str, variant: str) -> dict:
+    try:
+        library.delete_variant(book_id, variant)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"deleted": f"{book_id}:{variant}"}
+
+
+@router.get("/books/{book_id}/corpus")
+def book_corpus(book_id: str) -> dict:
+    """后台「语料管理」：一本书的章节列表、AI 音色版本与逐章语料分布。"""
+    try:
+        return library.corpus_detail(book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.post("/books/{book_id}/corpus/delete")
+def delete_book_corpus(book_id: str, req: CorpusDeleteRequest) -> dict:
+    """后台「语料管理」：按「所选音色 × 所选章节」批量删除朗读语料。"""
+    try:
+        return library.delete_corpus(book_id, req.voices, req.chapters)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/books/{book_id}/corpus/partials/delete")
+def delete_book_partials(book_id: str) -> dict:
+    """后台「语料管理」：删除本书所有音色版本未最终落盘的中间生成数据。"""
+    try:
+        return library.delete_partials(book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _parse_chapters(raw: str | None) -> list[int] | None:
+    if not raw:
+        return None
+    out: list[int] = []
+    for part in re.split(r"[,;\s]+", raw.strip()):
+        if not part:
+            continue
+        try:
+            out.append(int(part))
+        except ValueError as exc:
+            raise ValueError(f"chapters 里有非法章节号: {part}") from exc
+    return out or None
+
+
+def _parse_md5s(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    out = [part.strip().lower() for part in re.split(r"[,;\s]+", raw.strip()) if part.strip()]
+    return out or None
+
+
+def _zip_response(path: Path, filename: str) -> FileResponse:
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=filename,
+        headers={**_NO_STORE, "x-ai-generated": "true", "x-tts-engine": "reader"},
+        background=BackgroundTask(lambda: path.unlink(missing_ok=True)),
+    )
+
+
+@router.get("/books/{book_id}/export")
+def export_book(
+    book_id: str,
+    voice: str | None = Query(default=None, description="音色版本 ID / voice_id / 音色名"),
+    chapters: str | None = Query(default=None, description="章节子集，逗号分隔，如 1,2,5；不传导出全部"),
+    response_format: str | None = Query(
+        default=None,
+        alias="format",
+        description="转码目标格式 opus/m4a/mp3/wav/flac（默认沿用落盘格式）",
+    ),
+    text: bool = Query(default=True, description="是否在 manifest 里附带整章文本"),
+) -> FileResponse:
+    """把一个音色版本打成 zip 下载（音频 + 逐块时间轴 + manifest.json + index.json）。"""
+    try:
+        path: Path
+        filename: str
+        path, filename = library.export_zip(
+            book_id,
+            variant=voice,
+            chapters=_parse_chapters(chapters),
+            fmt=response_format,
+            include_text=bool(text),
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return _zip_response(path, filename)
+
+
+@router.get("/books/{book_id}/ebook")
+def download_ebook(book_id: str) -> Response:
+    """下载服务端登记的电子书正文（有源文件给源文件，没有则按章节句子重建）。"""
+    try:
+        payload = library.ebook_download(book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    filename = str(payload.get("filename") or "ebook.txt")
+    ascii_name = "ebook.txt"
+    suffix = Path(filename).suffix or ".txt"
+    ascii_name = "ebook" + suffix
+    headers = {
+        "content-disposition": (
+            f'attachment; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(filename)}"
+        ),
+        **_NO_STORE,
+        "x-book-id": str(payload.get("book_id") or book_id),
+        "x-book-md5": str(payload.get("md5") or ""),
+        "x-ebook-source": str(payload.get("source") or ""),
+    }
+    return Response(
+        content=bytes(payload.get("data") or b""),
+        media_type="application/octet-stream",
+        headers=headers,
+    )
+
+
+@router.get("/by-md5/{book_md5}")
+def lookup_by_book_md5(
+    book_md5: str,
+    book_id: str | None = Query(default=None, description="同一 md5 命中多本书时，只看这一本"),
+) -> dict:
+    """电子书 md5（也可以是文件 md5 / 文本 md5）→ 章节 × 音色 列表 + 下载地址。"""
+    try:
+        return library.lookup_book_by_md5(book_md5, book_id=book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.get("/by-md5/{book_md5}/chapters/{chapter_md5}")
+def lookup_by_chapter_md5_under_book(
+    book_md5: str,
+    chapter_md5: str,
+    book_id: str | None = Query(default=None),
+    voice: str | None = Query(default=None),
+) -> dict:
+    """限定在这本书里，用章节 md5 找这一章在各音色下的块/时间轴/下载地址。"""
+    try:
+        books = library.lookup_book_by_md5(book_md5, book_id=book_id)
+        candidates = {row["book_id"] for row in books["books"]}
+        hits = library.lookup_chapter_by_md5(chapter_md5)
+        hits["hits"] = [
+            hit for hit in hits["hits"] if hit["book_id"] in candidates
+        ]
+        if not hits["hits"]:
+            raise FileNotFoundError(f"这本书里没有章节 md5 {chapter_md5}")
+        if voice:
+            for hit in hits["hits"]:
+                hit["voices"] = [
+                    cell for cell in hit["voices"] if cell["variant_id"] == voice
+                ]
+            hits["hits"] = [hit for hit in hits["hits"] if hit["voices"]]
+            if not hits["hits"]:
+                raise FileNotFoundError(f"这一章没有音色版本 {voice}")
+        hits["count"] = len(hits["hits"])
+        hits["book"] = books["book"]
+        best = hits["hits"][0]
+        hits["sentence_md5s"] = library.chapter_sentence_md5s(
+            best["book_id"], int(best["chapter_index"]), voice
+        )
+        return hits
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.get("/by-md5/{book_md5}/export")
+def export_by_book_md5(
+    book_md5: str,
+    book_id: str | None = Query(default=None, description="同一 md5 命中多本书时指定哪本"),
+    voice: str | None = Query(default=None, description="音色版本 ID / voice_id / 音色名"),
+    chapters: str | None = Query(default=None, description="章节下标子集，逗号分隔"),
+    chapter_md5s: str | None = Query(default=None, description="章节 md5 子集，逗号分隔"),
+    response_format: str | None = Query(default=None, alias="format"),
+    text: bool = Query(default=True),
+) -> FileResponse:
+    """按电子书 md5 下载指定音色版本（可只下某几章，按章节下标或章节 md5）。"""
+    try:
+        found = library.lookup_book_by_md5(book_md5, book_id=book_id)
+        target = found["book"]["book_id"]
+        path, filename = library.export_zip(
+            target,
+            variant=voice or None,
+            chapters=_parse_chapters(chapters),
+            fmt=response_format,
+            include_text=bool(text),
+            chapter_md5s=_parse_md5s(chapter_md5s),
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return _zip_response(path, filename)
+
+
+@router.post("/by-md5/{book_md5}/match")
+def match_by_sentence_md5(book_md5: str, req: SentenceMatchRequest) -> dict:
+    """句子 md5 匹配：给句子文本或 md5，返回已有音频所在的块/起点/下载地址。"""
+    if not req.sentences and not req.md5s:
+        raise HTTPException(status_code=400, detail="sentences / md5s 至少给一个")
+    try:
+        found = library.lookup_book_by_md5(book_md5)
+        book_id = found["book"]["book_id"]
+        return library.match_sentences(
+            book_id,
+            voice=req.voice,
+            texts=req.sentences,
+            md5s=req.md5s,
+            chapters=req.chapters,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+def _resolve_md5_book(book_md5: str, book_id: str | None = None) -> dict:
+    found = library.lookup_book_by_md5(book_md5, book_id=book_id)
+    found["book_id"] = found["book"]["book_id"]
+    return found
+
+
+@router.get("/by-md5/{book_md5}/status")
+def status_by_book_md5(
+    book_md5: str,
+    book_id: str | None = Query(default=None, description="同一 md5 命中多本书时指定哪本"),
+    voice: str | None = Query(default=None, description="音色版本 ID / voice_id / 音色名"),
+) -> dict:
+    """按电子书 md5 直接拿一本书的生成状态（省掉先查 book_id 的一步）。"""
+    try:
+        found = _resolve_md5_book(book_md5, book_id)
+        target = found["book_id"]
+        data = library.status(target, voice)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    if data is None:
+        raise HTTPException(status_code=404, detail="这本书还没有预生成数据")
+    data["matched_by"] = found["query"]["matched_by"]
+    return data
+
+
+@router.post("/by-md5/{book_md5}/job")
+def start_job_by_book_md5(book_md5: str, req: Md5JobRequest) -> dict:
+    """按电子书 md5（或 file_md5 / text_md5）触发某个音色的合成。
+
+    消费端只需要知道内容 md5 + 音色 ID：命中已登记的书直接开任务；
+    这本书还没登记时返回 404（先 PUT /books/{book_id} 登记章节句子）。
+    """
+    try:
+        found = _resolve_md5_book(book_md5, req.book_id)
+        target = found["book_id"]
+        chapter_indices = req.chapters
+        missing_md5s: list[str] = []
+        if req.chapter_md5s:
+            resolved = library.chapters_for_chapter_md5s(target, req.chapter_md5s)
+            if not resolved["chapters"]:
+                raise FileNotFoundError("这本书里没有匹配这些章节 md5 的章节")
+            chapter_indices = resolved["chapters"]
+            missing_md5s = resolved["missing"]
+        job = library.start_job(
+            target,
+            chapters=chapter_indices,
+            voice_id=req.voice_id,
+            speed=req.speed,
+            overwrite=req.overwrite,
+            engine=req.engine,
+            profile_id=req.profile,
+            fmt=req.format,
+            bitrate=req.bitrate,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if chapter_indices is None:
+        chapter_indices = [
+            int(row["index"]) for row in (found.get("chapters") or []) if row.get("index") is not None
+        ]
+    return {
+        "book_id": target,
+        "book_md5": found["book"].get("md5", ""),
+        "matched_by": found["query"]["matched_by"],
+        "chapter_indices": list(chapter_indices),
+        "missing_chapter_md5s": missing_md5s,
+        "job": job,
+    }
+
+
+@router.get("/by-md5/{book_md5}/job")
+def get_job_by_book_md5(
+    book_md5: str,
+    book_id: str | None = Query(default=None, description="同一 md5 命中多本书时指定哪本"),
+    voice: str | None = Query(default=None, description="音色版本 ID / voice_id / 音色名"),
+) -> dict:
+    """按电子书 md5 轮询某个音色的合成任务。"""
+    try:
+        found = _resolve_md5_book(book_md5, book_id)
+        target = found["book_id"]
+        variant: str | None = None
+        if voice:
+            try:
+                variant = library.resolve_variant(target, voice)
+            except ValueError:
+                return {"status": "idle", "book_id": target}
+        job = library.job_state(target, variant)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    if job is None:
+        return {"status": "idle", "book_id": target}
+    job["book_id"] = target
+    return job
+
+
+@router.post("/by-md5/{book_md5}/job/stop")
+def stop_job_by_book_md5(
+    book_md5: str,
+    book_id: str | None = Query(default=None, description="同一 md5 命中多本书时指定哪本"),
+) -> dict:
+    """按电子书 md5 停止正在跑的合成任务（任务只在当前块结束后停）。"""
+    try:
+        found = _resolve_md5_book(book_md5, book_id)
+        job = library.stop_job(found["book_id"])
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    return job or {"status": "idle"}
+
+
+@router.post("/by-chapter-md5")
+def lookup_chapters_by_md5_batch(req: ChapterMd5BatchRequest) -> dict:
+    """批量章节 md5 查询：一次拿回每个章节 md5 在哪些书/音色下有数据。"""
+    if not req.md5s:
+        raise HTTPException(status_code=400, detail="md5s 不能为空")
+    try:
+        return library.lookup_chapters_by_md5s(req.md5s, book_id=req.book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.get("/by-chapter-md5/{chapter_md5}")
+def lookup_by_chapter_md5(
+    chapter_md5: str,
+    book_id: str | None = Query(default=None, description="只在某本书里找"),
+) -> dict:
+    """章节 md5 → 含这一章的所有书与音色版本（书 md5 变了也能靠章节 md5 命中）。"""
+    try:
+        return library.lookup_chapter_by_md5(chapter_md5, book_id=book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.get("/by-chapter-md5/{chapter_md5}/export")
+def export_by_chapter_md5(
+    chapter_md5: str,
+    book_id: str | None = Query(default=None),
+    voice: str | None = Query(default=None),
+    response_format: str | None = Query(default=None, alias="format"),
+    text: bool = Query(default=True),
+) -> FileResponse:
+    """按章节 md5 下载这一章（用命中的第一本书 / 指定书或音色版本）。"""
+    try:
+        hits = library.lookup_chapter_by_md5(chapter_md5, book_id=book_id)
+        if voice:
+            hits["hits"] = [
+                hit
+                for hit in hits["hits"]
+                if any(cell["variant_id"] == voice for cell in hit["voices"])
+            ]
+            if not hits["hits"]:
+                raise FileNotFoundError(f"这一章没有音色版本 {voice}")
+        best = hits["hits"][0]
+        path, filename = library.export_zip(
+            best["book_id"],
+            variant=voice or None,
+            chapters=[int(best["chapter_index"])],
+            fmt=response_format,
+            include_text=bool(text),
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return _zip_response(path, filename)
+
+
+@router.post("/books/{book_id}/job")
+def start_job(book_id: str, req: JobRequest) -> dict:
+    try:
+        return library.start_job(
+            book_id,
+            chapters=req.chapters,
+            voice_id=req.voice_id,
+            speed=req.speed,
+            overwrite=req.overwrite,
+            engine=req.engine,
+            profile_id=req.profile,
+            fmt=req.format,
+            bitrate=req.bitrate,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/books/{book_id}/job")
+def get_job(
+    book_id: str,
+    voice: str | None = Query(default=None, description="只看某个音色版本的任务，默认用当前版本"),
+) -> dict:
+    variant: str | None = None
+    if voice:
+        try:
+            variant = library.resolve_variant(book_id, voice)
+        except ValueError:
+            # 这个音色还没生成过任何数据：没有任务，避免回退到别的音色
+            return {"status": "idle", "book_id": book_id}
+    try:
+        job = library.job_state(book_id, variant)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    if job is None:
+        return {"status": "idle"}
+    return job
+
+
+@router.post("/books/{book_id}/job/stop")
+def stop_job(book_id: str) -> dict:
+    try:
+        job = library.stop_job(book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    return job or {"status": "idle"}
+
+
+@router.get("/books/{book_id}/chapters/{chapter}")
+def chapter_detail(
+    book_id: str,
+    chapter: int,
+    voice: str | None = Query(default=None, description="音色版本，默认版本可省略"),
+) -> dict:
+    try:
+        return library.chapter_detail(book_id, chapter, voice)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.get("/books/{book_id}/chapters/{chapter}/chunks/{chunk}/audio")
+def chunk_audio(
+    book_id: str,
+    chapter: int,
+    chunk: int,
+    voice: str | None = Query(default=None, description="音色版本，默认版本可省略"),
+    response_format: str | None = Query(
+        default=None,
+        alias="format",
+        description="可选：把该块转成 opus/m4a/mp3/wav 再返回（给播不了 ogg 的客户端兜底）",
+    ),
+) -> FileResponse:
+    try:
+        if response_format:
+            path, fmt = library.transcoded_audio_file(
+                book_id, chapter, chunk, response_format, voice
+            )
+        else:
+            path, fmt = library.chunk_audio_file(book_id, chapter, chunk, voice)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    return FileResponse(
+        path,
+        media_type=audio.media_type_for(fmt),
+        headers={
+            **_NO_STORE,
+            "x-audio-format": fmt,
+            "x-tts-engine": "reader",
+            "x-ai-generated": "true",
+        },
+    )
+
+
+@router.get("/books/{book_id}/chapters/{chapter}/chunks/{chunk}/manifest")
+def chunk_manifest(
+    book_id: str,
+    chapter: int,
+    chunk: int,
+    voice: str | None = Query(default=None, description="音色版本，默认版本可省略"),
+) -> dict:
+    try:
+        return library.chapter_manifest(book_id, chapter, chunk, voice)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.delete("/books/{book_id}")
+def delete_book(book_id: str) -> dict:
+    try:
+        library.delete_book(book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    return {"deleted": book_id}
+
+
+@router.delete("/books/{book_id}/chapters/{chapter}")
+def delete_chapter(
+    book_id: str,
+    chapter: int,
+    voice: str | None = Query(default=None, description="只删这个音色版本，默认版本可省略"),
+) -> dict:
+    try:
+        library.delete_chapter(book_id, chapter, voice)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    return {"deleted": f"{book_id}:{chapter}"}
+
+
+@router.get("/config")
+def reader_config() -> dict:
+    """页面用来显示/校准分块大小与生成类型（与库里实际用的值保持一致）。"""
+    return {
+        "chunk_sentences": library.chunk_sentences_default(),
+        "novel_roots": [str(p) for p in library.novel_roots()],
+        "settings": library.reader_settings(),
+        "last_task": library.last_task(),
+        "pauses": pause_service.current(),
+        "inline_markup": markup_config.describe(),
+        "profiles": audio.reader_profiles(),
+        "ffmpeg_available": audio.ffmpeg_available(),
+    }
+
+
+@router.get("/pauses")
+def get_pauses() -> dict:
+    """句末停顿配置：符号 → 毫秒。合成新语料时写入 manifest 的 pause_after_ms。"""
+    return pause_service.describe()
+
+
+@router.put("/pauses")
+def put_pauses(req: PauseSettingsRequest) -> dict:
+    try:
+        return pause_service.update(req.pauses)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.delete("/pauses")
+def reset_pauses() -> dict:
+    """恢复默认的句末停顿配置。"""
+    return pause_service.reset()
+
+
+@router.get("/inline-markup")
+def get_inline_markup() -> dict:
+    """按引擎的内联标记开关：false 时跳过自动分析、按标记切分和 instruct。"""
+    return markup_config.describe()
+
+
+@router.put("/inline-markup")
+def put_inline_markup(req: InlineMarkupSettingsRequest) -> dict:
+    """更新并持久化引擎开关；只改传入的引擎项。"""
+    try:
+        return markup_config.update(
+            req.engines,
+            default=req.default,
+            quote_aware=req.quote_aware,
+            quote_default=req.quote_default,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.delete("/inline-markup")
+def reset_inline_markup() -> dict:
+    """恢复默认的引擎内联标记开关。"""
+    return markup_config.reset()
+
+
+@router.get("/settings")
+def get_reader_settings() -> dict:
+    """当前朗读数据生成类型 + 可选类型清单（按压缩率从高到低排序）。"""
+    return {
+        "settings": library.reader_settings(),
+        "profiles": audio.reader_profiles(),
+        "ffmpeg_available": audio.ffmpeg_available(),
+    }
+
+
+@router.put("/settings")
+def put_reader_settings(req: ReaderSettingsRequest) -> dict:
+    """选择后台合成朗读数据的落盘类型；只影响之后新合成的块。"""
+    try:
+        result = library.update_reader_settings(
+            profile_id=req.profile, fmt=req.format, bitrate=req.bitrate
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    return {
+        "settings": result,
+        "profiles": audio.reader_profiles(),
+        "ffmpeg_available": audio.ffmpeg_available(),
+    }
+
+
+def _storage_dirs(book_id: str | None = None) -> list[Path]:
+    if book_id:
+        directory = library.locate(book_id)
+        if directory is None or not directory.is_dir():
+            raise FileNotFoundError(f"未找到这本书的朗读数据目录: {book_id}")
+        return [directory]
+    return storage.book_dirs()
+
+
+@router.get("/storage")
+def reader_storage(
+    book_id: str | None = Query(default=None, description="只看这一本书；不传看全部已登记/已发现的朗读数据"),
+    profile: str | None = Query(default=None, description="按哪个生成类型预估；不传用当前设置"),
+) -> dict:
+    """历史朗读数据体积统计 + 按目标类型压缩的预估（只读，不改文件）。"""
+    try:
+        directories = _storage_dirs(book_id)
+        current = library.reader_profile()
+        target = (
+            audio.resolve_profile(profile_id=profile)
+            if profile
+            else current
+        )
+        data = storage.preview(directories, target["format"], int(target.get("bitrate") or 0))
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    return {
+        **data,
+        "settings": library.reader_settings(),
+        "profiles": audio.reader_profiles(),
+        "generation_busy": library.generation_busy(),
+        "ffmpeg_available": audio.ffmpeg_available(),
+    }
+
+
+@router.post("/storage/compact")
+def reader_storage_compact(req: StorageCompactRequest) -> dict:
+    """后台把历史朗读数据统一压到目标类型（逐块原子替换，可重复执行）。"""
+    try:
+        directories = _storage_dirs()
+        if req.profile or req.format or req.bitrate is not None:
+            target = audio.resolve_profile(req.format, req.bitrate, req.profile)
+        else:
+            target = library.reader_profile()
+        if target["format"] != "wav" and not audio.ffmpeg_available():
+            raise RuntimeError("压缩需要 ffmpeg，请先安装或设置 NOVEL_TTS_FFMPEG")
+        if library.generation_busy():
+            raise RuntimeError("正在合成朗读数据，先停止/等待生成任务完成再压缩")
+        job = storage.start_compact_job(
+            directories,
+            target["format"],
+            int(target.get("bitrate") or 0),
+            keep_wav=req.keep_wav,
+            clean_temp=req.clean_temp,
+            purge_cache=req.purge_cache,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"job": job}
+
+
+@router.get("/storage/compact")
+def reader_storage_compact_state() -> dict:
+    return {"job": storage.compact_job_state()}

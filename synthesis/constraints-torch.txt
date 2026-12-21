@@ -1,0 +1,4 @@
+# 锁死训练环境的 torch 栈：任何 pip/uv 安装都不得改动这三个包
+torch==2.13.0
+torchaudio==2.11.0
+torchvision==0.28.0

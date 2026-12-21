@@ -2644,6 +2644,10 @@
       );
     }
 
+    if (total > 0 && crawled === total) {
+      const publishing = state.actionBusy.has(book.id + ":publish");
+      actions.push(`<button type="button" class="btn btn-primary btn-sm" data-action="publish" ${activeTaskBusy || publishing ? "disabled" : ""}>${publishing ? "正在推送…" : "推送到阅读库"}</button>`);
+    }
     if (total > 0) {
       const failed = (status === "partial" || status === "failed") && crawled < total;
       const chapterTitle = activeTaskBusy
@@ -2957,6 +2961,7 @@
       showModalError(els.browseSubmitError, "");
     }
     if (modalId === "chaptersModal") {
+      Narrator.close();
       state.chapters.requestId += 1;
       state.chapters = createEmptyChaptersState();
     }
@@ -4479,6 +4484,7 @@
     const chapters = state.chapters;
     const reader = chapters && chapters.reader;
     if (!reader) return;
+    Narrator.close();
     const editing = Boolean(reader.editing);
     const busy = Boolean(reader.saving);
     const loaded = Boolean(reader.loaded && !reader.loading && !reader.error);
@@ -4612,6 +4618,16 @@
     els.chapterReaderPane.innerHTML = `<article class="chapter-reader-content">${paragraphs
       .map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`)
       .join("")}</article>`;
+    Narrator.open({
+      url: `/api/books/${chapters.book.id}/chapters/${reader.idx}/speech`,
+      edition: reader.mode, body: chapterReaderDisplayContent(reader), requestJson,
+      autoplay: reader.autoplay,
+      onListen: () => {
+        chapters.lastListened = { idx: reader.idx, edition: reader.mode, title: reader.title };
+      },
+      next: reader.next ? () => openChapterReader(reader.next.idx, true, reader.mode) : null,
+    });
+    reader.autoplay = false;
   }
 
   async function loadChapterReader(chapters, reader) {
@@ -4649,7 +4665,7 @@
       reader.simplifiedAvailable = Boolean(chapter.simplified_available);
       reader.simplifiedContent = chapter.simplified_content || "";
       reader.isSimplified = Boolean(chapter.is_simplified);
-      reader.mode = reader.simplifiedAvailable ? "simplified" : "original";
+      reader.mode = reader.simplifiedAvailable && reader.preferredEdition !== "original" ? "simplified" : "original";
       reader.editing = false;
       reader.saving = false;
       reader.editError = "";
@@ -4678,7 +4694,7 @@
     }
   }
 
-  function openChapterReader(idx) {
+  function openChapterReader(idx, autoplay = false, preferredEdition = null) {
     const chapters = state.chapters;
     if (!chapters || !chapters.book) return;
     const chapter = chapters.chapters.find((item) => item.idx === idx);
@@ -4719,6 +4735,8 @@
       downloadedCount: 0,
       position: null,
     };
+    reader.autoplay = autoplay;
+    reader.preferredEdition = preferredEdition;
     chapters.reader = reader;
     chapters.successNotice = "";
     renderChaptersModal();
@@ -4969,6 +4987,12 @@
     els.chaptersToolbar.hidden = editing || reading;
     els.chaptersList.hidden = editing || reading;
     els.chapterEditor.hidden = !editing;
+    if (!reading) Narrator.close();
+    const resume = $("#resumeSpeech");
+    const last = chapters.lastListened;
+    resume.hidden = !last || chapters.loading;
+    resume.title = last?.title || "";
+    resume.onclick = last ? () => openChapterReader(last.idx, false, last.edition) : null;
     els.chapterReader.hidden = !reading;
     const activeNotice =
       !editing && !reading && activeKind
@@ -5021,6 +5045,7 @@
       const data = await requestJson(`/api/books/${encodeURIComponent(bookId)}/chapters`);
       if (state.chapters !== chapters || token !== chapters.requestId || els.chaptersModal.hidden) return;
       chapters.book = data.book || chapters.book;
+      chapters.lastListened = data.last_listened;
       let ordinal = 0;
       chapters.chapters = (
         Array.isArray(data.chapters) ? data.chapters : []
@@ -6295,6 +6320,16 @@
     const resumeLabel = book.status === "completed" ? "检查更新" : "继续爬取";
     setActionBusy(key, true);
     try {
+      if (action === "publish") {
+        const format = book.has_simplified ? "simplified" : "original";
+        const edition = book.has_simplified ? "简体版" : "原版";
+        if (!window.confirm(`将《${book.title}》的${edition}推送到阅读库？\n相同内容只推送一次，内容变更后另存新版，保留阅读批注与改句。`)) return;
+        const result = await requestJson(`/api/books/${book.id}/publish`, {
+          method: "POST", body: JSON.stringify({ format }),
+        });
+        showToast(`《${result.name}》${result.created ? "已推送到阅读库" : "已在阅读库中"}，可从顶部「阅读库」打开。`, {type:"success"});
+        return;
+      }
       if (action === "download-original" || action === "download-simplified") {
         await downloadBook(book, action === "download-simplified" ? "simplified" : "original");
         return;
@@ -6332,6 +6367,7 @@
       const title =
         action === "resume"
           ? `无法${resumeLabel}`
+          : action === "publish" ? "推送失败"
           : action.startsWith("download")
             ? "下载失败"
             : "无法开始转换";
@@ -6816,5 +6852,19 @@
     refreshDashboard();
   }
 
-  init();
+  let deskStarted = false;
+  function enterDesk() {
+    const home = !location.hash;
+    $("#homeDesk").hidden = !home;
+    $(".app-shell").hidden = home;
+    if (!home && !deskStarted) {
+      deskStarted = true;
+      init();
+    }
+    if (!home && location.hash === "#library") {
+      document.getElementById("library")?.scrollIntoView();
+    }
+  }
+  window.addEventListener("hashchange", enterDesk);
+  enterDesk();
 })();

@@ -29,6 +29,7 @@ elif command -v python >/dev/null 2>&1; then
 else
   BASE_PYTHON="python3"
 fi
+LOCAL_SPEECH=0
 OPEN_BROWSER=0
 FOREGROUND=0
 PID_FILE="$ROOT/run/server.pid"
@@ -45,6 +46,7 @@ usage() {
   ./start.sh                       127.0.0.1:8111 后台运行
   ./start.sh --port 8123           换端口
   ./start.sh --host 0.0.0.0        允许局域网访问（注意安全）
+  ./start.sh --tts                 同时启动本机合成服务
   ./start.sh --open                启动后打开浏览器
   ./start.sh --foreground          前台运行，Ctrl+C 停止
 
@@ -71,6 +73,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --host=*)
       HOST="${1#*=}"
+      shift
+      ;;
+    --tts)
+      LOCAL_SPEECH=1
       shift
       ;;
     --open)
@@ -181,6 +187,7 @@ then
 fi
 
 APP_ARGS=(--host "$HOST" --port "$PORT")
+if [[ "$LOCAL_SPEECH" == "1" ]]; then APP_ARGS+=(--tts); fi
 if [[ "$OPEN_BROWSER" == "1" ]]; then
   APP_ARGS+=(--open)
 fi
