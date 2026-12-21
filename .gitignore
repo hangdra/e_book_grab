@@ -11,3 +11,4 @@ logs/
 .idea/
 tmp/
 *.zip
+.DS_Store
