@@ -2,8 +2,8 @@
 # 启动云台书屋电子书采集台（macOS / Linux，默认后台运行）
 #
 # 用法：
-#   ./start.sh                       # 后台运行；局域网仅可访问合成 API
-#   ./start.sh --lan                 # 允许局域网访问书屋全部页面
+#   ./start.sh                       # 后台运行；默认允许局域网访问全部页面
+#   ./start.sh --lan                 # 允许局域网访问书屋全部页面（默认）
 #   ./start.sh --port 8123           # 换端口
 #   ./start.sh --host 127.0.0.1      # 仅本机访问（默认监听 0.0.0.0）
 #   ./start.sh --open                # 启动后打开浏览器
@@ -19,7 +19,7 @@ set -euo pipefail
 export PYTHONUTF8=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-HOST="${EBOOK_HOST:-0.0.0.0}"
+BIND_HOST="${EBOOK_HOST:-0.0.0.0}"
 PORT="${EBOOK_PORT:-8111}"
 if [[ -n "${PYTHON:-}" ]]; then
   BASE_PYTHON="$PYTHON"
@@ -31,7 +31,7 @@ else
   BASE_PYTHON="python3"
 fi
 LOCAL_SPEECH=0
-LAN_PAGES=0
+LAN_PAGES=1
 OPEN_BROWSER=0
 FOREGROUND=0
 PID_FILE="$ROOT/run/server.pid"
@@ -45,13 +45,16 @@ usage() {
 启动云台书屋电子书采集台（默认后台运行，启动前自动停止本项目旧服务）。
 
 用法：
-  ./start.sh                       后台运行；局域网仅可访问合成 API
-  ./start.sh --lan                 允许局域网访问书屋全部页面
+  ./start.sh                       后台运行；默认允许局域网访问全部页面
+  ./start.sh --lan                 允许局域网访问书屋全部页面（默认）
+  ./start.sh --no-lan              局域网仅可访问合成 API
   ./start.sh --port 8123           换端口
   ./start.sh --host 127.0.0.1      仅本机访问（默认监听 0.0.0.0）
   ./start.sh --tts                 同时启动本机合成服务（Mac 默认不启动）
   ./start.sh --open                启动后打开浏览器
   ./start.sh --foreground          前台运行，Ctrl+C 停止
+
+监听地址优先使用 --host，其次使用 EBOOK_HOST，默认 0.0.0.0。
 
 环境变量：
   EBOOK_HOST / EBOOK_PORT / EBOOK_DATA_DIR / EBOOK_PROXY_URL / EBOOK_BROWSE_URL / EBOOK_RANK_URL / PYTHON
@@ -77,15 +80,19 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --host)
-      HOST="${2:?--host 需要参数}"
+      BIND_HOST="${2:?--host 需要参数}"
       shift 2
       ;;
     --host=*)
-      HOST="${1#*=}"
+      BIND_HOST="${1#*=}"
       shift
       ;;
     --lan)
       LAN_PAGES=1
+      shift
+      ;;
+    --no-lan)
+      LAN_PAGES=0
       shift
       ;;
     --tts)
@@ -106,7 +113,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "未知参数：$1"
-      echo "可用参数：--port <端口>  --host <地址>  --lan  --tts  --open  --foreground"
+      echo "可用参数：--port <端口>  --host <地址>  --lan  --no-lan  --tts  --open  --foreground"
       exit 2
       ;;
   esac
@@ -162,8 +169,8 @@ if ! bash "$ROOT/stop.sh" --port "$PORT"; then
   exit 1
 fi
 
-HEALTH_HOST="$HOST"
-if [[ "$HOST" == "0.0.0.0" || "$HOST" == "::" || -z "$HOST" ]]; then
+HEALTH_HOST="$BIND_HOST"
+if [[ "$BIND_HOST" == "0.0.0.0" || "$BIND_HOST" == "::" || -z "$BIND_HOST" ]]; then
   HEALTH_HOST="127.0.0.1"
 fi
 
@@ -187,7 +194,8 @@ then
   exit 1
 fi
 
-APP_ARGS=(--host "$HOST" --port "$PORT")
+echo "监听地址：${BIND_HOST}:${PORT}"
+APP_ARGS=(--host "$BIND_HOST" --port "$PORT")
 if [[ "$LOCAL_SPEECH" == "1" ]]; then APP_ARGS+=(--tts); fi
 if [[ "$LAN_PAGES" == "1" ]]; then APP_ARGS+=(--lan); fi
 if [[ "$OPEN_BROWSER" == "1" ]]; then
@@ -241,11 +249,11 @@ echo "电子书采集台已启动（PID ${PID}）"
 echo "  后台：http://${HEALTH_HOST}:${PORT}/"
 echo "  数据目录：${EBOOK_DATA_DIR:-$ROOT/data}"
 echo "  日志：$LOG_FILE"
-if [[ "$HOST" == "0.0.0.0" || "$HOST" == "::" ]]; then
+if [[ "$BIND_HOST" == "0.0.0.0" || "$BIND_HOST" == "::" ]]; then
   if [[ "$LAN_PAGES" == "1" ]]; then
     echo "  注意：局域网可访问书屋全部页面，请只在可信局域网使用。"
   else
-    echo "  局域网默认仅可访问合成 API；如需访问书屋页面，请加 --lan。"
+    echo "  局域网仅可访问合成 API。"
   fi
 fi
 echo "停止服务：./stop.sh"
