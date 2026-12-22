@@ -49,10 +49,14 @@ def open_for_resume(
     parts: dict[tuple[int, int], tuple[int, int]] = {}
     handle: BinaryIO | None = None
     if path.exists():
+        handle = open(path, "r+b", buffering=0)
         try:
-            handle = open(path, "r+b", buffering=0)
             line = handle.readline()
-            header = json.loads(line.decode("utf-8")) if line.endswith(b"\n") else None
+            try:
+                header = json.loads(line.decode("utf-8")) if line.endswith(b"\n") else None
+            except ValueError:
+                # 仅无效的 JSON 头可按损坏处理，不能因打开或读取失败丢弃断点。
+                header = None
             if (
                 isinstance(header, dict)
                 and header.get("v") == HEADER_VERSION
@@ -79,22 +83,17 @@ def open_for_resume(
             else:
                 handle.close()
                 handle = None
-                path.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            if handle is not None:
-                try:
-                    handle.close()
-                except OSError:
-                    pass
-            handle = None
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        except BaseException:
+            handle.close()
+            raise
     if handle is None:
+        header_bytes = _new_header(chunk_hash, config_key, params)
         handle = open(path, "w+b", buffering=0)
-        handle.write(_new_header(chunk_hash, config_key, params))
-        handle.seek(0, 2)
+        try:
+            handle.write(header_bytes)
+        except BaseException:
+            handle.close()
+            raise
     return handle, parts
 
 

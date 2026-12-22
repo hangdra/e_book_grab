@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
@@ -1655,6 +1656,9 @@ def synthesize_groups_streaming(
     # 下次只补缺失片段；块最终落盘成功后由写盘线程删除。
     part_meta: list[tuple[int, int] | None] = [None] * total_parts
     part_ready: list[bool] = [False] * total_parts
+    # 长度排序会让大量块同时处于未完成状态。持久化块只记路径和偏移，
+    # 每次追加或组装时短暂打开，避免整本书占满 Windows 文件描述符。
+    chunk_paths: dict[int, Path] = {}
     chunk_files: dict[int, Any] = {}
     group_remaining = [len(ids) for ids in group_part_ids]
     group_engine_ms = [0.0] * len(groups)
@@ -1696,10 +1700,9 @@ def synthesize_groups_streaming(
 
     reused_counts = [0] * len(groups)
 
-    def _emit_group(group_index: int) -> None:
+    def _assemble_group(group_index: int, handle) -> SynthResult:
         t_assemble = time.perf_counter()
         units = group_units[group_index]
-        handle = chunk_files.pop(group_index, None)
         chunks: list[np.ndarray] = []
         infos: list[SegmentInfo] = []
         cursor_ms = 0
@@ -1769,13 +1772,16 @@ def synthesize_groups_streaming(
         )
         result.reusable_parts = reusable_parts
         result.reused_parts = reused_counts[group_index]
+        return result
+
+    def _emit_group(group_index: int) -> None:
+        path = chunk_paths.pop(group_index, None)
+        handle = open(path, "rb") if path is not None else chunk_files.pop(group_index, None)
+        with handle if handle is not None else nullcontext():
+            result = _assemble_group(group_index, handle)
+        # 写盘线程收到回调后就可能删除 .part，Windows 要求先关闭文件。
         if on_group is not None:
             on_group(group_index, result)
-        if handle is not None:
-            try:
-                handle.close()
-            except OSError:
-                pass
 
     def _commit_part(
         part_id: int, piece: np.ndarray, engine_share_ms: float
@@ -1787,28 +1793,29 @@ def synthesize_groups_streaming(
         dur_ms = len(piece) / max(1, sample_rate) * 1000
         window_audio_ms += dur_ms
         group_engine_ms[group_index] += engine_share_ms
-        handle = chunk_files.get(group_index)
-        if handle is None:
-            if persistent and group_keys is not None:
+        if persistent and group_keys is not None:
+            path = chunk_paths.get(group_index)
+            if path is None:
                 chapter, chunk = group_keys[group_index]
                 directory = resolved_partial_dirs[group_index]
                 if directory is None:
                     raise RuntimeError("缺少块中间文件目录")
-                handle, _existing = partials.open_for_resume(
-                    partials.part_path(directory, chapter, chunk),
-                    group_hashes[group_index],
-                    config_key,
-                    config_sig,
+                path = partials.part_path(directory, chapter, chunk)
+                handle, _ = partials.open_for_resume(
+                    path, group_hashes[group_index], config_key, config_sig
                 )
+                chunk_paths[group_index] = path
             else:
+                handle = open(path, "r+b", buffering=0)
+        else:
+            handle = chunk_files.get(group_index)
+            if handle is None:
                 handle = tempfile.TemporaryFile(
                     mode="w+b", buffering=0, dir=str(paths.tmp_dir())
                 )
-            chunk_files[group_index] = handle
-        sentence_index, part_index = part_idents[part_id]
-        part_meta[part_id] = partials.append_part(
-            handle, sentence_index, part_index, piece
-        )
+                chunk_files[group_index] = handle
+        with handle if persistent else nullcontext(handle):
+            part_meta[part_id] = partials.append_part(handle, *part_idents[part_id], piece)
         part_ready[part_id] = True
         part_event = (
             group_index,
@@ -1849,22 +1856,14 @@ def synthesize_groups_streaming(
             handle, available = partials.open_for_resume(
                 path, group_hashes[group_index], config_key, config_sig
             )
+            handle.close()
             expected_keys = {part_idents[part_id] for part_id in part_ids}
             if any(key not in expected_keys for key in available):
                 # 片段切分规则调整后，旧 .part 里可能残留原句的旧 part_index
                 # （例如合并了短旁白片段）；只丢弃切分不兼容的这一块，其余块照常续跑。
-                try:
-                    handle.close()
-                except OSError:
-                    pass
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                handle, available = partials.open_for_resume(
-                    path, group_hashes[group_index], config_key, config_sig
-                )
-            chunk_files[group_index] = handle
+                path.unlink(missing_ok=True)
+                continue
+            chunk_paths[group_index] = path
             for part_id in part_ids:
                 meta = available.get(part_idents[part_id])
                 if meta is None:
