@@ -62,7 +62,7 @@ def lan_ipv4_addresses() -> tuple[str, ...]:
 
 
 def lan_urls(port: int, host: str | None = None) -> tuple[str, ...]:
-    """局域网其它机器可用的访问地址（形如 http://192.168.0.120:8787/）。"""
+    """局域网其它机器可用的访问地址（形如 http://192.168.0.120:8111/）。"""
     bind = normalize_host(host)
     if is_loopback(bind):
         return ()

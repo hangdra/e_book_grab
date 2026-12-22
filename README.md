@@ -1,6 +1,6 @@
 # 云台书屋 · 电子书阅读、管理与合成
 
-一个仓库，两个可独立运行的服务。书屋使用 **8111**，负责阅读、书库和采集清洗。可选的 Qwen3-TTS 合成服务使用 **8787**。推荐在 Mac 运行书屋，在 Windows RTX 5070 Ti 上运行带合成服务的书屋。两台机器各用自己的数据目录，通过 HTTP 同步。
+一个仓库，书屋与可选的 Qwen3-TTS 合成服务共用 **8111** 端口：书屋负责阅读、书库和采集清洗，合成接口与合成工具也通过同一端口提供。推荐在 Mac 运行书屋，在 Windows RTX 5070 Ti 上运行带合成服务的书屋。两台机器各用自己的数据目录，通过 HTTP 同步。
 
 | 首页入口 | 用途 |
 |---|---|
@@ -13,14 +13,20 @@
 
 **Mac 用户请看 [macOS 启动说明](README_MAC.md)**。macOS / Linux 上重复运行 `start.sh` 会先调用 `stop.sh` 停止本项目各端口的书屋实例及托管的本机合成服务，再按本次参数启动。请先等运行中的任务完成。
 
-需要 Python 3.10 或更高版本。以下命令均从仓库根目录运行。启动脚本首次运行会准备书屋的 Python 环境。默认不启动合成进程。
+需要 Python 3.10 或更高版本。以下命令均从仓库根目录运行。启动脚本首次运行会准备书屋的 Python 环境。macOS/Linux 默认不启动合成进程；Windows 默认启动本机合成（普通配置），可用 `.\start.bat --no-tts` 关闭。
 
 | 系统 | 启动 | 停止 |
 |---|---|---|
 | macOS / Linux | `./start.sh --open` | `./stop.sh` |
 | Windows | `.\start.bat` | 窗口内 Ctrl+C，或另开窗口运行 `.\stop.bat` |
 
-打开 [首页](http://127.0.0.1:8111/)。Mac 在「书籍管理 → 朗读服务」添加 `http://192.168.0.120:8787`，测试连接并设为默认。若 Windows 地址变化，请更新此地址。在 Mac 的「本机合成」勾选「强制关闭并禁止启动」可阻止误启动，包括启动参数 `--tts`。解除禁用后仍需手动启动。
+Windows 只有一个启动脚本 `start.bat`，默认同时启动书屋和本机合成，二者共用 **8111**；`--no-tts` 只启动书屋，`--fast` 启用 GPU 合成配置。完整参数见 `.\start.bat --help` 和下方「Windows 启动参数」。`stop.bat` 是唯一的停止入口，内部调用 `stop.ps1` 查找并停止书屋以及它启动的本机合成服务。
+
+升级后，已有朗读服务地址中的旧默认端口 `8787` 会在启动时自动改为 `8111`，原 `services.json` 会备份为 `services.json.bak`；也可以在「书籍管理 → 朗读服务」中手动修改。
+
+打开 [首页](http://127.0.0.1:8111/)。Windows 使用 `.\start.bat --lan` 启动后，Mac 在「书籍管理 → 朗读服务」添加 `http://192.168.0.120:8111`，测试连接并设为默认。若 Windows 地址变化，请更新此地址。在 Mac 的「本机合成」勾选「强制关闭并禁止启动」可阻止误启动，包括启动参数 `--tts`。解除禁用后仍需手动启动。
+
+Mac 也可以使用本机语音合成：Apple Silicon 机型可尝试 MLX，8GB 的 M1 Air 默认使用 4bit 量化模型；也可用 mock 验证流程或连接 Windows 朗读服务，安装与启动方式见 [macOS 启动说明](README_MAC.md)。
 
 ### 向远程朗读服务同步电子书
 
@@ -30,18 +36,18 @@
 
 ## Windows 5070 Ti 首次迁移
 
-1. 先备份旧合成项目的 `data`。若要使用同一个 8787 端口，等旧任务完成再正常停止旧服务。升级时保留原 Python 环境。
+1. 先备份旧合成项目的 `data`。若要使用同一个 8111 端口，等旧任务完成再正常停止旧服务。升级时保留原 Python 环境。
 2. 把原项目的 **`data\models` 整个文件夹复制到合并项目的 `data\synthesis\models`**。保留全部子目录、分词器和权重。只复制模型可以使用预置音色，但旧音色 ID、历史语料和服务身份也需要迁移时，建议首次启动前把旧 `data` 的内容完整复制到空的 `data\synthesis`。勿覆盖已有书库。若原索引记录了绝对路径，迁移后需检查书目和音频路径。
 3. 在同一台 Windows 电脑上，将原来的 `F:\code\TrainModel\.venv` 完整复制为 `F:\code\download_e_book\.venv`。已有环境请先备份，避免混合两个环境的包。保留原环境和基础 Python。虚拟环境复制后可能仍引用旧路径，尤其是激活脚本和 pip.exe。无需激活，安装依赖时用 `.\.venv\Scripts\python.exe -m pip`。
 4. 新开 PowerShell，在项目根目录检查解释器、CUDA 和合成依赖。通过后再启动。FFmpeg 可放在 PATH 中或通过 `NOVEL_TTS_FFMPEG` 指定。
 
 ```powershell
 .\.venv\Scripts\python.exe -c "import sys; print(sys.executable)"
-.\scripts\fast.ps1 -CheckOnly
-.\scripts\fast.ps1 -Lan
+.\start.bat --check
+.\start.bat --fast --lan
 ```
 
-`fast.ps1` 自动加载 [env.ps1](scripts/env.ps1)。手动配置当前窗口可执行 `. .\scripts\env.ps1`。环境变量只在当前窗口和子进程内生效。检查会导入依赖、检查 CUDA、模型文件和 FFmpeg，不加载权重。模型目录应包含以下子目录，至少备齐所用类型。
+`start.bat` 启动合成时（默认开启，或用 `--tts`、`--fast`、`--check`）会按 [env.ps1](scripts/env.ps1) 的规则设置合成数据目录、缓存目录、解释器和 FFmpeg；`--fast` 和 `--check` 还会启用快速模式的缓存、TMP 与 GPU 配置。手动配置当前窗口仍可执行 `. .\scripts\env.ps1`。环境变量只在当前窗口和子进程内生效。检查会导入依赖、检查 CUDA、模型文件和 FFmpeg，不加载权重。模型目录应包含以下子目录，至少备齐所用类型。
 
 | 模型目录 | 用途 |
 |---|---|
@@ -50,30 +56,37 @@
 
 不想重复复制大文件时，可单独设置 `NOVEL_TTS_QWEN_CUSTOM_MODEL` 和 `NOVEL_TTS_QWEN_MODEL` 指向旧模型的两个绝对目录。要沿用原合成数据根目录可设置 `EBOOK_TTS_DATA_DIR`，先备份且确保没有其他进程写入。不要将其指向合并项目的书屋数据根目录。
 
-遇到 TorchInductor 报 `WinError 5` 时，快速脚本先用 PowerShell 建立编译缓存目录，再用合成 Python 检查文件写权限。探测失败时继续实际导入 PyTorch，以实际报错为准。项目缓存不可写时自动尝试 `%LOCALAPPDATA%\EBookTTS\GPUCache`。也可先运行 `$env:EBOOK_TTS_GPU_CACHE = 'F:\tts-cache'` 指定可写目录，再运行自检。此设置不改变模型、音色和书库路径。
+遇到 TorchInductor 报 `WinError 5` 时，`--fast` 会先创建编译缓存目录，再用合成 Python 检查文件写权限。探测失败时继续实际导入 PyTorch，以实际报错为准。项目缓存不可写时自动尝试 `%LOCALAPPDATA%\EBookTTS\GPUCache`。也可先运行 `$env:EBOOK_TTS_GPU_CACHE = 'F:\tts-cache'` 指定可写目录，再运行 `.\start.bat --check` 或 `.\start.bat --fast`。此设置不改变模型、音色和书库路径。
 
-## Windows 快速启动参数
+## Windows 启动参数
 
-[fast.ps1](scripts/fast.ps1) 启动书屋并通过 `--tts` 托管合成进程。默认启用 CUDA Graph、模型预热、合成期间暂停自动垃圾回收和流式批量合成。batch 是批量推理上限，实际每批大小由待处理片段数决定。
+Windows 只保留 [start.bat](start.bat) 一个启动脚本。不带参数默认同时启动书屋和普通配置的本机合成，二者共用 8111；`--no-tts` 只启动书屋；`--fast` 启用 GPU 优化配置启动合成。本机合成需要按迁移步骤准备的 `.venv`（含合成依赖）；`--fast` 和 `--check` 会直接检查现有 `.venv`，普通书屋启动会在首次运行时创建基础环境。快速模式默认启用 CUDA Graph、模型预热、合成期间暂停自动垃圾回收和流式批量合成。batch 是批量推理上限，实际每批大小由待处理片段数决定。
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `-BatchSize` | 32 | 范围 1–32，显存不足可降至 16 |
-| `-GraphFrames` | 40000 | CUDA Graph 帧预算，显存不足可试 24000 |
-| `-Port` | 8787 | 合成服务端口 |
-| `-WebPort` | 8111 | Windows 本机书屋端口 |
-| `-Lan` | 关闭 | 仅将合成服务开放到局域网，书屋仍绑定 127.0.0.1 |
-| `-CheckOnly` | 关闭 | 仅检查运行环境，不启动服务 |
-| `-Detach` | 关闭 | 另开进程启动，仍通过书屋管理本机合成 |
+| `--tts` | 开启 | 同时启动本机合成（普通配置，默认已开启） |
+| `--no-tts` | 关闭 | 启动时不自动启动本机合成，只启动书屋；仍可在管理页手动开启 |
+| `--fast` | 关闭 | 使用 GPU 优化配置启动本机合成，隐含 `--tts` |
+| `--lan` | 关闭 | 将书屋端口开放到局域网；远程只开放合成接口和 `/tts/` 页面，书屋页面与书库接口仍仅本机访问，隐含 `--tts` |
+| `--batch-size` | 32 | 快速模式批量上限 1–32，显存不足可降至 16，隐含 `--fast` |
+| `--graph-frames` | 40000 | 快速模式 CUDA Graph 帧预算 1–200000，显存不足可试 24000，隐含 `--fast` |
+| `--host`、`--port` | 127.0.0.1、8111 | Windows 本机书屋监听地址和端口 |
+| `--open`、`--no-open` | 打开浏览器 | Windows 批处理默认打开浏览器 |
+| `--check` | 关闭 | 用快速配置仅检查本机合成环境，不启动服务 |
+| `--detach` | 关闭 | 另开窗口启动，当前窗口立即返回，仍通过书屋管理本机合成 |
+| `--help` | — | 显示全部参数和示例 |
 
 ```powershell
-.\scripts\fast.ps1 -Lan -BatchSize 32
-.\scripts\fast.ps1 -Lan -BatchSize 16 -GraphFrames 24000 -Detach
+.\start.bat
+.\start.bat --no-tts
+.\start.bat --fast --lan --batch-size 32
+.\start.bat --fast --lan --batch-size 16 --graph-frames 24000 --detach
+.\start.bat --check
 ```
 
-以上命令二选一。仅在可信局域网使用 `-Lan`，脚本不自动放行防火墙。只向所需设备开放 TCP 8787。若 Windows 已启动普通书屋，先正常停止再用快速脚本启动，以便继承 GPU 配置。后台强制禁用优先于启动参数。
+合成服务不再单独监听端口，`--tts-port` 已移除；系统信息、合成 API 和 `/tts/` 页面都跟随书屋的 `--port`（默认 8111）。以上命令按需选择。仅在可信局域网使用 `--lan`，脚本不自动放行防火墙。只向所需设备开放书屋端口（默认 8111）。若 Windows 已启动默认配置的书屋，先正常停止再用 `--fast` 启动，以便继承 GPU 配置。后台强制禁用优先于启动参数。停止时运行 `.\stop.bat`；若书屋换过端口，可用 `.\stop.bat --port 8123`。
 
-**启动验收**　Windows 打开 [系统信息](http://127.0.0.1:8787/api/v1/system/info)，检查 `default_engine` 为 `qwen3tts`、`batch_size` 为 32，再试听一句。Mac 打开 [远程健康检查](http://192.168.0.120:8787/healthz)。若只有 8111 可用，检查强制禁用、端口占用与 `data/synthesis/worker.log`。健康检查成功只表示服务可以访问。
+**启动验收**　Windows 使用 `--fast` 启动后打开 [系统信息](http://127.0.0.1:8111/api/v1/system/info)，检查 `default_engine` 为 `qwen3tts`、`batch_size` 为 32，再试听一句。Mac 打开 [远程健康检查](http://192.168.0.120:8111/healthz)。若合成接口没有响应，检查强制禁用、书屋端口占用与 `data/synthesis/worker.log`。健康检查成功只表示服务可以访问。
 
 ## 通用启动选项
 
@@ -82,10 +95,12 @@
 | `--host`、`--port` | 书屋监听地址和端口，默认 127.0.0.1 和 8111 |
 | `--open` | 打开浏览器，Windows 批处理已默认开启 |
 | `--foreground` | 仅限 start.sh，前台运行 |
-| `--tts` | 同时启动本机合成，如 `./start.sh --tts` 或 `.\start.bat --tts`。普通启动不加载 fast.ps1 的 GPU 配置 |
+| `--tts` | 同时启动本机合成；Windows 默认已开启（用 `--no-tts` 关闭），Mac 需显式指定 `./start.sh --tts` |
 | `EBOOK_DATA_DIR` | 书屋数据根目录，默认仓库下的 data |
-| `EBOOK_TTS_LOCAL_HOST`、`EBOOK_TTS_LOCAL_PORT` | 普通启动的本机合成地址和端口，默认 127.0.0.1 和 8787 |
+| `EBOOK_TTS_LOCAL_HOST`、`EBOOK_TTS_LOCAL_PORT` | 兼容旧配置；合并运行时本机合成始终跟随书屋端口，默认 8111，一般无需设置 |
 | `EBOOK_TTS_PYTHON` | Windows 优先使用项目根目录的 `.venv\Scripts\python.exe`，仅当该文件不存在时使用显式指定的合成解释器。Mac 可用此变量指定独立合成环境。 |
+
+单独运行 `python -m novel_tts serve` 时，合成服务也默认监听 8111。通过 Windows 启动脚本合并运行时，书屋和合成对外仍只使用书屋端口，不需要再配置或放行第二个端口。
 
 ## 数据与项目结构
 

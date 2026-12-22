@@ -3,17 +3,18 @@
 $ErrorActionPreference = 'Stop'
 $Root = [System.IO.Path]::GetFullPath((Split-Path -Parent $MyInvocation.MyCommand.Path))
 $Root = $Root.TrimEnd('\')
+$RootPattern = [regex]::Escape($Root)
 $PidFile = Join-Path $Root 'run\server.pid'
 $StateFile = Join-Path $Root 'run\server.json'
 $Port = 0
 $PortExplicit = $false
 
 function Show-Usage {
-    Write-Host '停止云台书屋电子书采集台。'
+    Write-Host '停止云台书屋电子书采集台（以及它启动的本机合成服务）。'
     Write-Host ''
     Write-Host '用法：'
-    Write-Host '  stop.bat                按 PID 文件、状态文件、8111 端口和本项目 app.py 进程查找服务'
-    Write-Host '  stop.bat --port 8123    同时检查指定端口'
+    Write-Host '  stop.bat                按 PID 文件、状态文件、端口和本项目进程查找并停止服务'
+    Write-Host '  stop.bat --port 8123    同时检查指定书屋端口'
 }
 
 $RawArgs = @($args)
@@ -26,14 +27,20 @@ for ($i = 0; $i -lt $RawArgs.Count; $i++) {
         }
         $i++
         $value = [string]$RawArgs[$i]
-        if ($value -notmatch '^\d+$') {
-            Write-Host '--port 必须是整数。'
+        $parsedPort = 0
+        if ($value -notmatch '^\d+$' -or -not [int]::TryParse($value, [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+            Write-Host '--port 必须是 1-65535 的整数。'
             exit 2
         }
-        $Port = [int]$value
+        $Port = $parsedPort
         $PortExplicit = $true
     } elseif ($arg -match '^--port=(\d+)$') {
-        $Port = [int]$Matches[1]
+        $parsedPort = 0
+        if (-not [int]::TryParse($Matches[1], [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+            Write-Host '--port 必须是 1-65535 的整数。'
+            exit 2
+        }
+        $Port = $parsedPort
         $PortExplicit = $true
     } elseif ($arg -in @('-h', '--help', '/?')) {
         Show-Usage
@@ -47,6 +54,7 @@ for ($i = 0; $i -lt $RawArgs.Count; $i++) {
 
 $StatePid = $null
 $StatePort = $null
+$StateStartedAt = $null
 if (Test-Path -LiteralPath $StateFile) {
     try {
         $state = Get-Content -LiteralPath $StateFile -Raw -ErrorAction Stop | ConvertFrom-Json
@@ -54,7 +62,17 @@ if (Test-Path -LiteralPath $StateFile) {
             $StatePid = [int]$state.pid
         }
         if ([string]$state.port -match '^\d+$') {
-            $StatePort = [int]$state.port
+            $candidatePort = [int]$state.port
+            if ($candidatePort -ge 1 -and $candidatePort -le 65535) {
+                $StatePort = $candidatePort
+            }
+        }
+        if ($state.started_at) {
+            try {
+                $StateStartedAt = [DateTimeOffset]::Parse([string]$state.started_at, [System.Globalization.CultureInfo]::InvariantCulture)
+            } catch {
+                $StateStartedAt = $null
+            }
         }
     } catch {
         # 状态文件损坏时仍继续按端口和进程查找。
@@ -63,10 +81,15 @@ if (Test-Path -LiteralPath $StateFile) {
 
 if (-not $PortExplicit) {
     if ($env:EBOOK_PORT -match '^\d+$') {
-        $Port = [int]$env:EBOOK_PORT
-    } elseif ($null -ne $StatePort) {
+        $envPort = 0
+        if ([int]::TryParse([string]$env:EBOOK_PORT, [ref]$envPort) -and $envPort -ge 1 -and $envPort -le 65535) {
+            $Port = $envPort
+        }
+    }
+    if ($Port -eq 0 -and $null -ne $StatePort) {
         $Port = [int]$StatePort
-    } else {
+    }
+    if ($Port -eq 0) {
         $Port = 8111
     }
 }
@@ -77,45 +100,166 @@ if ($null -ne $StatePort -and -not $Ports.Contains([int]$StatePort)) {
     [void]$Ports.Add([int]$StatePort)
 }
 
-$Processes = @(Get-CimInstance Win32_Process)
+$CanInspect = $true
+$Processes = @()
+try {
+    $Processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+} catch {
+    $CanInspect = $false
+    Write-Warning "无法读取进程命令行，改用 PID、状态文件和端口查找：$($_.Exception.Message)"
+}
+$Fallback = -not $CanInspect
 $ById = @{}
 foreach ($proc in $Processes) {
     $ById[[int]$proc.ProcessId] = $proc
 }
 
-function Test-ProjectServer {
+function Test-PythonName {
+    param([string]$Name)
+    return ($Name -match '^(python|pythonw|py)([0-9.]*)\.exe$')
+}
+
+function Get-ProcessExecutablePath {
     param([int]$ProcessId)
-    $proc = $ById[$ProcessId]
+    if ($ById.ContainsKey($ProcessId)) {
+        return [string]$ById[$ProcessId].ExecutablePath
+    }
+    $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if ($null -eq $proc) {
+        return ''
+    }
+    try {
+        return [string]$proc.Path
+    } catch {
+        return ''
+    }
+}
+
+function Test-ProcessLooksLikeProjectPython {
+    param([int]$ProcessId)
+    $name = if ($ById.ContainsKey($ProcessId)) { [string]$ById[$ProcessId].Name } else {
+        $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        if ($null -eq $proc) { '' } else { $proc.ProcessName + '.exe' }
+    }
+    if (-not (Test-PythonName -Name $name)) {
+        return $false
+    }
+    $path = Get-ProcessExecutablePath -ProcessId $ProcessId
+    $rootPrefix = $Root.TrimEnd('\') + '\'
+    if ($path -and $path.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    # 虚拟环境 Python 的可执行文件可能解析到基础解释器；用 PID/状态文件与进程启动时间核对。
+    $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     if ($null -eq $proc) {
         return $false
     }
-    if ([string]$proc.Name -notmatch '^(python|pythonw|py)([0-9.]*)\.exe$') {
+    try {
+        $started = [DateTimeOffset]$proc.StartTime
+    } catch {
         return $false
     }
-    $cmd = [string]$proc.CommandLine
-    if ($cmd -notmatch '(?i)(^|[\\/\s"''])app\.py(\s|"|$)') {
-        return $false
-    }
-    $rootPrefix = $Root.TrimEnd('\') + '\'
-    if ($cmd.IndexOf($Root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        return $true
-    }
-    if ($proc.ExecutablePath -and ([string]$proc.ExecutablePath).StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $true
-    }
-    $parent = $ById[[int]$proc.ParentProcessId]
-    if ($null -ne $parent) {
-        if ($parent.ExecutablePath -and ([string]$parent.ExecutablePath).StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return $true
+    foreach ($file in @($PidFile, $StateFile)) {
+        if (Test-Path -LiteralPath $file) {
+            try {
+                $stamp = [DateTimeOffset](Get-Item -LiteralPath $file -ErrorAction Stop).LastWriteTimeUtc
+                if ([Math]::Abs(($started - $stamp).TotalSeconds) -le 10) {
+                    return $true
+                }
+            } catch {
+                # 忽略无法读取的计时信息。
+            }
         }
-        if ([string]$parent.CommandLine -and ([string]$parent.CommandLine).IndexOf($Root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    }
+    if ($null -ne $StateStartedAt) {
+        if ([Math]::Abs(($started - $StateStartedAt).TotalSeconds) -le 10) {
             return $true
         }
     }
     return $false
 }
 
+function Test-OwnedByProject {
+    param([int]$ProcessId)
+    $rootPrefix = $Root.TrimEnd('\') + '\'
+    $current = $ById[$ProcessId]
+    for ($depth = 0; $depth -lt 4; $depth++) {
+        if ($null -eq $current) {
+            break
+        }
+        $exe = [string]$current.ExecutablePath
+        if ($exe -and $exe.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+        $cmd = [string]$current.CommandLine
+        if ($cmd -and $cmd -match ("(?i)" + $RootPattern + "([\\/]|`"|'|\s|$)")) {
+            return $true
+        }
+        $parentId = [int]$current.ParentProcessId
+        if ($parentId -le 0) {
+            break
+        }
+        $current = $ById[$parentId]
+    }
+    return $false
+}
+
+function Test-ProjectWebServer {
+    param([int]$ProcessId)
+    if ($Fallback) {
+        return (Test-ProcessLooksLikeProjectPython -ProcessId $ProcessId)
+    }
+    $proc = $ById[$ProcessId]
+    if ($null -eq $proc) {
+        return $false
+    }
+    if (-not (Test-PythonName -Name ([string]$proc.Name))) {
+        return $false
+    }
+    $cmd = [string]$proc.CommandLine
+    if ($cmd -notmatch '(?i)(^|[\\/\s"''])app\.py(\s|"|$)') {
+        return $false
+    }
+    return (Test-OwnedByProject -ProcessId $ProcessId)
+}
+
+function Test-ProjectTtsServer {
+    param([int]$ProcessId)
+    if ($Fallback) {
+        return $false
+    }
+    $proc = $ById[$ProcessId]
+    if ($null -eq $proc) {
+        return $false
+    }
+    if (-not (Test-PythonName -Name ([string]$proc.Name))) {
+        return $false
+    }
+    $cmd = [string]$proc.CommandLine
+    if ($cmd -notmatch '(?i)(^|\s)-m\s+novel_tts(\s|$)') {
+        return $false
+    }
+    if ($cmd -notmatch '(?i)(^|\s)serve(\s|$)') {
+        return $false
+    }
+    return (Test-OwnedByProject -ProcessId $ProcessId)
+}
+
+function Stop-ProcessTree {
+    param([int]$ProcessId)
+    try {
+        & taskkill.exe /PID $ProcessId /T /F *> $null
+    } catch {
+        # 进程可能已经退出；若仍未退出，后面的重试和最终检查会报告。
+    }
+    if (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) {
+        Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $Targets = New-Object 'System.Collections.Generic.HashSet[int]'
+$WebTargets = New-Object 'System.Collections.Generic.HashSet[int]'
+$TtsTargets = New-Object 'System.Collections.Generic.HashSet[int]'
 
 function Add-Target {
     param([object]$Value)
@@ -126,9 +270,19 @@ function Add-Target {
     if ($text -notmatch '^\d+$') {
         return
     }
-    $candidate = [int]$text
-    if (-not $Targets.Contains($candidate) -and (Test-ProjectServer -ProcessId $candidate)) {
+    $candidate = 0
+    if (-not [int]::TryParse($text, [ref]$candidate) -or $candidate -le 0) {
+        return
+    }
+    if ($Targets.Contains($candidate)) {
+        return
+    }
+    if (Test-ProjectWebServer -ProcessId $candidate) {
         [void]$Targets.Add($candidate)
+        [void]$WebTargets.Add($candidate)
+    } elseif (Test-ProjectTtsServer -ProcessId $candidate) {
+        [void]$Targets.Add($candidate)
+        [void]$TtsTargets.Add($candidate)
     }
 }
 
@@ -154,22 +308,29 @@ foreach ($listenPort in $Ports) {
     }
 }
 
-foreach ($proc in $Processes) {
-    if ([string]$proc.Name -match '^(python|pythonw|py)([0-9.]*)\.exe$') {
-        Add-Target $proc.ProcessId
+if ($CanInspect) {
+    foreach ($proc in $Processes) {
+        if (Test-PythonName -Name ([string]$proc.Name)) {
+            Add-Target $proc.ProcessId
+        }
     }
 }
 
 $TargetList = @($Targets | Sort-Object)
+$WebList = @($WebTargets | Sort-Object)
+$TtsList = @($TtsTargets | Sort-Object)
 
 if ($TargetList.Count -eq 0) {
-    $pidAlive = $false
-    if ($pidText -match '^\d+$') {
-        $pidAlive = [bool](Get-Process -Id ([int]$pidText) -ErrorAction SilentlyContinue)
+    $AliveRecorded = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($recorded in @($pidText, $StatePid)) {
+        $recordedPid = 0
+        if ([int]::TryParse([string]$recorded, [ref]$recordedPid) -and $recordedPid -gt 0 -and (Get-Process -Id $recordedPid -ErrorAction SilentlyContinue)) {
+            [void]$AliveRecorded.Add($recordedPid)
+        }
     }
-    if ($pidAlive) {
-        Write-Host "PID 文件里的进程 $pidText 不是本项目服务，未执行停止。"
-        Write-Host "如确认要清理，请手动删除 $PidFile。"
+    if ($AliveRecorded.Count -gt 0) {
+        Write-Host "PID 文件或状态文件里的进程 $(@($AliveRecorded | Sort-Object) -join '、') 不是本项目服务，未执行停止。"
+        Write-Host "如确认要清理，请手动删除 $PidFile 和 $StateFile。"
         exit 1
     }
     Write-Host '没有发现正在运行的电子书采集台服务。'
@@ -178,9 +339,18 @@ if ($TargetList.Count -eq 0) {
     exit 0
 }
 
-Write-Host ('正在停止电子书采集台（PID {0}）...' -f ($TargetList -join '、'))
-foreach ($targetPid in $TargetList) {
-    Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
+if ($TtsList.Count -gt 0) {
+    Write-Host ('正在停止本机合成服务（PID {0}）...' -f ($TtsList -join '、'))
+}
+if ($WebList.Count -gt 0) {
+    Write-Host ('正在停止书屋服务（PID {0}）...' -f ($WebList -join '、'))
+}
+
+foreach ($targetPid in $TtsList) {
+    Stop-ProcessTree -ProcessId $targetPid
+}
+foreach ($targetPid in $WebList) {
+    Stop-ProcessTree -ProcessId $targetPid
 }
 
 $deadline = (Get-Date).AddSeconds(5)
@@ -196,7 +366,7 @@ do {
 
 if ($remaining.Count -gt 0) {
     foreach ($remainingPid in $remaining) {
-        & taskkill.exe /PID $remainingPid /T /F *> $null
+        Stop-ProcessTree -ProcessId $remainingPid
     }
     Start-Sleep -Seconds 1
     $remaining = @($TargetList | Where-Object {

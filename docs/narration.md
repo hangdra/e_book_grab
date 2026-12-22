@@ -2,12 +2,12 @@
 
 ## 首次配置
 
-1. Windows 上使用已有的 novel-tts 服务。在可信局域网内确认 Mac 能打开 Windows 服务的 `/api/v1/voices`，记录实际音色 ID。服务默认端口为 8787，实际取决于部署配置。
+1. Windows 上使用合并启动的书屋和 novel-tts 服务。在可信局域网内确认 Mac 能打开 Windows 服务的 `/api/v1/voices`，记录实际音色 ID。合成接口与书屋共用端口，默认 8111；远程访问时在 Windows 启动参数中使用 `--lan`。
 2. 首次用新版启动前，先备份书库。建议在服务正常停止后备份整个数据目录，包含 SQLite 和音频。已有实例不会自动更新，请自行选择停机时间。
 3. 在 Mac 的抓取项目目录中配置下列变量。示例地址和音色需要替换。首次试用可以把 `EBOOK_DATA_DIR` 指向系统临时目录下的独立书库副本，另选空闲端口。启动脚本共用项目运行状态文件，已有实例运行时不要再次执行脚本。
 
 ```sh
-export EBOOK_TTS_URL='http://192.168.1.100:8787'
+export EBOOK_TTS_URL='http://192.168.1.100:8111'
 export EBOOK_TTS_VOICE='实际音色ID'
 export EBOOK_TTS_PROFILE='v1'
 ./start.sh
@@ -56,7 +56,7 @@ Mac 的 POST `/api/books/{book}/chapters/{idx}/speech` 接受 edition 为 origin
 
 ## 使用占位引擎验证两端通信
 
-在配置好独立合成 Python 环境后，可从项目根目录运行以下命令。测试在临时目录创建独立的源书库、目标书库和合成服务，全部监听随机回环端口，不依赖运行中的 8111 或 Windows 8787。若未设置 `EBOOK_TEST_MOCK_TTS`，测试集默认跳过这条可选集成用例。
+在配置好独立合成 Python 环境后，可从项目根目录运行以下命令。测试在临时目录创建独立的源书库、目标书库和合成服务，全部监听随机回环端口，不依赖运行中的 8111 或其它实例端口。若未设置 `EBOOK_TEST_MOCK_TTS`，测试集默认跳过这条可选集成用例。
 
 ```bash
 EBOOK_DATA_DIR="$(mktemp -d)" EBOOK_TEST_MOCK_TTS=1 .venv/bin/python -m unittest discover -s tests -t . -v

@@ -46,12 +46,18 @@ usage() {
   ./start.sh                       127.0.0.1:8111 后台运行
   ./start.sh --port 8123           换端口
   ./start.sh --host 0.0.0.0        允许局域网访问（注意安全）
-  ./start.sh --tts                 同时启动本机合成服务
+  ./start.sh --tts                 同时启动本机合成服务（Mac 默认不启动）
   ./start.sh --open                启动后打开浏览器
   ./start.sh --foreground          前台运行，Ctrl+C 停止
 
 环境变量：
   EBOOK_HOST / EBOOK_PORT / EBOOK_DATA_DIR / EBOOK_PROXY_URL / EBOOK_BROWSE_URL / EBOOK_RANK_URL / PYTHON
+
+本机合成（--tts，Mac）：
+  NOVEL_TTS_ENGINE=auto|mlx|mock    默认 auto；Mac 优先 mlx，没有可用真实引擎时回退 mock
+  NOVEL_TTS_MLX_CUSTOM_MODEL / NOVEL_TTS_MLX_BASE_MODEL   指定 MLX 模型
+  EBOOK_TTS_PYTHON                  可选，指定独立合成 Python 环境
+  8GB M1 Air 请使用 4bit/6bit 量化 MLX 模型，或使用 mock / 连接 Windows 服务
 
 停止服务：./stop.sh
 EOF

@@ -17,13 +17,28 @@ class LocalSpeech:
         self.process = None
         self.lock = RLock()
         self.blocked = db.get_app_setting("local_speech_blocked") == "1"
-        self.port = int(os.getenv("EBOOK_TTS_LOCAL_PORT", "8787"))
-        self.host = os.getenv("EBOOK_TTS_LOCAL_HOST") or "127.0.0.1"
+        self.public_host = self._normalize_public_host(os.getenv("EBOOK_TTS_LOCAL_HOST") or "127.0.0.1")
+        self.public_port = int(os.getenv("EBOOK_TTS_LOCAL_PORT", "8111"))
+        self.worker_host = "127.0.0.1"
+        self.worker_port = None
         self.directory = Path(os.getenv("EBOOK_TTS_DATA_DIR") or db.path.parent/"synthesis").expanduser().resolve()
         self.message = ""
 
-    def _address(self):
-        return "127.0.0.1" if self.host == "0.0.0.0" else self.host
+    @staticmethod
+    def _normalize_public_host(host):
+        host = str(host or "").strip()
+        return "127.0.0.1" if host in ("", "0.0.0.0", "::", "[::]") else host
+
+    def set_public_address(self, host, port):
+        """合成接口与书屋共用同一个对外端口，这里记录实际监听的地址。"""
+        self.public_host = self._normalize_public_host(host)
+        self.public_port = int(port)
+
+    def _url_host(self):
+        host = self.public_host
+        if ":" in host and not host.startswith("["):
+            return f"[{host}]"
+        return host
 
     def state(self):
         with self.lock:
@@ -31,7 +46,19 @@ class LocalSpeech:
             if self.process and not alive and self.process.returncode:
                 self.message = "启动失败，请检查合成环境与 synthesis/worker.log"
             return {"running":alive, "blocked":self.blocked, "message":self.message,
-                    "url":f"http://{self._address()}:{self.port}"}
+                    "url":f"http://{self._url_host()}:{self.public_port}"}
+
+    def proxy_target(self):
+        """返回内部合成服务的回环地址；未运行时返回 None。"""
+        with self.lock:
+            if self.process is not None and self.process.poll() is None and self.worker_port:
+                return (self.worker_host, self.worker_port)
+            return None
+
+    def _pick_worker_port(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((self.worker_host, 0))
+            return int(sock.getsockname()[1])
 
     def control(self, action):
         with self.lock:
@@ -47,9 +74,6 @@ class LocalSpeech:
                     raise ApiError(409,"已强制关闭，请先解除禁用")
                 if self.state()["running"]:
                     return self.state()
-                with socket.socket() as sock:
-                    if sock.connect_ex((self._address(),self.port)) == 0:
-                        raise ApiError(409,"端口被其他服务占用，未启动或干预该服务")
                 venv = "Scripts/python.exe" if os.name=="nt" else "bin/python"
                 python = os.getenv("EBOOK_TTS_PYTHON") or next((str(p) for p in
                     [ROOT/".venv"/venv,ROOT.parents[2]/"novel-tts-mac"/".venv"/venv]
@@ -59,18 +83,21 @@ class LocalSpeech:
                     if project_python.is_file():
                         python = str(project_python)
                 self.directory.mkdir(parents=True, exist_ok=True)
+                worker_port = self._pick_worker_port()
                 env = dict(os.environ, PYTHONPATH=str(ROOT/"src"), NOVEL_TTS_HOME=str(ROOT),
-                           NOVEL_TTS_DATA_DIR=str(self.directory),PYTHONDONTWRITEBYTECODE="1")
+                           NOVEL_TTS_DATA_DIR=str(self.directory),PYTHONDONTWRITEBYTECODE="1",
+                           NOVEL_TTS_HOST=self.worker_host, NOVEL_TTS_PORT=str(self.public_port))
                 for key in ("CACHE_DIR","TMP","BACKUPS","EXPORTS"):
                     env["NOVEL_TTS_"+key] = str(self.directory/key.lower())
                 with (self.directory/"worker.log").open("ab") as log:
                     try:
                         self.process = subprocess.Popen([python,"-m","novel_tts","serve",
-                            "--host",self.host,"--port",str(self.port),"--no-open",
+                            "--host",self.worker_host,"--port",str(worker_port),"--no-open",
                             "--no-supervisor","--no-firewall"],env=env,cwd=ROOT,
                             stdin=subprocess.DEVNULL,stdout=log,stderr=log)
                     except OSError as exc:
                         raise ApiError(500,"无法启动合成环境，请检查 EBOOK_TTS_PYTHON") from exc
+                self.worker_port = worker_port
                 self.message = ""
             else:
                 raise ApiError(400,"未知操作")
@@ -87,4 +114,5 @@ class LocalSpeech:
                     p.kill()
                     p.wait()
             self.process = None
+            self.worker_port = None
             self.message = ""

@@ -12,6 +12,7 @@ from .errors import ApiError
 from reader_app.worker import LocalSpeech
 from reader_app.routes import dispatch_reader
 from reader_app.shelf import Shelf, publish_cleaned
+from reader_app.tts_proxy import is_tts_path, proxy_tts_request
 from .narration import Narration
 from .service import LibraryService
 
@@ -40,7 +41,9 @@ class AdminServer(ThreadingHTTPServer):
         self.library.narration = self.narration
         self.local_speech = LocalSpeech(service.db)
         self.web_dir = Path(web_dir).resolve()
+        self.tts_lan_only = False
         super().__init__(address, handler)
+        self.local_speech.set_public_address(*self.server_address[:2])
 
 
     def server_close(self):
@@ -141,6 +144,19 @@ class AdminHandler(BaseHTTPRequestHandler):
     def _route_path(self) -> str:
         return unquote(urlsplit(self.path).path)
 
+    def _is_local_client(self) -> bool:
+        address = self.client_address[0] if self.client_address else ""
+        return address in ("127.0.0.1", "::1") or address.startswith("::ffff:127.")
+
+    def _handle_tts_request(self, path: str) -> bool:
+        if self.server.tts_lan_only and not self._is_local_client() and not is_tts_path(path):
+            self._send_api_error(403, "局域网仅开放合成服务；书屋页面和书库接口仅限本机访问。")
+            return True
+        if is_tts_path(path):
+            proxy_tts_request(self)
+            return True
+        return False
+
     def _read_json(self, *, max_bytes: int = 1_000_000) -> dict:
         raw_length = self.headers.get("Content-Length") or "0"
         try:
@@ -163,9 +179,11 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ GET
     def do_GET(self) -> None:  # noqa: N802
         try:
+            path = self._route_path()
+            if self._handle_tts_request(path):
+                return
             if dispatch_reader(self):
                 return
-            path = self._route_path()
             if path in ("/", "/index.html"):
                 self._send_file(self.server.web_dir / "index.html")
                 return
@@ -311,9 +329,11 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ POST
     def do_POST(self) -> None:  # noqa: N802
         try:
+            path = self._route_path()
+            if self._handle_tts_request(path):
+                return
             if dispatch_reader(self):
                 return
-            path = self._route_path()
             match = re.fullmatch(r"/api/books/([0-9a-f]+)/chapters/(\d+)/speech", path)
             if match:
                 payload = self._read_json()
@@ -499,9 +519,11 @@ class AdminHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ PATCH
     def do_PATCH(self) -> None:  # noqa: N802
         try:
+            path = self._route_path()
+            if self._handle_tts_request(path):
+                return
             if dispatch_reader(self):
                 return
-            path = self._route_path()
             match = re.fullmatch(
                 r"/api/books/([0-9a-f]+)/serial[-_]?status", path
             )
@@ -522,16 +544,27 @@ class AdminHandler(BaseHTTPRequestHandler):
             logger.exception("PATCH %s 处理失败", self.path)
             self._send_api_error(500, "服务器内部错误，请查看服务端日志。")
 
-    # ------------------------------------------------------------------ DELETE
+    # ------------------------------------------------------------------ 其他方法
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        path = self._route_path()
+        if self._handle_tts_request(path):
+            return
+        self._send_empty(204)
+
     def do_PUT(self) -> None:
+        path = self._route_path()
+        if self._handle_tts_request(path):
+            return
         if not dispatch_reader(self):
             self._send_api_error(404, "页面不存在。")
 
     def do_DELETE(self) -> None:  # noqa: N802
         try:
+            path = self._route_path()
+            if self._handle_tts_request(path):
+                return
             if dispatch_reader(self):
                 return
-            path = self._route_path()
             match = re.fullmatch(r"/api/books/([0-9a-f]+)", path)
             if match:
                 self.server.service.delete_book(match.group(1))
@@ -570,6 +603,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.path.startswith("/api/dashboard")
             or self.path.startswith("/api/health")
             or self.path.startswith("/static/")
+            or self.path.startswith("/tts/static/")
             or self.path.startswith("/favicon")
         ):
             return

@@ -344,7 +344,7 @@ def content_disposition(filename: str, inline: bool = False) -> str:
 
 
 def normalize_service_url(raw) -> str:
-    """规范化朗读服务地址；与阅读器一致：http 不写端口时默认 8787。"""
+    """规范化朗读服务地址；与阅读器一致：http 不写端口时默认 8111。"""
     s = str(raw or "").strip().strip("`\"'<>").strip()
     if not s:
         raise ApiError(400, "服务地址不能为空")
@@ -370,7 +370,7 @@ def normalize_service_url(raw) -> str:
     if port is not None:
         netloc += f":{port}"
     elif scheme == "http":
-        netloc += ":8787"
+        netloc += ":8111"
     path = parsed.path.rstrip("/")
     return urlunsplit((scheme, netloc, path, "", ""))
 
@@ -572,6 +572,36 @@ class Library:
         self._ensure_json(self.progress_file, {"version": 1, "items": {}})
         self._ensure_json(self.bookmarks_file, {"version": 1, "items": {}})
         self._ensure_json(self.settings_file, self._seed_settings())
+        self._migrate_service_ports()
+
+    def _migrate_service_ports(self) -> None:
+        """旧版本默认使用 8787；升级后书屋与合成共用 8111，保留原路径并备份。"""
+        doc = read_json_file(self.services_file, self._seed_services())
+        changed = 0
+        for service in doc.get("services") or []:
+            if not isinstance(service, dict):
+                continue
+            try:
+                parsed = urlsplit(str(service.get("url") or ""))
+                port = parsed.port
+            except ValueError:
+                continue
+            if port != 8787:
+                continue
+            host = parsed.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            service["url"] = urlunsplit((parsed.scheme or "http", host + ":8111", parsed.path, "", ""))
+            if str(service.get("note") or "") == "novel-tts 默认端口":
+                service["note"] = "与书屋共用端口"
+            service["updated_at"] = now_iso()
+            changed += 1
+        if changed:
+            try:
+                write_json_file(self.services_file, doc)
+                LOG.info("已将 %d 个朗读服务地址从 8787 迁移到 8111，原文件备份为 %s.bak", changed, self.services_file)
+            except OSError as exc:
+                LOG.warning("迁移朗读服务端口失败：%s", exc)
 
     @staticmethod
     def _seed_settings() -> dict:
@@ -589,8 +619,8 @@ class Library:
             "services": [{
                 "id": "svc_local",
                 "name": "本机朗读服务",
-                "url": "http://127.0.0.1:8787",
-                "note": "novel-tts 默认端口",
+                "url": "http://127.0.0.1:8111",
+                "note": "与书屋共用端口",
                 "is_default": True,
                 "created_at": now_iso(),
                 "updated_at": now_iso(),
@@ -8846,7 +8876,7 @@ class Library:
                 if parsed.port:
                     netloc += f":{parsed.port}"
                 elif parsed.scheme == "http":
-                    netloc += ":8787"
+                    netloc += ":8111"
                 service["url"] = urlunsplit((parsed.scheme or "http", netloc, parsed.path, "", ""))
                 service["rewritten_for_host"] = True
                 rewritten = True

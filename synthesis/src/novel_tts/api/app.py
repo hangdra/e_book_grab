@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
@@ -86,7 +86,14 @@ async def _no_cache_web_assets(request, call_next):
         "/batch.html",
         "/corpus",
         "/corpus.html",
-    } or path.startswith("/static/"):
+        "/tts",
+        "/tts/",
+        "/tts/index.html",
+        "/tts/batch",
+        "/tts/batch.html",
+        "/tts/corpus",
+        "/tts/corpus.html",
+    } or path.startswith("/static/") or path.startswith("/tts/static/"):
         response.headers["cache-control"] = "no-store"
     return response
 
@@ -101,6 +108,7 @@ app.include_router(system.router)
 _web = paths.web_dir()
 if _web.exists():
     app.mount("/static", StaticFiles(directory=str(_web)), name="static")
+    app.mount("/tts/static", StaticFiles(directory=str(_web)), name="tts-static")
 
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
@@ -122,3 +130,26 @@ def corpus_page() -> FileResponse:
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon() -> Response:
     return Response(status_code=204)
+
+
+@app.get("/tts/", include_in_schema=False)
+@app.get("/tts/index.html", include_in_schema=False)
+def tts_index() -> FileResponse:
+    return FileResponse(_web / "index.html")
+
+
+@app.get("/tts", include_in_schema=False)
+def tts_index_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/tts/", status_code=308)
+
+
+@app.get("/tts/batch", include_in_schema=False)
+@app.get("/tts/batch.html", include_in_schema=False)
+def tts_batch_page() -> FileResponse:
+    return FileResponse(_web / "batch.html")
+
+
+@app.get("/tts/corpus", include_in_schema=False)
+@app.get("/tts/corpus.html", include_in_schema=False)
+def tts_corpus_page() -> FileResponse:
+    return FileResponse(_web / "corpus.html")

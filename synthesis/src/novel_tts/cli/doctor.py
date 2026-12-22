@@ -81,8 +81,12 @@ def collect() -> dict:
         {
             "name": "mlx",
             "ok": mlx_ok or sys.platform != "darwin",
-            "detail": "可用（Apple Silicon 原生）" if mlx_ok else "未安装（Mac 上推荐）",
-            "hint": "" if mlx_ok else "Mac 提速：./scripts/setup_mac.sh --with-mlx",
+            "detail": (
+                "非 macOS（跳过）"
+                if sys.platform != "darwin"
+                else ("可用（Apple Silicon 原生）" if mlx_ok else "不可用或未安装（需 Apple Silicon + 足够统一内存）")
+            ),
+            "hint": "" if mlx_ok or sys.platform != "darwin" else "MLX 需要 Apple Silicon；8GB 机型请使用 4bit/6bit 量化模型（或 mock / 连接 Windows 服务）",
         }
     )
 

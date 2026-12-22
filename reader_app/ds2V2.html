@@ -959,7 +959,7 @@
       <div class="prow">
         <label>服务</label>
         <input class="svc-input" id="svcUrl" list="svcHistory" spellcheck="false" autocomplete="off"
-               placeholder="http://192.168.1.23:8787"
+               placeholder="http://192.168.1.23:8111"
                title="朗读/音色服务地址：本机或同一局域网内其它设备的 IP 都可以">
         <button class="mini" id="svcCheck" title="连接 / 重新检测朗读服务">连接</button>
       </div>
@@ -1193,8 +1193,8 @@
   const LIVE_TTS_TIMEOUT_MAX_MS = 180000;
   const LIVE_TTS_TIMEOUT_PER_CHAR_MS = 250;
 
-  const API_FALLBACK = 'http://127.0.0.1:8787';
-  const SVC_DEFAULT_PORT = 8787;
+  const API_FALLBACK = 'http://127.0.0.1:8111';
+  const SVC_DEFAULT_PORT = 8111;
   const SVC_URL_KEY = 'novel.serviceUrl';
   const SVC_HISTORY_KEY = 'novel.serviceHistory';
   const SHELF_HIDDEN_KEY = 'novel.shelfHidden';
@@ -2160,7 +2160,7 @@
     return location.origin.replace(/\/+$/, '');
   }
 
-  /* "192.168.1.23" / "192.168.1.23:8787" / "http://host:8787/" 都接受；http 不写端口默认 8787 */
+  /* "192.168.1.23" / "192.168.1.23:8111" / "http://host:8111/" 都接受；http 不写端口默认 8111 */
   function normalizeServiceBase(raw) {
     let s = String(raw == null ? '' : raw).trim();
     s = s.replace(/^[`"'<]+|[`"'>]+$/g, '').trim();
@@ -2283,7 +2283,7 @@
       items.push({ label: label, base: base, title: title || base });
     };
     if (!LIB) add('本页', pageOriginBase(), '与打开本页的地址同源');
-    add('本机', API_FALLBACK, '本机 127.0.0.1:8787');
+    add('本机', API_FALLBACK, '本机 127.0.0.1:8111');
     getSvcHistory().forEach(b => add(
       svcHostLabel(b) + (svcBaseIsLocal(b) ? '（本机）' : ''),
       b,
@@ -2311,7 +2311,7 @@
   function defaultSvcHelp() {
     if (svc.online) return '';
     const page = pageOriginBase();
-    return '局域网也能用：直接填另一台设备的 IP，例如 192.168.1.23:8787（不写端口默认 8787）。\n' +
+    return '局域网也能用：直接填另一台设备的 IP，例如 192.168.1.23:8111（不写端口默认 8111）。\n' +
       '被连的服务要用 --host 0.0.0.0 启动，并允许来源 ' + (page || 'null') + ' 跨域；https 页面连不了 http 地址。';
   }
 
@@ -3240,7 +3240,7 @@
     const page = pageOriginBase();
     if (page && typed.replace(/\/+$/, '') === page) clean = page;   // 本页同源（80 端口也原样保留）
     if (!clean) {
-      toast('服务地址格式不对，示例：192.168.1.23:8787', 3600);
+      toast('服务地址格式不对，示例：192.168.1.23:8111', 3600);
       const input = $('#svcUrl');
       if (input) { input.focus(); input.select(); }
       return false;

@@ -59,7 +59,7 @@ def cmd_init(_args: argparse.Namespace) -> int:
     print(f"数据目录: {paths.data_dir()}")
     print(f"新建目录: {len(created)} 个")
     print(f"写入预置音色: {seeded} 个；升级为真实引擎: {synced} 个")
-    print("下一步: .\\scripts\\start.ps1   （或 python -m novel_tts serve）")
+    print("下一步: python -m novel_tts serve（或在项目根目录使用 start.bat 统一启动）")
     return 0
 
 
@@ -125,7 +125,7 @@ def _serve_detached(args: argparse.Namespace, host: str, port: int) -> int:
         if net.is_wildcard(host) and not _lan_reachable(host, port):
             print(
                 "注意: 正在运行的进程只监听了本机(127.0.0.1)，局域网仍然访问不到。\n"
-                "      先停止再重启: python -m novel_tts stop  然后  .\\scripts\\start.ps1 -Detach"
+                "      先停止再重启: python -m novel_tts stop  然后重新运行启动命令"
             )
         return 0
 
@@ -356,7 +356,7 @@ def cmd_service(args: argparse.Namespace) -> int:
         return _windows_service(args)
     if sys.platform == "darwin":
         return _macos_service(args)
-    print("当前平台不支持自启注册；请用 scripts/start.sh 手动启动", file=sys.stderr)
+    print("当前平台不支持自启注册；请在项目根目录使用 ./start.sh --tts 手动启动", file=sys.stderr)
     return 2
 
 

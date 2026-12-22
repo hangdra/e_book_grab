@@ -10,8 +10,10 @@ Windows 上 import 本模块不会 import mlx。
 
 用法：
     pip install -U mlx-audio
-    NOVEL_TTS_ENGINE=mlx ./scripts/start.sh
-    # 8 GB Air 建议 4bit/6bit；16 GB 可用 8bit 或 bf16
+    NOVEL_TTS_ENGINE=mlx ./start.sh --tts
+    # 8 GB M1 Air 请使用 4bit/6bit 量化模型；默认 8bit 建议 16 GB 及以上
+    # 低内存未显式指定模型时默认选择 4bit；强制低内存尝试可设
+    # NOVEL_TTS_MLX_ALLOW_LOW_MEMORY=1（不保证可用）
     NOVEL_TTS_MLX_CUSTOM_MODEL=mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit
     NOVEL_TTS_MLX_BASE_MODEL=mlx-community/Qwen3-TTS-12Hz-0.6B-Base-4bit
 """
@@ -23,6 +25,7 @@ import importlib.util
 import logging
 import os
 import platform
+import re
 import sys
 import threading
 from typing import Any
@@ -92,10 +95,69 @@ def _package_ready() -> bool:
     return importlib.util.find_spec("mlx_audio") is not None
 
 
+_DEFAULT_MIN_MEMORY_GB = 12.0
+_QUANTIZED_MIN_MEMORY_GB = 7.5
+
+
+def _model_quant_bits(name: str) -> int | None:
+    match = re.search(r"(\d+)\s*bit", str(name or ""), re.IGNORECASE)
+    if match:
+        try:
+            return int(match.group(1))
+        except ValueError:
+            return None
+    if re.search(r"(?:^|[^0-9])(?:bf16|fp16)(?:[^0-9]|$)", str(name or ""), re.IGNORECASE):
+        return 16
+    return None
+
+
+def _physical_memory_gb() -> float:
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024 ** 3)
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        import subprocess  # noqa: PLC0415
+
+        out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2)
+        return int(out.strip()) / (1024 ** 3)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _minimum_memory_gb() -> float:
+    raw = os.environ.get("NOVEL_TTS_MLX_MIN_MEMORY_GB")
+    if raw:
+        try:
+            value = float(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    bits = [_model_quant_bits(model_id("custom")), _model_quant_bits(model_id("base"))]
+    if bits and all(bit is not None and bit <= 6 for bit in bits):
+        return _QUANTIZED_MIN_MEMORY_GB
+    return _DEFAULT_MIN_MEMORY_GB
+
+
+def _low_memory() -> bool:
+    if (os.environ.get("NOVEL_TTS_MLX_ALLOW_LOW_MEMORY") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    total = _physical_memory_gb()
+    return total > 0 and total < _minimum_memory_gb()
+
+
 def model_id(kind: str) -> str:
     env = "NOVEL_TTS_MLX_CUSTOM_MODEL" if kind == "custom" else "NOVEL_TTS_MLX_BASE_MODEL"
     default = DEFAULT_CUSTOM if kind == "custom" else DEFAULT_BASE
-    return (os.environ.get(env) or default).strip()
+    configured = (os.environ.get(env) or "").strip()
+    if configured:
+        return configured
+    total = _physical_memory_gb()
+    if total > 0 and total < _DEFAULT_MIN_MEMORY_GB:
+        # 8GB 等低内存 Apple Silicon 默认使用量化模型；显式模型变量优先。
+        return default.replace("-8bit", "-4bit")
+    return default
 
 
 def _max_new_tokens(text: str) -> int:
@@ -158,11 +220,12 @@ def _batch_audio_ok(text: str, data: np.ndarray, sample_rate: int) -> bool:
 
 
 def available() -> bool:
-    return _is_apple_silicon() and _package_ready()
+    return _is_apple_silicon() and _package_ready() and not _low_memory()
 
 
 def describe() -> dict[str, Any]:
     memory: dict[str, Any] = {}
+    total_memory = _physical_memory_gb() if _is_apple_silicon() else 0.0
     try:
         import mlx.core as mx  # noqa: PLC0415
 
@@ -180,6 +243,9 @@ def describe() -> dict[str, Any]:
         "backend": "mlx-audio",
         "custom_model": model_id("custom"),
         "base_model": model_id("base"),
+        "total_memory_gb": round(total_memory, 1),
+        "min_memory_gb": _minimum_memory_gb(),
+        "low_memory": bool(_is_apple_silicon() and _low_memory()),
         "error": _ERROR,
         "memory": memory,
     }

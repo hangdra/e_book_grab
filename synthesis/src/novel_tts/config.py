@@ -27,7 +27,7 @@ def _env_flag(name: str, default: bool = False) -> bool:
 def _default_batch_size() -> int:
     """按显存自动选默认批大小；显式 NOVEL_TTS_BATCH_SIZE 优先。
 
-    与 scripts/fast.ps1 的档位保持一致，但读取 nvidia-smi 而不是 import torch，
+    与 start.bat --fast 的档位保持一致，但读取 nvidia-smi 而不是 import torch，
     保持主服务不加载 torch 的约束。没有 NVIDIA GPU / 查询失败时回退旧的默认 6。
     """
     raw = os.environ.get("NOVEL_TTS_BATCH_SIZE")
@@ -55,10 +55,10 @@ def _default_batch_size() -> int:
 
 @dataclass(frozen=True)
 class Settings:
-    # 默认监听所有网卡：局域网其它机器（如 http://192.168.0.120:8787/）才能访问。
+    # 默认监听所有网卡：局域网其它机器（如 http://192.168.0.120:8111/）才能访问。
     # 只想本机用就设 NOVEL_TTS_HOST=127.0.0.1。
     host: str = field(default_factory=lambda: net.normalize_host(os.environ.get("NOVEL_TTS_HOST")))
-    port: int = field(default_factory=lambda: _env_int("NOVEL_TTS_PORT", 8787))
+    port: int = field(default_factory=lambda: _env_int("NOVEL_TTS_PORT", 8111))
     sample_rate: int = field(default_factory=lambda: _env_int("NOVEL_TTS_SAMPLE_RATE", 24000))
     engine: str = field(default_factory=lambda: os.environ.get("NOVEL_TTS_ENGINE", "auto"))
     max_chars: int = field(default_factory=lambda: _env_int("NOVEL_TTS_MAX_CHARS", 4096))
