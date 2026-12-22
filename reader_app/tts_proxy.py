@@ -7,11 +7,13 @@ from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-_EXACT_PATHS = {
+_API_EXACT_PATHS = {
     "/healthz", "/readyz", "/openapi.json", "/docs", "/docs/", "/redoc", "/redoc/",
-    "/tts", "/api/v1",
+    "/api/v1",
 }
-_PREFIXES = ("/api/v1/", "/api/tts/", "/v1/audio/", "/tts/", "/docs/", "/redoc/")
+_API_PREFIXES = ("/api/v1/", "/api/tts/", "/v1/audio/", "/docs/", "/redoc/")
+_UI_EXACT_PATHS = {"/tts"}
+_UI_PREFIXES = ("/tts/",)
 _HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade",
@@ -20,11 +22,18 @@ _REQUEST_SKIP = _HOP_BY_HOP | {"host", "content-length", "expect"}
 _RESPONSE_SKIP = _HOP_BY_HOP | {"content-length", "server", "date"}
 
 
-def is_tts_path(path: str) -> bool:
-    """这些路径属于合成服务，统一由本机合成工作进程处理。"""
+def is_tts_api_path(path: str) -> bool:
+    """合成服务的 API 路径；默认允许局域网访问这些路径。"""
     if not path:
         return False
-    return path in _EXACT_PATHS or path.startswith(_PREFIXES)
+    return path in _API_EXACT_PATHS or path.startswith(_API_PREFIXES)
+
+
+def is_tts_path(path: str) -> bool:
+    """所有需要交给本机合成工作进程处理的路径（含合成工具页面）。"""
+    if not path:
+        return False
+    return is_tts_api_path(path) or path in _UI_EXACT_PATHS or path.startswith(_UI_PREFIXES)
 
 
 def _read_chunked(stream):

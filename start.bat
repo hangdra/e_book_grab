@@ -1,6 +1,7 @@
 @echo off
 rem 启动云台书屋电子书采集台（Windows 唯一的启动脚本）。
 rem 用法见 --help。默认同时启动本机合成，--no-tts 只运行书屋；--fast 启用 GPU 优化配置。
+rem 默认监听所有网卡：局域网只能访问合成 API；加 --lan 后局域网可访问全部页面。
 setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul
 cd /d "%~dp0"
@@ -14,7 +15,7 @@ set "SELF=%~f0"
 set "VENV_PY=%ROOT%\.venv\Scripts\python.exe"
 
 rem 默认值
-set "WEB_HOST=127.0.0.1"
+set "WEB_HOST=0.0.0.0"
 set "WEB_PORT=8111"
 set "TTS_MODE=1"
 set "FAST_MODE=0"
@@ -101,8 +102,6 @@ goto parse
 
 :opt_lan
 set "LAN_MODE=1"
-set "TTS_MODE=1"
-set "WEB_HOST=0.0.0.0"
 shift
 goto parse
 
@@ -181,11 +180,6 @@ if !CHECK_ONLY!==1 (
     set "FAST_MODE=1"
     set "TTS_MODE=1"
 )
-if !LAN_MODE!==1 if !TTS_MODE!==0 (
-    echo --lan 需要开启本机合成，不能与 --no-tts 同时使用。
-    exit /b 2
-)
-
 rem 需要在新窗口启动时，把原始参数交给子窗口；子窗口通过标记忽略 --detach，避免递归。
 if !CHECK_ONLY!==0 if !DETACH!==1 (
     set "EBOOK_START_DETACHED=1"
@@ -196,7 +190,7 @@ if !CHECK_ONLY!==0 if !DETACH!==1 (
 
 set "APP_ARGS=--host !WEB_HOST! --port !WEB_PORT!"
 if !TTS_MODE!==1 set "APP_ARGS=!APP_ARGS! --tts"
-if !LAN_MODE!==1 set "APP_ARGS=!APP_ARGS! --tts-lan-only"
+if !LAN_MODE!==1 set "APP_ARGS=!APP_ARGS! --lan"
 if !OPEN_BROWSER!==1 set "APP_ARGS=!APP_ARGS! --open"
 
 rem 准备 Python 环境。--fast 和 --check 需要已经准备好的 .venv，不在检查时重新创建。
@@ -287,11 +281,21 @@ if !CHECK_ONLY!==1 (
 )
 :after_check
 
+set "DISPLAY_HOST=!WEB_HOST!"
+if "!DISPLAY_HOST!"=="0.0.0.0" set "DISPLAY_HOST=127.0.0.1"
+if "!DISPLAY_HOST!"=="::" set "DISPLAY_HOST=127.0.0.1"
 echo [3/3] 正在启动后台服务...
 if !OPEN_BROWSER!==1 (
-    echo 浏览器将自动打开；如果没有打开，请访问 http://!WEB_HOST!:!WEB_PORT!/
+    echo 浏览器将自动打开；如果没有打开，请访问 http://!DISPLAY_HOST!:!WEB_PORT!/
 ) else (
-    echo 后台地址：http://!WEB_HOST!:!WEB_PORT!/
+    echo 后台地址：http://!DISPLAY_HOST!:!WEB_PORT!/
+)
+if "!WEB_HOST!"=="0.0.0.0" (
+    if !LAN_MODE!==1 (
+        echo 局域网可访问书屋全部页面；请只在可信局域网使用。
+    ) else (
+        echo 局域网默认仅可访问合成 API；如需访问书屋页面，请加 --lan。
+    )
 )
 echo 停止服务：在本窗口按 Ctrl+C，或另开窗口运行 stop.bat。
 "%VENV_PY%" -B "%ROOT%\app.py" !APP_ARGS!
@@ -305,7 +309,7 @@ echo.
 echo 用法：start.bat [选项]
 echo.
 echo 书屋：
-echo   --host ADDR          书屋监听地址，默认 127.0.0.1
+echo   --host ADDR          书屋监听地址，默认 0.0.0.0；用 127.0.0.1 可限制为仅本机
 echo   --port PORT          书屋端口，默认 8111
 echo   --open               启动后打开浏览器（默认）
 echo   --no-open            不打开浏览器
@@ -313,7 +317,7 @@ echo.
 echo 本机合成：
 echo   --tts                同时启动本机合成（默认开启）
 echo   --no-tts             启动时不自启本机合成，只启动书屋
-echo   --lan                将书屋端口开放到局域网；远程只开放合成接口和 /tts 页面
+echo   --lan                允许局域网访问书屋全部页面；不加时局域网只能访问合成 API
 echo   --fast               使用 GPU 优化配置启动合成，隐含 --tts
 echo   --batch-size N       快速模式批量上限 1-32，默认 32（隐含 --fast）
 echo   --graph-frames N     快速模式 CUDA Graph 帧预算 1-200000，默认 40000（隐含 --fast）

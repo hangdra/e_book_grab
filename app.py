@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, help="监听端口（默认 8111）")
     parser.add_argument("--open", action="store_true", help="启动后自动在浏览器打开后台")
     parser.add_argument("--tts", action="store_true", help="启动本机语音合成子服务")
-    parser.add_argument("--tts-lan-only", action="store_true", help="局域网仅开放合成服务，书屋页面限本机访问")
+    parser.add_argument("--lan", action="store_true", help="允许局域网访问书屋全部页面；默认局域网只开放合成 API")
     args = parser.parse_args(argv)
 
     _configure_logging()
@@ -127,6 +127,8 @@ def main(argv: list[str] | None = None) -> int:
         updates["host"] = args.host
     if args.port is not None:
         updates["port"] = args.port
+    if args.lan and not args.host:
+        updates["host"] = "0.0.0.0"
     if updates:
         settings = replace(settings, **updates)
     if not 1 <= settings.port <= 65535:
@@ -154,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"无法监听 {settings.host}:{settings.port}：{exc}", file=sys.stderr)
         print("请确认端口未被占用，或使用 --port 指定其他端口。", file=sys.stderr)
         return 1
-    server.tts_lan_only = bool(args.tts_lan_only)
+    server.lan_pages = bool(args.lan)
 
     if args.tts:
         try:

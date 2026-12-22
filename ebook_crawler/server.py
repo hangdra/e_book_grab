@@ -12,7 +12,7 @@ from .errors import ApiError
 from reader_app.worker import LocalSpeech
 from reader_app.routes import dispatch_reader
 from reader_app.shelf import Shelf, publish_cleaned
-from reader_app.tts_proxy import is_tts_path, proxy_tts_request
+from reader_app.tts_proxy import is_tts_api_path, is_tts_path, proxy_tts_request
 from .narration import Narration
 from .service import LibraryService
 
@@ -41,7 +41,7 @@ class AdminServer(ThreadingHTTPServer):
         self.library.narration = self.narration
         self.local_speech = LocalSpeech(service.db)
         self.web_dir = Path(web_dir).resolve()
-        self.tts_lan_only = False
+        self.lan_pages = False
         super().__init__(address, handler)
         self.local_speech.set_public_address(*self.server_address[:2])
 
@@ -149,8 +149,15 @@ class AdminHandler(BaseHTTPRequestHandler):
         return address in ("127.0.0.1", "::1") or address.startswith("::ffff:127.")
 
     def _handle_tts_request(self, path: str) -> bool:
-        if self.server.tts_lan_only and not self._is_local_client() and not is_tts_path(path):
-            self._send_api_error(403, "局域网仅开放合成服务；书屋页面和书库接口仅限本机访问。")
+        if (
+            not self.server.lan_pages
+            and not self._is_local_client()
+            and not is_tts_api_path(path)
+        ):
+            self._send_api_error(
+                403,
+                "局域网默认只开放合成 API；如需访问书屋页面，请在启动时加 --lan。",
+            )
             return True
         if is_tts_path(path):
             proxy_tts_request(self)
