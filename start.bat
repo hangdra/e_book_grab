@@ -1,24 +1,30 @@
 @echo off
-rem 启动云台书屋电子书采集台（Windows 唯一的启动脚本）。
-rem 用法见 --help。默认同时启动本机合成，--no-tts 只运行书屋；--fast 启用 GPU 优化配置。
-rem 默认监听所有网卡：局域网只能访问合成 API；加 --lan 后局域网可访问全部页面。
-setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul
+setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
-title 云台书屋 · 电子书采集台
-set "PYTHONUTF8=1"
-set "PYTHONIOENCODING=utf-8"
 
 set "ROOT=%~dp0"
 if "!ROOT:~-1!"=="\" set "ROOT=!ROOT:~0,-1!"
 set "SELF=%~f0"
-set "VENV_PY=%ROOT%\.venv\Scripts\python.exe"
+set "VENV_PY=!ROOT!\.venv\Scripts\python.exe"
 
-rem 默认值
+rem Keep this .bat file ASCII-only. cmd.exe can misparse UTF-8 batch files that
+rem contain non-ASCII text; Chinese messages live in scripts\start_messages.txt.
+set "MSG_FILE=!ROOT!\scripts\start_messages.txt"
+if not exist "!MSG_FILE!" (
+    echo Missing scripts\start_messages.txt
+    exit /b 1
+)
+for /f "usebackq tokens=1,* delims==" %%A in ("!MSG_FILE!") do set "%%A=%%B"
+title !MSG_TITLE!
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+
+rem Defaults
 set "WEB_HOST=0.0.0.0"
 set "WEB_PORT=8111"
 set "TTS_MODE=1"
-set "FAST_MODE=0"
+set "FAST_MODE=1"
 set "LAN_MODE=0"
 set "CHECK_ONLY=0"
 set "DETACH=0"
@@ -43,6 +49,7 @@ if /i "!ARG!"=="--no-tts" goto opt_no_tts
 if /i "!ARG!"=="--tts-port" goto removed_tts_port
 if /i "!ARG!"=="--lan" goto opt_lan
 if /i "!ARG!"=="--fast" goto opt_fast
+if /i "!ARG!"=="--no-fast" goto opt_no_fast
 if /i "!ARG!"=="--batch-size" goto opt_batch_size
 if /i "!ARG!"=="--graph-frames" goto opt_graph_frames
 if /i "!ARG!"=="--check" goto opt_check
@@ -54,8 +61,8 @@ if /i "!ARG:~0,7!"=="--port=" goto opt_port_eq
 if /i "!ARG:~0,11!"=="--tts-port=" goto removed_tts_port
 if /i "!ARG:~0,13!"=="--batch-size=" goto opt_batch_size_eq
 if /i "!ARG:~0,15!"=="--graph-frames=" goto opt_graph_frames_eq
-echo 未知参数：!ARG!
-echo 使用 --help 查看可用参数。
+echo !MSG_UNKNOWN_ARG_PREFIX!!ARG!
+echo !MSG_USE_HELP!
 exit /b 2
 
 :opt_host
@@ -108,6 +115,11 @@ goto parse
 :opt_fast
 set "FAST_MODE=1"
 set "TTS_MODE=1"
+shift
+goto parse
+
+:opt_no_fast
+set "FAST_MODE=0"
 shift
 goto parse
 
@@ -180,11 +192,11 @@ if !CHECK_ONLY!==1 (
     set "FAST_MODE=1"
     set "TTS_MODE=1"
 )
-rem 需要在新窗口启动时，把原始参数交给子窗口；子窗口通过标记忽略 --detach，避免递归。
+rem Pass the original arguments to the new window; the marker stops --detach recursion.
 if !CHECK_ONLY!==0 if !DETACH!==1 (
     set "EBOOK_START_DETACHED=1"
-    echo 正在新窗口启动…
-    start "云台书屋" cmd /d /c call "!SELF!" %*
+    echo !MSG_DETACH_START!
+    start "!MSG_TITLE_SHORT!" cmd /d /c call "!SELF!" %*
     exit /b 0
 )
 
@@ -193,12 +205,12 @@ if !TTS_MODE!==1 set "APP_ARGS=!APP_ARGS! --tts"
 if !LAN_MODE!==1 set "APP_ARGS=!APP_ARGS! --lan"
 if !OPEN_BROWSER!==1 set "APP_ARGS=!APP_ARGS! --open"
 
-rem 准备 Python 环境。--fast 和 --check 需要已经准备好的 .venv，不在检查时重新创建。
+rem Fast mode (default) and --check require an existing .venv; do not recreate it.
 if exist "%VENV_PY%" goto python_ready
 if exist "%ROOT%\.venv" goto bad_venv
 if !FAST_MODE!==0 if !CHECK_ONLY!==0 goto create_venv
-echo 未找到 %VENV_PY%。
-echo 请先准备包含合成依赖的 .venv，或去掉 --fast / --check 后运行，让脚本创建基础环境。
+echo !MSG_VENV_MISSING_PREFIX! !VENV_PY!!MSG_PERIOD!
+echo !MSG_VENV_ACTION!
 exit /b 1
 
 :create_venv
@@ -211,10 +223,10 @@ where python >nul 2>nul
 if errorlevel 1 goto no_python
 set "PY_BOOT=python"
 :have_base_python
-echo [1/3] 正在创建虚拟环境...
+echo !MSG_CREATE_VENV!
 %PY_BOOT% -m venv "%ROOT%\.venv"
 if errorlevel 1 (
-    echo 创建虚拟环境失败，请检查 Python 安装。
+    echo !MSG_CREATE_VENV_FAIL!
     pause
     exit /b 1
 )
@@ -223,31 +235,31 @@ goto python_ready
 
 :no_python
 echo.
-echo 未找到 Python。请先安装 Python 3.10 或更高版本，并勾选 "Add Python to PATH"。
+echo !MSG_NO_PYTHON!
 echo.
 pause
 exit /b 1
 
 :bad_venv
-echo 现有 .venv 缺少 Scripts\python.exe，请检查复制的环境。已停止启动。
+echo !MSG_BAD_VENV!
 exit /b 1
 
 :python_ready
 "%VENV_PY%" -c "import sys; print(sys.executable)"
 if errorlevel 1 (
-    echo 项目 Python 无法运行，请检查 .venv\pyvenv.cfg 指向的基础 Python 是否存在。
+    echo !MSG_PYTHON_BROKEN!
     exit /b 1
 )
 
 if !CHECK_ONLY!==1 goto after_web_deps
-echo [2/3] 检查运行依赖...
+echo !MSG_CHECK_DEPS!
 "%VENV_PY%" -c "import requests, bs4, httpx, h2, charset_normalizer" >nul 2>nul
 if errorlevel 1 (
-    echo 正在安装依赖，首次运行可能需要一两分钟...
+    echo !MSG_INSTALL_DEPS!
     "%VENV_PY%" -m pip install --disable-pip-version-check --retries 5 --timeout 30 -r "%ROOT%\requirements.txt"
     if errorlevel 1 (
         echo.
-        echo 依赖安装失败。请检查网络后重试，或手动执行：
+        echo !MSG_INSTALL_DEPS_FAIL!
         echo   .venv\Scripts\python.exe -m pip install -r requirements.txt
         echo.
         pause
@@ -256,12 +268,12 @@ if errorlevel 1 (
 )
 :after_web_deps
 
-rem 合成环境：默认开启；--no-tts 关闭。
+rem Local speech: on by default; --no-tts turns it off.
 if !TTS_MODE!==0 if !CHECK_ONLY!==0 goto after_tts_env
 call :setup_tts_env
 :after_tts_env
 
-if !TTS_MODE!==1 if !NEW_VENV!==1 echo [start] 提示：刚创建的基础 .venv 不含合成依赖，本机合成可能无法启动；请按 README 准备 .venv，或使用 --no-tts。
+if !TTS_MODE!==1 if !NEW_VENV!==1 echo !MSG_NEW_VENV_TTS_HINT!
 if !FAST_MODE!==0 goto run_check
 echo [start] web+tts=!WEB_HOST!:!WEB_PORT! batch=!BATCH_SIZE! graph_frames=!GRAPH_FRAMES!
 
@@ -269,14 +281,14 @@ echo [start] web+tts=!WEB_HOST!:!WEB_PORT! batch=!BATCH_SIZE! graph_frames=!GRAP
 if !CHECK_ONLY!==1 goto do_check
 if !FAST_MODE!==0 goto after_check
 :do_check
-echo [start] 正在检查本机合成环境...
+echo !MSG_CHECK_TTS!
 "%VENV_PY%" -B "%ROOT%\scripts\check_tts.py"
 if errorlevel 1 (
-    echo [start] 本机合成环境检查失败，请查看上面的错误信息。
+    echo !MSG_CHECK_TTS_FAIL!
     exit /b 1
 )
 if !CHECK_ONLY!==1 (
-    echo [start] 环境检查通过。
+    echo !MSG_CHECK_TTS_OK!
     exit /b 0
 )
 :after_check
@@ -284,85 +296,56 @@ if !CHECK_ONLY!==1 (
 set "DISPLAY_HOST=!WEB_HOST!"
 if "!DISPLAY_HOST!"=="0.0.0.0" set "DISPLAY_HOST=127.0.0.1"
 if "!DISPLAY_HOST!"=="::" set "DISPLAY_HOST=127.0.0.1"
-echo [3/3] 正在启动后台服务...
+echo !MSG_START_SERVICE!
 if !OPEN_BROWSER!==1 (
-    echo 浏览器将自动打开；如果没有打开，请访问 http://!DISPLAY_HOST!:!WEB_PORT!/
+    echo !MSG_OPEN_BROWSER_PREFIX! http://!DISPLAY_HOST!:!WEB_PORT!/
 ) else (
-    echo 后台地址：http://!DISPLAY_HOST!:!WEB_PORT!/
+    echo !MSG_BACKEND_ADDR_PREFIX!http://!DISPLAY_HOST!:!WEB_PORT!/
 )
 if "!WEB_HOST!"=="0.0.0.0" (
     if !LAN_MODE!==1 (
-        echo 局域网可访问书屋全部页面；请只在可信局域网使用。
+        echo !MSG_LAN_ALL!
     ) else (
-        echo 局域网默认仅可访问合成 API；如需访问书屋页面，请加 --lan。
+        echo !MSG_LAN_DEFAULT!
     )
 )
-echo 停止服务：在本窗口按 Ctrl+C，或另开窗口运行 stop.bat。
+echo !MSG_STOP_HINT!
 "%VENV_PY%" -B "%ROOT%\app.py" !APP_ARGS!
 set "EXIT_CODE=!ERRORLEVEL!"
 if not "!EXIT_CODE!"=="0" pause
 exit /b !EXIT_CODE!
 
 :usage
-echo 启动云台书屋电子书采集台。
-echo.
-echo 用法：start.bat [选项]
-echo.
-echo 书屋：
-echo   --host ADDR          书屋监听地址，默认 0.0.0.0；用 127.0.0.1 可限制为仅本机
-echo   --port PORT          书屋端口，默认 8111
-echo   --open               启动后打开浏览器（默认）
-echo   --no-open            不打开浏览器
-echo.
-echo 本机合成：
-echo   --tts                同时启动本机合成（默认开启）
-echo   --no-tts             启动时不自启本机合成，只启动书屋
-echo   --lan                允许局域网访问书屋全部页面；不加时局域网只能访问合成 API
-echo   --fast               使用 GPU 优化配置启动合成，隐含 --tts
-echo   --batch-size N       快速模式批量上限 1-32，默认 32（隐含 --fast）
-echo   --graph-frames N     快速模式 CUDA Graph 帧预算 1-200000，默认 40000（隐含 --fast）
-echo   --check              用快速配置只检查本机合成环境，不启动服务
-echo.
-echo 其他：
-echo   --detach             另开窗口启动，当前窗口立即返回
-echo   --help               显示本帮助
-echo.
-echo 示例：
-echo   start.bat
-echo   start.bat --no-tts
-echo   start.bat --tts
-echo   start.bat --fast --lan --batch-size 32
-echo   start.bat --fast --batch-size 16 --graph-frames 24000 --detach
-echo   start.bat --check
+type "!ROOT!\scripts\start_help.txt"
 exit /b 0
 
 :missing_host
-echo --host 需要参数。
+echo !MSG_MISSING_HOST!
 exit /b 2
 :missing_port
-echo --port 需要参数。
+echo !MSG_MISSING_PORT!
 exit /b 2
-rem --tts-port 已不再单独占用端口。
+rem --tts-port is no longer supported; speech shares --port.
 :removed_tts_port
-echo 合成服务已与书屋共用 --port 端口，不再支持 --tts-port。
+echo !MSG_TTS_PORT_REMOVED!
 exit /b 2
 :missing_batch_size
-echo --batch-size 需要参数。
+echo !MSG_MISSING_BATCH_SIZE!
 exit /b 2
 :missing_graph_frames
-echo --graph-frames 需要参数。
+echo !MSG_MISSING_GRAPH_FRAMES!
 exit /b 2
 :bad_port
-echo --port 必须是 1-65535 的整数。
+echo !MSG_BAD_PORT!
 exit /b 2
 :bad_batch_size
-echo --batch-size 必须是 1-32 的整数。
+echo !MSG_BAD_BATCH_SIZE!
 exit /b 2
 :bad_graph_frames
-echo --graph-frames 必须是 1-200000 的整数。
+echo !MSG_BAD_GRAPH_FRAMES!
 exit /b 2
 
-rem 设置与 scripts\env.ps1 一致的合成环境路径。
+rem Match the speech environment paths set by scripts\env.ps1.
 :setup_tts_env
 set "NOVEL_TTS_HOME=%ROOT%\synthesis"
 if not defined EBOOK_TTS_DATA_DIR (
@@ -391,7 +374,7 @@ set "NOVEL_TTS_HOST=127.0.0.1"
 set "NOVEL_TTS_PORT=!WEB_PORT!"
 if !FAST_MODE!==0 exit /b 0
 
-rem 快速模式：缓存、TMP 和 GPU 配置与 scripts\env.ps1 保持一致。
+rem Fast mode: cache, TMP and GPU settings matching scripts\env.ps1.
 mkdir "!NOVEL_TTS_TMP!" >nul 2>nul
 set "TMP=!NOVEL_TTS_TMP!"
 set "TEMP=!NOVEL_TTS_TMP!"
@@ -414,7 +397,7 @@ call :probe_gpu_cache "!NOVEL_TTS_CACHE_DIR!"
 if not errorlevel 1 goto gpu_cache_done
 if defined LOCALAPPDATA call :probe_gpu_cache "!LOCALAPPDATA!\EBookTTS\GPUCache"
 if not errorlevel 1 goto gpu_cache_done
-echo [start] 警告：缓存目录探测失败，继续使用实际 PyTorch 导入结果。
+echo !MSG_GPU_PROBE_WARN!
 if defined CREATED_ROOT set "GPU_ROOT=!CREATED_ROOT!"
 :gpu_cache_done
 if defined GPU_ROOT (
@@ -439,7 +422,7 @@ for %%I in ("%~1") do set "CANDIDATE=%%~fI"
 set "COMPILER=!CANDIDATE!\torchinductor"
 if not exist "!COMPILER!\dynamo" mkdir "!COMPILER!\dynamo" >nul 2>nul
 if not exist "!COMPILER!\dynamo" (
-    echo [start] 警告：无法创建缓存目录 !COMPILER!
+    echo !MSG_GPU_CREATE_WARN_PREFIX! !COMPILER!
     exit /b 1
 )
 if not defined CREATED_ROOT set "CREATED_ROOT=!CANDIDATE!"
@@ -449,8 +432,8 @@ if /i "!PROBE!"=="OK" (
     set "GPU_ROOT=!CANDIDATE!"
     exit /b 0
 )
-if "!PROBE!"=="" set "PROBE=无输出"
-echo [start] 警告：Python 无法写入缓存目录 !COMPILER!：!PROBE!
+if "!PROBE!"=="" set "PROBE=!MSG_NO_OUTPUT!"
+echo !MSG_GPU_WRITE_WARN_PREFIX! !COMPILER!!MSG_COLON!!PROBE!
 exit /b 1
 
 :parse_uint

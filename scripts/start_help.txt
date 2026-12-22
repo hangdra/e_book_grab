@@ -1,0 +1,31 @@
+启动云台书屋电子书采集台。
+
+用法：start.bat [选项]
+
+书屋：
+  --host ADDR          书屋监听地址，默认 0.0.0.0；用 127.0.0.1 可限制为仅本机
+  --port PORT          书屋端口，默认 8111
+  --open               启动后打开浏览器（默认）
+  --no-open            不打开浏览器
+
+本机合成：
+  --tts                同时启动本机合成（默认开启）
+  --no-tts             启动时不自启本机合成，只启动书屋
+  --lan                允许局域网访问书屋全部页面；不加时局域网只能访问合成 API
+  --fast               使用 GPU 优化配置启动合成（默认开启），隐含 --tts
+  --no-fast            关闭 GPU 快速配置，仍按普通配置启动本机合成
+  --batch-size N       快速模式批量上限 1-32，默认 32（隐含 --fast）
+  --graph-frames N     快速模式 CUDA Graph 帧预算 1-200000，默认 40000（隐含 --fast）
+  --check              用快速配置只检查本机合成环境，不启动服务
+
+其他：
+  --detach             另开窗口启动，当前窗口立即返回
+  --help               显示本帮助
+
+示例：
+  start.bat
+  start.bat --no-tts
+  start.bat --tts
+  start.bat --fast --lan --batch-size 32
+  start.bat --fast --batch-size 16 --graph-frames 24000 --detach
+  start.bat --check
