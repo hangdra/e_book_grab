@@ -9,6 +9,69 @@ import time
 from .errors import ApiError
 
 
+def chapter_revision(row):
+    fields = [row.get("id"), row["idx"], row["title"], row["content"]]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
+
+def prediction_chapter(server, data):
+    key, idx = data.get("book_id"), data.get("chapter")
+    if not isinstance(key, str) or type(idx) is not int or idx < 0:
+        raise ApiError("章节无效。", 400)
+    service = server.service
+    with service._state_lock:
+        if ":" in key:
+            from .local_books import source
+            from synthesis.src.novel_tts.services.book_import import parse_book
+            name, text = source(server, key)
+            parsed = parse_book(text)
+            if idx >= len(parsed["chapters"]):
+                raise ApiError("章节不存在。", 404)
+            item = parsed["chapters"][idx]
+            row = dict(idx=idx, title=item.get("title"), content=item["text"])
+        else:
+            row = service.db.get_chapter(key, idx, include_content=True)
+        if not row or row.get("kind") == "volume" or not row.get("content"):
+            raise ApiError("找不到该章正文。", 404)
+        if chapter_revision(row) != data.get("revision"):
+            raise ApiError("该章节已变化，请重新预测后再编辑。", 409)
+        if "content" not in data:
+            return dict(content=row["content"])
+        if ":" in key:
+            body = service._manual_chapter_text(data["content"], None)
+            return save_prediction_copy(service, name, parsed, idx, body)
+        return service.replace_chapter(key, idx, content=data["content"])
+
+
+def save_prediction_copy(service, name, parsed, idx, body):
+    """Keep shared sources independent and avoid reprocessing unrelated chapters."""
+    from uuid import uuid4
+    from .database import now_utc
+
+    key = uuid4().hex
+    url = "upload://" + key
+    rows = []
+    now = now_utc()
+
+    def append(kind, title, content):
+        number = len(rows) + 1
+        rows.append(dict(idx=number, kind=kind, title=title, content=content,
+                         url=f"{url}/chapters/{number}", crawled_at=now,
+                         word_count=len(re.sub(r"\s", "", content))))
+
+    volumes = iter(parsed["volumes"])
+    volume = next(volumes, None)
+    for i, chapter in enumerate(parsed["chapters"]):
+        while volume and volume["from"] == i:
+            append("volume", volume["title"], "")
+            volume = next(volumes, None)
+        append("chapter", chapter["title"], body if i == idx else chapter["text"])
+    title = name + " · 修订"
+    service.db.create_book(book_id=key, source_url=url, directory_url=url, title=title,
+                           author="", status="completed", chapters=rows, complete_snapshot=True)
+    return dict(copy_id=key, title=title)
+
+
 def predict_book(service, rows, payload):
     from synthesis.src.novel_tts.frontend.speech import predict
     from synthesis.src.novel_tts.services import book_import, markup_config
@@ -20,11 +83,20 @@ def predict_book(service, rows, payload):
         cfg = {}
     engines, _, quotes, _ = markup_config._normalize(cfg, strict=False)
     engine = os.getenv("NOVEL_TTS_ENGINE", "qwen3tts").lower()
-    chapters = ((row["idx"], row["title"], book_import.chapter_sentences({"text": row["content"]}))
-                for row in rows)
+    revisions = {}
+
+    def chapters():
+        for row in rows:
+            revisions[row["idx"]] = chapter_revision(row)
+            yield row["idx"], row["title"], book_import.chapter_sentences({"text": row["content"]})
+
     try:
-        return predict(chapters, payload.get("minimum"), payload.get("maximum"),
+        result = predict(chapters(), payload.get("minimum"), payload.get("maximum"),
                        split_markup=engines.get(engine, False), split_dialogue=quotes.get(engine, True))
+        for group in result["groups"]:
+            for sample in group["samples"]:
+                sample["revision"] = revisions[sample["chapter"]]
+        return result
     except ValueError as exc:
         raise ApiError(str(exc), 400) from exc
 

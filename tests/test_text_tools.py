@@ -21,6 +21,26 @@ class TextToolsTests(unittest.TestCase):
             payload = base64.b64encode(text.encode()).decode()
             self.ids.append(self.service.import_txt_book(title + ".txt", payload)["book"]["id"])
 
+    def test_prediction_edit_is_scoped(self):
+        from types import SimpleNamespace
+        from ebook_crawler.text_tools import prediction_chapter
+        server = SimpleNamespace(service=self.service)
+        key = self.ids[0]
+        result = self.service.text_tools("predict", dict(book_ids=[key], minimum=1, maximum=200))
+        sample = result["results"][0]["groups"][0]["samples"][0]
+        data = dict(book_id=key, chapter=sample["chapter"], revision=sample["revision"])
+        original = prediction_chapter(server, data)["content"]
+        other = next(row for row in self.service.db.get_all_chapters(key)
+                     if row["idx"] != sample["chapter"] and row.get("content"))
+        with self.assertRaises(ApiError):
+            prediction_chapter(server, dict(data, chapter=other["idx"], content="误改"))
+        prediction_chapter(server, dict(data, content=original + "修订。"))
+        with self.assertRaises(ApiError):
+            prediction_chapter(server, dict(data, content="过期提交"))
+        rows = {r["idx"]: r["content"] for r in self.service.db.get_all_chapters(key)}
+        self.assertTrue(rows[data["chapter"]].endswith("修订。"))
+        self.assertEqual(rows[other["idx"]], other["content"])
+
     def test_preview(self):
         results = self.service.text_tools("predict", dict(book_ids=self.ids, minimum=1, maximum=200))
         self.assertEqual(len(results["results"]), 2)

@@ -77,6 +77,8 @@ class AdminHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -158,6 +160,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             and not self._is_local_client()
             and not is_tts_api_path(path)
         ):
+            # The rejected request body is unread and cannot be reused as a request line.
+            self.close_connection = True
             self._send_api_error(
                 403,
                 "局域网默认只开放合成 API；如需访问书屋页面，请在启动时加 --lan。",
@@ -465,6 +469,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                 payload = self._read_json()
                 result = self.server.service.set_preprocess_settings(payload)
                 self._send_json(200, result)
+                return
+            if path == "/api/text/prediction-chapter":
+                from .text_tools import prediction_chapter
+                payload = self._read_json(max_bytes=8 * 1024 * 1024)
+                if ":" in str(payload.get("book_id")) and not self._is_local_client():
+                    raise ApiError("仅限本机共享。", 403)
+                self._send_json(200, prediction_chapter(self.server, payload))
                 return
             if path in ("/api/text/predict", "/api/text/find", "/api/text/replace"):
                 payload = self._read_json()

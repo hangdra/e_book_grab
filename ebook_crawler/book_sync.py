@@ -166,8 +166,7 @@ def dispatch_sync(handler, path):
     data = handler._read_json()
     if path == "/api/sync/hello":
         return dict(protocol="books-1", instance=server.sync_id)
-    if not handler._is_local_client():
-        raise ApiError("请在发送端本机打开书屋。", 403)
+    # AdminHandler already applies the same LAN access rule as the sync page.
     if path == "/api/sync/connect":
         base = destination(data.get("address"))
         instance = remote(base, "hello", {}).get("instance")

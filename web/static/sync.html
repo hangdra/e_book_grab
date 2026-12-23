@@ -35,7 +35,7 @@ output{display:block;margin-top:10px;overflow-wrap:anywhere}
 <main>
 <a href="/">← 云台书屋</a>
 <h1>同步电子书</h1>
-<p>从本机发送到目标书屋。只传书名、作者和当前正文及目录，不传音频、阅读进度、任务或清洗设置。</p>
+<p>从当前书屋（<b id="source"></b>）发送到目标书屋。只传书名、作者和当前正文及目录，不传音频、阅读进度、任务或清洗设置。</p>
 <form id="connect">
 <label for="address"><b>目标服务器</b></label>
 <div class="row" style="margin:10px 0">
@@ -47,7 +47,7 @@ output{display:block;margin-top:10px;overflow-wrap:anywhere}
 <output id="status"></output>
 </form>
 <section id="books" hidden>
-<h2>选择本机书籍</h2>
+<h2>选择当前书屋的书籍</h2>
 <p>爬虫与清洗优先发送已生成的简体版。相同版本跳过，同名书内容有变化时另存一本。</p>
 <div class="row">
 <label><input type="checkbox" id="all">全选可同步书籍</label>

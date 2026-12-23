@@ -1812,6 +1812,93 @@
 
   window.onLocalBookAdded = () => refreshDashboard();
 
+  async function openPredictionChapter(book, sample, form, post) {
+    const target = {book_id: book.book_id, chapter: sample.chapter, revision: sample.revision};
+    const shared = book.book_id.includes(":");
+    const dialog = document.createElement("dialog");
+    dialog.className = "prediction-editor";
+    dialog.innerHTML = '<small></small><h3></h3><p></p><textarea aria-label="所属章节正文" spellcheck="false" disabled></textarea>' +
+      '<div role="status">正在加载正文…</div><footer><button class="btn btn-secondary">关闭</button>' +
+      '<button class="btn btn-primary" disabled></button></footer>';
+    const area = $("textarea", dialog);
+    const status = $('[role="status"]', dialog);
+    const [close, save] = $$("button", dialog);
+    $("small", dialog).textContent = book.name;
+    $("h3", dialog).textContent = sample.title || "正文";
+    $("p", dialog).textContent = "匹配句 · " + sample.text;
+    save.textContent = shared ? "另存到清洗库" : "保存本章";
+    const hint = shared ? "仅修改本章，整本另存为清洗库修订副本，来源保留。" :
+      "仅修改本章正文，保存后需重新生成已有的简体版。";
+    let initial = "", saving = false;
+    function dismiss() {
+      if (!saving && (area.value === initial || confirm("放弃本章尚未保存的修改？"))) dialog.close();
+    }
+    close.onclick = dismiss;
+    dialog.oncancel = event => { event.preventDefault(); dismiss(); };
+    dialog.onclose = () => dialog.remove();
+    dialog.onkeydown = event => {
+      event.stopPropagation();
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+        event.preventDefault();
+        save.click();
+      }
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+    try {
+      const {content} = await post("prediction-chapter", target);
+      if (!dialog.open) return;
+      area.value = content;
+      initial = area.value;
+      area.disabled = false;
+      status.textContent = hint;
+      area.focus();
+      const text = sample.text;
+      const positions = [];
+      for (let i = 0; text && (i = initial.indexOf(text, i)) !== -1; i += text.length) positions.push(i);
+      const score = i => Number(!!sample.before && initial.slice(0, i).endsWith(sample.before)) +
+        Number(!!sample.after && initial.startsWith(sample.after, i + text.length));
+      const start = positions.sort((a, b) => score(b) - score(a))[0];
+      if (start !== undefined) {
+        area.setSelectionRange(start, start + text.length);
+        const mirror = area.cloneNode();
+        mirror.style.cssText = "position:absolute;visibility:hidden;height:0;min-height:0;width:" + area.offsetWidth + "px";
+        mirror.value = initial.slice(0, start + text.length);
+        dialog.append(mirror);
+        area.scrollTop = Math.max(0, mirror.scrollHeight - area.clientHeight / 2);
+        mirror.remove();
+      } else status.textContent = "分句与原文格式不同，请在本章内核对。 " + hint;
+    } catch (error) {
+      status.textContent = error.message;
+      return;
+    }
+    area.oninput = () => { save.disabled = !area.value.trim() || area.value === initial; };
+    save.onclick = async () => {
+      saving = close.disabled = save.disabled = area.readOnly = true;
+      status.textContent = "正在保存…";
+      try {
+        const result = await post("prediction-chapter", {...target, content: area.value});
+        dialog.close();
+        showToast(result.copy_id ? "已另存《" + result.title + "》" : "本章正文已保存");
+        await refreshDashboard();
+        if (result.copy_id) {
+          await setupTextTool("predict");
+          const panel = form.closest(".text-tool");
+          for (const box of $$("input[data-book]", panel)) {
+            if (box.value === book.book_id) box.checked = false;
+            if (box.value === result.copy_id) box.checked = true;
+          }
+          $(".tool-books", panel).dispatchEvent(new Event("change"));
+        }
+        form.requestSubmit();
+      } catch (error) {
+        saving = close.disabled = save.disabled = area.readOnly = false;
+        status.textContent = error.message;
+        if (!dialog.open) showToast("正文已保存，请手动刷新预测。");
+      }
+    };
+  }
+
   async function setupTextTool(tab) {
     const panel = document.querySelector('[data-settings-panel="' + tab + '"]');
     const books = $(".tool-books", panel);
@@ -1886,6 +1973,19 @@
                 escapeHtml(s.before) + "<mark>" + escapeHtml(s.text) + "</mark>" +
                 escapeHtml(s.after) + (predict ? "" : " → " + escapeHtml(s.value || "（删除）")) +
                 "</li>").join("") + "</ol>";
+            if (predict) {
+              $$("li", details).forEach((item, index) => {
+                const sample = group.samples[index];
+                const link = document.createElement("button");
+                link.type = "button";
+                link.className = "prediction-link";
+                link.title = "打开并编辑所属章节正文";
+                link.setAttribute("aria-label", link.title + " · " + (sample.title || "正文"));
+                link.textContent = "🔗";
+                link.onclick = () => openPredictionChapter(row, sample, form, post);
+                $("small", item).append(link);
+              });
+            }
             entry.append(details);
           }
           output.append(entry);

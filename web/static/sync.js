@@ -3,6 +3,8 @@
   const address = el("address"), status = el("status"), list = el("list");
   const filter = el("filter"), all = el("all"), send = el("send");
   const summary = el("summary"), progress = el("progress");
+  const source = location.host;
+  el("source").textContent = source;
   let connection, rows = [], busy = false;
 
   function recent(base) {
@@ -52,7 +54,7 @@
       list.append(label);
       return {book, label, box, result};
     });
-    if (!rows.length) list.textContent = "本机暂无书籍";
+    if (!rows.length) list.textContent = "当前书屋暂无书籍";
     update();
   }
 
@@ -93,7 +95,7 @@
   send.onclick = async () => {
     const queue = rows.filter(row => row.box.checked);
     if (!connection || busy || !queue.length ||
-        !confirm("将已勾选的 " + queue.length + " 本书发送到 " + connection.address + "？")) return;
+        !confirm("从 " + source + " 将已勾选的 " + queue.length + " 本书发送到 " + connection.address + "？")) return;
     busy = address.disabled = el("handshake").disabled = filter.disabled = true;
     for (const row of rows) row.box.disabled = true;
     filter.value = "";

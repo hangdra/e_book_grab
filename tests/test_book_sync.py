@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from tests.test_service import ApiTestBase
 from ebook_crawler.book_sync import export_book
 
@@ -8,6 +10,27 @@ class BookSyncTests(ApiTestBase):
             self.assertEqual(self.post("/api/sync/connect", {"address": address}).status_code, 400)
         self.assertEqual(self.post("/api/sync/send").status_code, 409)
         self.assertEqual(self.post("/api/sync/receive").status_code, 409)
+
+    @patch("ebook_crawler.server.AdminHandler._is_local_client", return_value=False)
+    def test_remote_browser_can_send_when_lan_enabled(self, _local):
+        target = ApiTestBase()
+        target.setUp()
+        self.addCleanup(target.tearDown)
+        book = self.admin_server.library.publish("demo", "远端书籍", "第一章 远端正文。", "原版")
+        payload = dict(address=target.base_url)
+        self.assertEqual(self.post("/api/sync/connect", payload).status_code, 403)
+        self.admin_server.lan_pages = True
+        target.admin_server.lan_pages = True
+        self.assertTrue(self.get("/static/sync.html").ok)
+        response = self.post("/api/sync/connect", payload)
+        self.assertTrue(response.ok, response.text)
+        result = response.json()
+        self.assertEqual(result["books"][0]["id"], book["id"])
+        sent = self.post("/api/sync/send", dict(token=result["token"], kind="reader", id=book["id"]))
+        self.assertTrue(sent.ok, sent.text)
+        self.assertTrue(sent.json()["created"])
+        received, = target.get("/api/library/books").json()["books"]
+        self.assertEqual(received["name"], "远端书籍")
 
     def test_content_only(self):
         target = ApiTestBase()
