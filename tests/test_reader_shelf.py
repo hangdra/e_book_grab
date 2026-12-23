@@ -23,7 +23,7 @@ class ReaderShelfTests(ApiTestBase):
         self.assertEqual(len(old["chapters"]), 2)
         patch_data = dict(revision=old["revision"], chapter=0, position=1,
                           old="春风来了。", text="春风又来了。")
-        for invalid in ("", "多。句。", "一\n句。", "合并"):
+        for invalid in ("", "  ", None):
             self.assertEqual(self.post(path+"/sentence", dict(patch_data,text=invalid)).status_code, 400)
         result = self.post(path+"/sentence", patch_data)
         self.assertTrue(result.ok, result.text)
@@ -48,6 +48,60 @@ class ReaderShelfTests(ApiTestBase):
             self.assertEqual(post.call_args.kwargs["json"]["text"], "春风又来了。")
             self.assertTrue(self.post(path+"/sentence-audio", dict(audio,offline=True)).ok)
             self.assertEqual(post.call_count, 1)
+
+    def test_edit_body_and_resplit(self):
+        from reader_app.bookid import chapter_sentences
+        text = "第一章 开始\n生命是世间最伟大的奇迹。下一句。\n第二章 结束\n保留。"
+        key = self.post("/api/library/upload", {
+            "filename": "正文.txt", "file_base64": base64.b64encode(text.encode()).decode()
+        }).json()["book"]["id"]
+        path = "/api/library/books/" + self.post("/api/books/" + key + "/publish").json()["id"]
+        edition = self.get(path + "/edition").json()
+        other = edition["chapters"][1]
+
+        def edit(action, position, value, expected):
+            current = self.get(path + "/edition").json()
+            old = chapter_sentences(current["chapters"][0])[position]
+            result = self.post(path + "/sentence", dict(chapter=0, position=position,
+                revision=current["revision"], old=old, action=action, text=value))
+            self.assertTrue(result.ok, result.text)
+            saved = self.get(path + "/edition").json()
+            self.assertEqual(chapter_sentences(saved["chapters"][0]), expected)
+            self.assertEqual(saved["chapters"][1], other)
+
+        first = "生命是世间最伟大的奇迹。"
+        def generate(expected):
+            current = self.get(path + "/edition").json()
+            payload = dict(chapter=0, position=0, revision=current["revision"],
+                           voice="v", speed=1, prefetch=True)
+            with patch("ebook_crawler.narration.requests.Session") as session:
+                post = session.return_value.__enter__.return_value.post
+                response = post.return_value.__enter__.return_value
+                response.status_code = 200
+                response.headers = {}
+                response.iter_content.return_value = [sample()]
+                while True:
+                    result = self.post(path + "/sentence-audio", payload)
+                    self.assertTrue(result.ok, result.text)
+                    progress = result.json()
+                    self.assertGreater(progress["next"], payload["position"])
+                    payload["position"] = progress["next"]
+                    if progress["next"] == progress["total"]:
+                        break
+                self.assertEqual([call.kwargs["json"]["text"] for call in post.call_args_list], expected)
+
+        self.admin_server.narration.url = "http://windows"
+        generate([first, "下一句。"])
+        edit("replace", 0, first + "111", [first, "111下一句。"])
+        generate(["111下一句。"])
+        edit("before", 1, "插入。", [first, "插入。", "111下一句。"])
+        generate(["插入。"])
+        edit("after", 1, "再来。", [first, "插入。", "再来。", "111下一句。"])
+        generate(["再来。"])
+        edit("delete", 1, "", [first, "再来。", "111下一句。"])
+        generate([])
+        edit("chapter", 0, "　　整章\n重写。完成！", ["整章", "重写。", "完成！"])
+        self.assertIn("　　整章\n重写。完成！", self.get(path + "/text").content.decode())
 
     def test_legacy_routes(self):
         for path, marker in (("/", "抓取与清洗"), ("/reader", "fixSentence"),

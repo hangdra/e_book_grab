@@ -288,6 +288,11 @@ def synth_stats_api(
     return synth_stats.recent(limit, backfill=True)
 
 
+def _sync_origin(request: Request) -> str:
+    host = request.client.host if request.client else "未知"
+    return f"远端 {host} 同步"
+
+
 @router.put("/books/{book_id}")
 def register_book(book_id: str, req: BookRegisterRequest) -> dict:
     try:
@@ -309,19 +314,30 @@ _ebook_sync_lock = threading.Lock()
 
 
 @router.get("/ebook-sync/{digest}")
-def ebook_exists(digest: str) -> dict:
+def ebook_exists(digest: str, request: Request) -> dict:
     if not re.fullmatch("[a-f0-9]{32}", digest):
         raise HTTPException(400, "无效的电子书指纹")
-    return {"exists": library._find_book_by_signature(digest) is not None}
+    match = library._find_book_by_signature(digest)
+    return {"exists": bool(match), "needs_origin": bool(
+        match and _sync_origin(request) not in match[1].get("origins", [])
+    )}
 
 
-def _receive_ebook(digest: str, name: str, work_id: str, raw: bytes) -> dict:
+def _receive_ebook(digest: str, name: str, work_id: str, raw: bytes, origin: str) -> dict:
     with _ebook_sync_lock:
-        if ebook_exists(digest)["exists"]:
+        if not re.fullmatch("[a-f0-9]{32}", digest):
+            raise HTTPException(400, "无效的电子书指纹")
+        match = library._find_book_by_signature(digest)
+        if match:
+            key, meta, _ = match
+            if origin not in meta.setdefault("origins", []):
+                meta["origins"].append(origin)
+                library._write_book(key, meta)
             return {"imported": False}
         try:
             result = library.import_text_book(
                 digest + ".txt", raw, name=name, expected=digest,
+                origin=origin,
                 work_id=str(UUID(work_id)) if work_id else None,
             )
         except ValueError as exc:
@@ -336,7 +352,7 @@ async def receive_ebook(digest: str, request: Request, name: str, work_id: str =
         if len(raw) + len(chunk) > 60 * 1024 * 1024:
             raise HTTPException(413, "电子书超过 60 MB")
         raw.extend(chunk)
-    return await run_in_threadpool(_receive_ebook, digest, name, work_id, bytes(raw))
+    return await run_in_threadpool(_receive_ebook, digest, name, work_id, bytes(raw), _sync_origin(request))
 
 
 @router.post("/import")
@@ -352,7 +368,9 @@ async def import_book(
     try:
         if filename.lower().endswith(".zip"):
             return library.import_edition_zip(raw)
-        return library.import_text_book(filename, raw, name=name)
+        origin = {"clean": "本机清洗书库", "reader": "本机阅读库"}.get(
+            request.query_params.get("origin"), "上传 TXT")
+        return library.import_text_book(filename, raw, name=name, origin=origin)
     except ValueError as exc:
         raise _bad_request(exc) from exc
     except OSError as exc:
@@ -377,7 +395,7 @@ def book_status(
     except ValueError as exc:
         raise _bad_request(exc) from exc
     if data is None:
-        raise HTTPException(status_code=404, detail="这本书还没有预生成数据")
+        raise HTTPException(status_code=404, detail="该版本已移除或章节文件不可读，请刷新书籍列表后重新选择")
     return data
 
 
@@ -978,6 +996,16 @@ def chunk_manifest(
         raise _bad_request(exc) from exc
     except FileNotFoundError as exc:
         raise _not_found(exc) from exc
+
+
+@router.delete("/collection/{book_id}")
+def delete_collected_book(book_id: str, md5: str) -> dict:
+    try:
+        return {"deleted": library.delete_collected_book(book_id, md5)}
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.delete("/books/{book_id}")

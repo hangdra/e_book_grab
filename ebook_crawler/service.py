@@ -23,7 +23,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from deal_e_book._numeral import format_number_like, parse_number
 
@@ -153,6 +153,13 @@ _SITE_CATALOG = (
         "home": "https://ixdzs8.com/",
         "supports_search": True,
         "search_hint": "按书名搜索，点击搜索结果中的「下载」下载 TXT 压缩包并加入书库。",
+    },
+    {
+        "id": "kanunu",
+        "name": "努努书坊",
+        "home": "https://www.kanunu8.com/",
+        "supports_search": False,
+        "search_hint": "努努书坊请粘贴作品目录页链接（例如 /book4/9332/index.html）。",
     },
 )
 
@@ -1814,10 +1821,35 @@ class LibraryService:
         """把目录里新增的章节追加到本地，绝不覆盖已有章节。"""
         existing = self.db.get_all_chapters(book["id"], include_content=False)
         existing_urls = {str(row.get("url") or "") for row in existing}
+        existing_volume_titles = {
+            str(row.get("title") or "")
+            for row in existing
+            if (row.get("kind") or "chapter") == "volume"
+        }
         used_indexes = {int(row["idx"]) for row in existing}
         next_index = max(used_indexes, default=0) + 1
         additions: list[dict[str, Any]] = []
         for chapter in directory.chapters:
+            kind = getattr(chapter, "kind", "chapter") or "chapter"
+            if kind == "volume":
+                title = str(chapter.title or "").strip()
+                if not title or title in existing_volume_titles:
+                    continue
+                idx = int(chapter.index)
+                if idx <= 0 or idx in used_indexes:
+                    idx = next_index
+                next_index = max(next_index, idx + 1)
+                additions.append(
+                    {
+                        "idx": idx,
+                        "title": title,
+                        "url": "",
+                        "kind": "volume",
+                    }
+                )
+                existing_volume_titles.add(title)
+                used_indexes.add(idx)
+                continue
             url = str(chapter.url or "")
             if not url or url in existing_urls:
                 continue
@@ -1830,7 +1862,7 @@ class LibraryService:
                     "idx": idx,
                     "title": chapter.title,
                     "url": url,
-                    "kind": getattr(chapter, "kind", "chapter") or "chapter",
+                    "kind": kind,
                 }
             )
             existing_urls.add(url)
@@ -1850,6 +1882,10 @@ class LibraryService:
                 changes["author"] = directory.author
             if not current.get("title") and directory.title:
                 changes["title"] = directory.title
+            if not current.get("intro") and directory.intro:
+                changes["intro"] = directory.intro
+            if not current.get("published_at") and directory.published_at:
+                changes["published_at"] = directory.published_at
             serial_status = normalize_serial_status(directory.serial_status)
             if serial_status and current.get("serial_status") != serial_status:
                 changes["serial_status"] = serial_status
@@ -1931,11 +1967,39 @@ class LibraryService:
         info = parse_ixdzs_book_page(fetched.text, fetched.url)
         if not info.download_url:
             raise ParseError("作品页里没有找到 TXT 下载按钮。")
-        archive = self.fetcher.get_bytes(
+        archive = self._download_ixdzs_archive(
             info.download_url, referer=fetched.url
         )
         text, filename = self._unpack_ixdzs_zip(archive.content)
         return info, fetched.url, text, filename
+
+    def _download_ixdzs_archive(self, download_url: str, *, referer: str):
+        """下载 TXT 压缩包。
+
+        爱下电子书的 ``/down?id=...&type=zip`` 不直接返回文件，而是返回
+        302 并在 ``Location`` 响应头里给出 ``down*.ixdzs8.com`` 上的 ZIP
+        地址。这里显式读取 ``Location`` 后再请求，避免依赖 HTTP 客户端
+        自动跟随重定向（不同客户端对跨域名跳转的处理并不一致）。
+        """
+        current_url = download_url
+        max_hops = 5
+        for _ in range(max_hops + 1):
+            result = self.fetcher.get_bytes(
+                current_url, referer=referer, follow_redirects=False
+            )
+            if result.status_code not in (301, 302, 303, 307, 308):
+                return result
+            location = (result.location or "").strip()
+            if not location:
+                raise FetchError(
+                    f"下载地址返回 HTTP {result.status_code}，"
+                    "但响应头里没有 Location。"
+                )
+            target = urljoin(result.url or current_url, location)
+            if target == current_url:
+                raise FetchError("下载地址发生了重定向循环。")
+            current_url = target
+        raise FetchError("下载地址重定向次数过多。")
 
     def _ixdzs_structure_matches(
         self, book_id: str, chapters: list[TextChapter]
@@ -2389,6 +2453,10 @@ class LibraryService:
                         changes["author"] = directory.author
                     if not existing.get("title") and directory.title:
                         changes["title"] = directory.title
+                    if not existing.get("intro") and directory.intro:
+                        changes["intro"] = directory.intro
+                    if not existing.get("published_at") and directory.published_at:
+                        changes["published_at"] = directory.published_at
                     if changes:
                         self.db.update_book(existing["id"], **changes)
                     book = self.db.get_book(existing["id"])
@@ -2409,16 +2477,30 @@ class LibraryService:
                             or serial_hint
                             or "unknown"
                         ),
+                        intro=directory.intro,
+                        published_at=directory.published_at,
                         chapters=[
-                            {"index": chapter.index, "title": chapter.title, "url": chapter.url}
+                            {
+                                "index": chapter.index,
+                                "title": chapter.title,
+                                "url": chapter.url,
+                                "kind": getattr(chapter, "kind", "chapter")
+                                or "chapter",
+                            }
                             for chapter in directory.chapters
                         ],
+                    )
+                    chapter_count = sum(
+                        1
+                        for chapter in directory.chapters
+                        if (getattr(chapter, "kind", "chapter") or "chapter")
+                        != "volume"
                     )
                     self.db.update_task(
                         task_id,
                         book_id=book_id,
                         title=title,
-                        message=f"《{title}》目录解析完成，共 {len(directory.chapters)} 章",
+                        message=f"《{title}》目录解析完成，共 {chapter_count} 章",
                     )
             if existing_found:
                 self._resume_existing_book(task_id, book, directory)
@@ -4982,6 +5064,8 @@ class LibraryService:
             "id": book["id"],
             "title": book["title"],
             "author": book.get("author") or "",
+            "intro": book.get("intro") or "",
+            "published_at": book.get("published_at") or "",
             "status": book["status"],
             "total_chapters": int(book.get("total_chapters") or 0),
             "crawled_chapters": int(book.get("crawled_chapters") or 0),

@@ -1,4 +1,5 @@
 """Run with EBOOK_TEST_MOCK_TTS=1 and the optional synthesis environment installed."""
+import base64
 import os
 from pathlib import Path
 import json
@@ -87,6 +88,31 @@ class MockTtsRoundTrip(ApiTestBase):
                                      params={"name":"错误"}, data=text.encode(), timeout=10)
         self.assertEqual(response.status_code, 400)
         self.assertEqual(len(self.api(remote + "/books")["books"]), 1)
+        self.assertIn("远端 127.0.0.1 同步", book["origins"])
+        self.assertIn("本机阅读库", self.api(self.base_url + "/api/local-books/origins")[book["md5"]])
+        upload = self.session.post(remote + "/import?filename=test.txt", data=text.encode(), timeout=10)
+        self.assertTrue(upload.json()["reused"])
+        updated = self.api(remote + "/books")["books"]
+        self.assertEqual(len(updated), 1)
+        self.assertCountEqual(updated[0]["origins"], [*book["origins"], "上传 TXT"])
+        url = remote + "/collection/" + book["book_id"]
+        self.assertEqual(self.session.delete(url, params={"md5":"0"*32}, timeout=10).status_code, 409)
+        self.assertTrue(self.session.delete(url, params={"md5":book["md5"]}, timeout=10).ok)
+        self.assertFalse(self.api(remote + "/books")["books"])
+        self.assertEqual(shelf.resolve_user_path(shelf.get_book_raw(key)["book_path"]).read_text("utf8"), text)
+        clean_id = self.service.import_txt_book("clean.txt", base64.b64encode(text.encode()).decode())["book"]["id"]
+        original = self.service.download_info(clean_id, "original")[0]
+        imported = self.session.post(remote + "/import?filename=clean.txt&origin=clean",
+                                     data=original.encode(), timeout=10).json()
+        copy = Path(imported["file"])
+        self.assertTrue(copy.is_relative_to(Path(self.tempdir.name)))
+        self.assertTrue(copy.is_file())
+        entry = self.api(remote + "/books")["books"][0]
+        self.assertEqual(entry["origins"], ["本机清洗书库"])
+        self.assertTrue(self.session.delete(remote + "/collection/" + entry["book_id"],
+                                            params={"md5": entry["md5"]}, timeout=10).ok)
+        self.assertFalse(copy.exists())
+        self.assertEqual(self.service.download_info(clean_id, "original")[0], original)
 
     def test_round_trip(self):
         self.start_mock()

@@ -13,16 +13,35 @@ _DIRECTORY_PAGE_RE = re.compile(
 _B111_HOSTS = {"www.b111.net", "b111.net"}
 _HJWZW_HOSTS = {"tw.hjwzw.com"}
 _IXDZS_HOSTS = {"ixdzs8.com", "www.ixdzs8.com"}
+_KANUNU_HOSTS = {"www.kanunu8.com", "kanunu8.com"}
 _HJWZW_DETAIL_RE = re.compile(r"^/Book/(\d+)/?$", re.IGNORECASE)
 _HJWZW_DIRECTORY_RE = re.compile(r"^/Book/Chapter/(\d+)/?$", re.IGNORECASE)
 _HJWZW_READ_RE = re.compile(r"^/Book/Read/(\d+),(\d+)/?$", re.IGNORECASE)
 _HJWZW_SEARCH_RE = re.compile(r"^/List(?:/.*)?$", re.IGNORECASE)
 _IXDZS_READ_RE = re.compile(r"^/read/(\d+)(?:/p\d+\.html)?/?$", re.IGNORECASE)
 _IXDZS_SEARCH_RE = re.compile(r"^/bsearch/?$", re.IGNORECASE)
+_KANUNU_BOOK_RE = re.compile(
+    r"^/(?P<shelf>book\d*|101)/(?P<book>[A-Za-z0-9_-]+)(?:/index\.html)?/?$",
+    re.IGNORECASE,
+)
+_KANUNU_CHAPTER_RE = re.compile(
+    r"^/(?P<shelf>book\d*|101)/(?P<book>[A-Za-z0-9_-]+)/(?P<chapter>\d+)\.html$",
+    re.IGNORECASE,
+)
+_KANUNU_DATED_BOOK_RE = re.compile(
+    r"^/(?P<shelf>files/[A-Za-z0-9_-]+|wuxia|tuili)/"
+    r"(?P<yearmonth>\d{6})/(?P<book>\d+)\.html$",
+    re.IGNORECASE,
+)
+_KANUNU_DATED_CHAPTER_RE = re.compile(
+    r"^/(?P<shelf>files/[A-Za-z0-9_-]+|wuxia|tuili)/"
+    r"(?P<yearmonth>\d{6})/(?P<book>\d+)/(?P<chapter>\d+)\.html$",
+    re.IGNORECASE,
+)
 
 
 def site_key(url: str) -> str | None:
-    """识别链接所属站点：b111（云台书屋）、hjwzw（黄金屋中文网）或 ixdzs（爱下电子书）。
+    """识别链接所属站点：b111、hjwzw、ixdzs 或 kanunu（努努书坊）。
 
     已知域名直接按域名判断；本地仿真站点等未知域名再按路径特征推断，
     避免 http://127.0.0.1:xxxx/Book/5416 这类测试地址无法识别。
@@ -35,6 +54,8 @@ def site_key(url: str) -> str | None:
         return "hjwzw"
     if host in _IXDZS_HOSTS:
         return "ixdzs"
+    if host in _KANUNU_HOSTS:
+        return "kanunu"
     path = parts.path or "/"
     if _IXDZS_READ_RE.fullmatch(path) or _IXDZS_SEARCH_RE.fullmatch(path):
         return "ixdzs"
@@ -42,6 +63,13 @@ def site_key(url: str) -> str | None:
         return "hjwzw"
     if _HJWZW_READ_RE.fullmatch(path) or _HJWZW_SEARCH_RE.fullmatch(path):
         return "hjwzw"
+    if (
+        _KANUNU_BOOK_RE.fullmatch(path)
+        or _KANUNU_CHAPTER_RE.fullmatch(path)
+        or _KANUNU_DATED_BOOK_RE.fullmatch(path)
+        or _KANUNU_DATED_CHAPTER_RE.fullmatch(path)
+    ):
+        return "kanunu"
     if _BOOK_DETAIL_RE.fullmatch(path) or book_scope(url) is not None:
         return "b111"
     return None
@@ -157,6 +185,62 @@ def build_ixdzs_search_url(
     return base
 
 
+def is_kanunu_url(url: str) -> bool:
+    return site_key(url) == "kanunu"
+
+
+def kanunu_book_key(url: str) -> str | None:
+    """返回努努书坊一本书的规范路径前缀。
+
+    ``/book4/9332/index.html`` 和 ``/book4/9332/211945.html`` 都对应
+    ``/book4/9332/``；``/files/yuanchuang/200806/623/18239.html`` 对应
+    ``/files/yuanchuang/200806/623.html``。
+    """
+    if site_key(url) != "kanunu":
+        return None
+    path = urlsplit(url).path
+    match = _KANUNU_CHAPTER_RE.fullmatch(path) or _KANUNU_BOOK_RE.fullmatch(path)
+    if match:
+        return f"/{match.group('shelf')}/{match.group('book')}/"
+    match = _KANUNU_DATED_CHAPTER_RE.fullmatch(path) or _KANUNU_DATED_BOOK_RE.fullmatch(path)
+    if match:
+        return (
+            f"/{match.group('shelf')}/{match.group('yearmonth')}/"
+            f"{match.group('book')}.html"
+        )
+    return None
+
+
+def is_kanunu_chapter_url(url: str) -> bool:
+    if site_key(url) != "kanunu":
+        return False
+    path = urlsplit(url).path
+    return bool(
+        _KANUNU_CHAPTER_RE.fullmatch(path) or _KANUNU_DATED_CHAPTER_RE.fullmatch(path)
+    )
+
+
+def is_kanunu_directory_url(url: str) -> bool:
+    return (
+        site_key(url) == "kanunu"
+        and kanunu_book_key(url) is not None
+        and not is_kanunu_chapter_url(url)
+    )
+
+
+def kanunu_directory_url(url: str) -> str:
+    """把努努书坊的作品页 / 正文页统一成可解析目录的地址。"""
+    book_key = kanunu_book_key(url)
+    if not book_key:
+        return url
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower() or "https"
+    netloc = parts.netloc or "www.kanunu8.com"
+    if book_key.endswith("/"):
+        return f"{scheme}://{netloc}{book_key}index.html"
+    return f"{scheme}://{netloc}{book_key}"
+
+
 def is_host_allowed(host: str | None, allowed_hosts: tuple[str, ...] | list[str]) -> bool:
     if not host:
         return False
@@ -167,6 +251,9 @@ def is_host_allowed(host: str | None, allowed_hosts: tuple[str, ...] | list[str]
             return True
         # 爱下电子书的 TXT 文件放在 down*.ixdzs8.com 这类子域名上。
         if normalized == "ixdzs8.com" and host.endswith(".ixdzs8.com"):
+            return True
+        # 努努书坊的 www / m 等子域名都指向同一个站点。
+        if normalized == "kanunu8.com" and host.endswith(".kanunu8.com"):
             return True
     return False
 
@@ -230,6 +317,8 @@ def is_book_source_url(url: str) -> bool:
         return hjwzw_book_id(url) is not None
     if site_key(url) == "ixdzs":
         return ixdzs_book_id(url) is not None
+    if site_key(url) == "kanunu":
+        return kanunu_book_key(url) is not None
     return book_scope(url) is not None or is_book_detail_url(url)
 
 
@@ -241,6 +330,8 @@ def is_directory_page_url(url: str) -> bool:
         return bool(_IXDZS_READ_RE.fullmatch(parts.path)) and not parts.path.lower().endswith(
             ".html"
         )
+    if site_key(url) == "kanunu":
+        return is_kanunu_directory_url(url)
     scope = book_scope(url)
     if not scope:
         return False
@@ -254,6 +345,8 @@ def is_chapter_like_url(url: str) -> bool:
         return is_hjwzw_chapter_url(url)
     if site_key(url) == "ixdzs":
         return bool((urlsplit(url).path or "").lower().endswith(".html"))
+    if site_key(url) == "kanunu":
+        return is_kanunu_chapter_url(url)
     scope = book_scope(url)
     if not scope:
         return False
@@ -281,6 +374,8 @@ def canonical_book_start_url(url: str) -> str:
         if not book_id:
             return url
         return ixdzs_read_url(url, book_id)
+    if site_key(url) == "kanunu":
+        return kanunu_directory_url(url)
     scope = book_scope(url)
     if not scope:
         return url
@@ -339,6 +434,8 @@ def normalize_user_url(raw_url: str, allowed_hosts: tuple[str, ...] | list[str])
     if not had_scheme and host in _HJWZW_HOSTS:
         scheme = "https"
     if not had_scheme and host in _IXDZS_HOSTS:
+        scheme = "https"
+    if not had_scheme and host in _KANUNU_HOSTS:
         scheme = "https"
     default_port = 443 if scheme == "https" else 80
     netloc = host

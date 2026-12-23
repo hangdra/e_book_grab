@@ -1900,6 +1900,12 @@ button:disabled {
   color: var(--forest);
 }
 
+.book-info-intro {
+  white-space: pre-line;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
 .switch-engine-body {
   padding: 4px 24px 8px;
 }
@@ -5912,12 +5918,20 @@ input[type="checkbox"] {
 .tool-fields label { display: grid; gap: 5px; flex: 1 1 125px; font-size: 13px; min-width: 0; }
 .tool-fields input, .tool-fields select { padding: 9px; border: 1px solid var(--line); border-radius: 8px; width: 100%; min-width: 0; color: inherit; background: transparent; }
 .tool-output { overflow-wrap: anywhere; font-size: 14px; line-height: 1.8; }
+.tool-fields .preview-limit { display: flex; align-items: center; flex-basis: 100%; cursor: pointer; }
+.tool-fields .preview-limit input { width: auto; }
 .tool-output article { border-top: 1px solid var(--line); padding: 12px 0; }
 .tool-heading { justify-content: space-between; align-items: center; }
 .tool-output li { padding: 4px 0; white-space: pre-wrap; }
 .tool-output small { color: var(--muted); margin-right: 10px; }
 .tool-output mark { background: #ffe3a4; color: #533600; padding: 1px 3px; border-radius: 4px; }
 .tool-output summary { cursor: pointer; }
+.tool-output .match-window {
+  max-height: min(55vh, 600px);
+  overflow-y: auto;
+  overflow-anchor: none;
+  padding-left: 5em;
+}
 .prediction-link { margin-left:6px; padding:2px 6px; border:none; border-radius:6px; background:transparent; cursor:pointer; }
 .prediction-link:hover, .prediction-link:focus-visible { background:#dcece5; }
 .prediction-editor { width:min(860px,94vw); max-height:92dvh; padding:22px; border:none; border-radius:16px; color:#183e33; background:#fffef9; }

@@ -49,6 +49,8 @@ class Settings:
         "tw.hjwzw.com",
         "ixdzs8.com",
         "down7.ixdzs8.com",
+        "www.kanunu8.com",
+        "kanunu8.com",
     )
     crawl_workers: int = 10
     request_delay: float = 0.35
@@ -80,6 +82,8 @@ class Settings:
                 "tw.hjwzw.com",
                 "ixdzs8.com",
                 "down7.ixdzs8.com",
+                "www.kanunu8.com",
+                "kanunu8.com",
             )
 
         workers = _int_env("EBOOK_WORKERS", 10)

@@ -19,7 +19,10 @@ from .urls import (
     is_book_detail_url,
     is_directory_page_url,
     is_hjwzw_chapter_url,
+    is_kanunu_chapter_url,
     ixdzs_book_id,
+    kanunu_book_key,
+    kanunu_directory_url,
     site_key,
     strip_fragment,
 )
@@ -40,7 +43,10 @@ _T2S_TABLE = str.maketrans(
     {pair[0]: pair[1] for pair in _T2S_PAIRS.split() if len(pair) == 2}
 )
 
-_SITE_STEMS = r"(?:雲台書屋|云台书屋|云台书库|b111\.net|www\.b111\.net|b111)"
+_SITE_STEMS = (
+    r"(?:雲台書屋|云台书屋|云台书库|b111\.net|www\.b111\.net|b111|"
+    r"努努书坊|努努書坊|kanunu8\.com|www\.kanunu8\.com|kanunu8)"
+)
 _SITE_SUFFIX_RE = re.compile(
     rf"\s*(?:[_\-—–|｜>]\s*)?{_SITE_STEMS}\s*$", re.IGNORECASE
 )
@@ -162,6 +168,7 @@ _NEXT_LABELS = {
 
 _CONTENT_SELECTORS = (
     "#content",
+    "#neirong",
     "#chaptercontent",
     "#chapter-content",
     "#chapterContent",
@@ -191,6 +198,12 @@ _CONTENT_SELECTORS = (
 _HJWZW_CONTENT_SELECTORS = (
     'div[style*="text-indent"]',
     'div[style*="width: 750px"]',
+)
+_KANUNU_CONTENT_SELECTORS = (
+    "#neirong",
+    'td[width="820"][align="left"]',
+    "div#Article .text",
+    '.text[align="justify"]',
 )
 
 _TITLE_SELECTORS = (
@@ -349,6 +362,8 @@ class BookDirectory:
     chapters: list[ChapterRef] = field(default_factory=list)
     source_url: str = ""
     serial_status: str = ""
+    intro: str = ""
+    published_at: str = ""
 
 
 @dataclass
@@ -403,6 +418,11 @@ def _norm(text: str | None) -> str:
 
 def _label_key(text: str | None) -> str:
     return _norm(text).translate(_T2S_TABLE)
+
+
+def _compact_label_key(text: str | None) -> str:
+    """用于比较章节标题时忽略标题里多余的空格。"""
+    return re.sub(r"\s+", "", _label_key(text))
 
 
 _SERIAL_UNKNOWN_VALUES = {"unknown", "未知", "不详", "不詳", "未知状态", "未知狀態"}
@@ -638,6 +658,132 @@ def _clean_author(raw: str) -> str:
     return text
 
 
+def _kanunu_author_from_text(raw: str) -> str:
+    text = _norm(raw)
+    if not text:
+        return ""
+    match = re.search(r"作\s*者\s*[:：]\s*([^\s|｜/,，、;；]{1,30})", text)
+    if match:
+        return _clean_author(match.group(1))
+    text = re.sub(
+        r"(?:的)?(?:作品集|小说全集|小說全集|全集)\s*$", "", text
+    ).strip()
+    return _clean_author(text)
+
+
+def _extract_kanunu_metadata(soup: BeautifulSoup) -> dict[str, str]:
+    """解析努努书坊目录页的书名、作者、简介和发布时间。
+
+    站点同时存在新版 ``.catalog`` 布局、旧版表格布局和
+    ``/files/<分类>/<年月>/<id>.html`` 旧地址，字段散落在
+    ``td[height=30]``、``td.l15``、``td.p10-24`` 等位置，这里统一兜底。
+    """
+    title = ""
+    for selector in (
+        ".catalog h1",
+        ".book-content h1",
+        "h1",
+        "h2",
+    ):
+        for tag in soup.select(selector)[:3]:
+            raw = _plain_text(tag)
+            # 例如「现代奇门遁甲[完本、文字版]」，去掉书名末尾的版本说明。
+            raw = re.sub(
+                r"\s*[\[【（(][^\]】）)]*(?:完本|全本|完结|文字版)"
+                r"[^\]】）)]*[\]】）)]\s*$",
+                "",
+                raw,
+            ).strip()
+            title = _clean_book_title(raw)
+            if title:
+                break
+        if title:
+            break
+    if not title and soup.title:
+        title = _clean_book_title(
+            soup.title.get_text("", strip=True), from_title_tag=True
+        )
+
+    author = ""
+    for selector in (
+        ".catalog .author a[href]",
+        ".catalog .author",
+        ".catalog .info",
+        'td[height="30"][valign="middle"]',
+        "td.l15",
+        'td.p10-24 a[href*="/files/writer/"]',
+    ):
+        for tag in soup.select(selector)[:3]:
+            author = _kanunu_author_from_text(_plain_text(tag))
+            if author:
+                break
+        if author:
+            break
+    if not author:
+        author_scope = soup.select_one(".catalog") or soup.body
+        if author_scope is not None:
+            author = _kanunu_author_from_text(
+                author_scope.get_text(" ", strip=True)
+            )
+
+    published_at = ""
+    pattern = re.compile(
+        r"(?:发布时间|更新日期|发表时间|出版时间|发布日期)"
+        r"\s*[:：]\s*(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?"
+    )
+    for selector in (
+        ".catalog .info",
+        'td[height="30"][valign="middle"]',
+        "td.l15",
+        ".catalog",
+        "body",
+    ):
+        for tag in soup.select(selector)[:2]:
+            match = pattern.search(tag.get_text(" ", strip=True))
+            if match:
+                published_at = (
+                    f"{match.group(1)}-{int(match.group(2)):02d}-"
+                    f"{int(match.group(3)):02d}"
+                )
+                break
+        if published_at:
+            break
+
+    intro = ""
+    for selector in (
+        ".catalog .summary .intro",
+        ".catalog .intro",
+        "td.p10-24",
+        ".intro",
+    ):
+        for tag in soup.select(selector)[:3]:
+            if tag.find("a", href=True):
+                continue
+            text = tag.get_text("\n", strip=True)
+            text = re.sub(
+                r"^\s*(?:内容简介|作品简介|简介)\s*[:：]\s*", "", text
+            )
+            text = "\n".join(
+                line.strip() for line in text.splitlines() if line.strip()
+            )
+            if text:
+                intro = text
+                break
+        if intro:
+            break
+    if not intro:
+        meta = soup.select_one('meta[name="description"]')
+        if meta and meta.get("content"):
+            intro = _norm(str(meta.get("content")))
+
+    return {
+        "title": title,
+        "author": author,
+        "intro": intro,
+        "published_at": published_at,
+    }
+
+
 def _same_site(base_url: str, target_url: str) -> bool:
     def host_key(url: str) -> str:
         host = (urlsplit(url).hostname or "").lower().rstrip(".")
@@ -713,6 +859,8 @@ def _trim_duplicate_prefix(refs: list[ChapterRef]) -> list[ChapterRef]:
 def _extract_chapters(soup: BeautifulSoup, url: str) -> list[ChapterRef]:
     if site_key(url) == "hjwzw":
         return _extract_hjwzw_chapters(soup, url)
+    if site_key(url) == "kanunu":
+        return _extract_kanunu_chapters(soup, url)
     scope = book_scope(url)
     if not scope:
         # /book/9337.html 详情页可能带有最新一章链接，但它不是完整目录。
@@ -729,6 +877,125 @@ def _extract_chapters(soup: BeautifulSoup, url: str) -> list[ChapterRef]:
         ref.index = len(ordered) + 1
         ordered.append(ref)
     return ordered
+
+
+_KANUNU_IGNORED_VOLUME_TITLES = {
+    "正文",
+    "正文内容",
+    "目录",
+    "章节目录",
+    "章节列表",
+    "全部章节",
+    "最新章节",
+}
+
+
+def _kanunu_volume_title(node: Tag) -> str:
+    for selector in ("h1", "h2", "h3", "h4", "h5", "h6", ".title"):
+        for tag in node.select(selector)[:2]:
+            text = _plain_text(tag)
+            if text:
+                return text
+    return _plain_text(node)
+
+
+def _kanunu_chapter_from_anchor(
+    anchor: Tag,
+    base_url: str,
+    *,
+    required_book_key: str | None,
+) -> tuple[str, str] | None:
+    target = clean_href(base_url, str(anchor.get("href")))
+    if not target or not _same_site(base_url, target):
+        return None
+    if site_key(target) != "kanunu":
+        return None
+    if required_book_key is not None and kanunu_book_key(target) != required_book_key:
+        return None
+    if not is_kanunu_chapter_url(target):
+        return None
+    title = _anchor_title(anchor)
+    if not title or _is_nav_title(title):
+        return None
+    return title, strip_fragment(target)
+
+
+def _extract_kanunu_flat_chapters(
+    root: Tag | BeautifulSoup, url: str, book_key: str
+) -> list[ChapterRef]:
+    raw: list[ChapterRef] = []
+    seen: set[str] = set()
+    for anchor in root.find_all("a", href=True):
+        found = _kanunu_chapter_from_anchor(
+            anchor, url, required_book_key=book_key
+        )
+        if found is None:
+            continue
+        title, target = found
+        if target in seen:
+            continue
+        seen.add(target)
+        raw.append(ChapterRef(index=0, title=title, url=target))
+    raw = _trim_duplicate_prefix(raw)
+    for index, ref in enumerate(raw, start=1):
+        ref.index = index
+    return raw
+
+
+def _extract_kanunu_chapters(soup: BeautifulSoup, url: str) -> list[ChapterRef]:
+    """解析努努书坊目录页的卷和章节链接。
+
+    新版页面用 ``.mulu-title`` 标卷名、紧跟的 ``.mulu-list`` 列章节，多卷
+    书的目录由多组这样的兄弟节点组成；旧版页面直接在表格单元格里列章节。
+    「正文」这类单卷占位标题不生成卷条目。合集页面里跨到同站另一本书的
+    章节也保留，因为它们在当前目录页里就是这本书的可见目录。
+    """
+    book_key = kanunu_book_key(url)
+    if not book_key:
+        return []
+    catalog = soup.select_one(".catalog") or soup.body or soup
+    group_nodes = catalog.select(".mulu-title, .mulu-list")
+    if not any("mulu-list" in (node.get("class") or []) for node in group_nodes):
+        return _extract_kanunu_flat_chapters(catalog, url, book_key)
+
+    raw: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    current_volume = ""
+    volume_added = False
+    for node in group_nodes:
+        classes = node.get("class") or []
+        if "mulu-title" in classes:
+            title = _kanunu_volume_title(node)
+            if not title or _label_key(title) in _KANUNU_IGNORED_VOLUME_TITLES:
+                current_volume = ""
+            else:
+                current_volume = title
+            volume_added = False
+            continue
+        entries: list[tuple[str, str]] = []
+        for anchor in node.find_all("a", href=True):
+            found = _kanunu_chapter_from_anchor(
+                anchor, url, required_book_key=None
+            )
+            if found is None:
+                continue
+            title, target = found
+            if target in seen:
+                continue
+            seen.add(target)
+            entries.append((title, target))
+        if not entries:
+            continue
+        if current_volume and not volume_added:
+            raw.append(("volume", current_volume, ""))
+            volume_added = True
+        for title, target in entries:
+            raw.append(("chapter", title, target))
+
+    return [
+        ChapterRef(index=index, title=title, url=target, kind=kind)
+        for index, (kind, title, target) in enumerate(raw, start=1)
+    ]
 
 
 def _extract_hjwzw_chapters(soup: BeautifulSoup, url: str) -> list[ChapterRef]:
@@ -1410,6 +1677,14 @@ def parse_book_directory(html: str, url: str, *, source_url: str | None = None) 
     soup = _make_soup(html)
     title = extract_book_title(soup)
     author = extract_author(soup)
+    intro = ""
+    published_at = ""
+    if site_key(url) == "kanunu":
+        metadata = _extract_kanunu_metadata(soup)
+        title = metadata["title"] or title
+        author = metadata["author"] or author
+        intro = metadata["intro"]
+        published_at = metadata["published_at"]
     chapters = _extract_chapters(soup, url)
     return BookDirectory(
         title=title,
@@ -1418,6 +1693,8 @@ def parse_book_directory(html: str, url: str, *, source_url: str | None = None) 
         chapters=chapters,
         source_url=source_url or strip_fragment(url),
         serial_status=extract_serial_status(html),
+        intro=intro,
+        published_at=published_at,
     )
 
 
@@ -1532,9 +1809,11 @@ def _is_content_noise(line: str) -> bool:
     for token in _NOISE_CONTAINS:
         if token in key:
             return True
+    compact_nav = re.sub(r"[\s|｜·•\-—]+", "", key)
     if re.fullmatch(
-        r"(?:上一章|下一章|上一页|下一页|目录|返回目录|加入书签|推荐本书|章节报错|点此举报|上一节|下一节){2,}",
-        key,
+        r"(?:上一章|下一章|上一页|下一页|目录|回目录|返回目录|返回书目|"
+        r"加入书签|推荐本书|章节报错|点此举报|上一节|下一节|返回书页){2,}",
+        compact_nav,
     ):
         return True
     if re.fullmatch(r"(?:https?://|www\.)\S+", key, flags=re.IGNORECASE):
@@ -1575,6 +1854,19 @@ def _extract_content(soup: BeautifulSoup, url: str = "") -> str:
                     best_hjwzw = text
             if best_hjwzw:
                 return best_hjwzw
+    if site_key(url) == "kanunu":
+        for selector in _KANUNU_CONTENT_SELECTORS:
+            for tag in soup.select(selector)[:3]:
+                cleaned = BeautifulSoup(str(tag), "html.parser")
+                for noise in cleaned.select(
+                    "script, style, iframe, ins, .adsbygoogle, "
+                    ".adsbygoogle-noablate, .google-auto-placed, "
+                    ".adstrip, .ad-insert"
+                ):
+                    noise.decompose()
+                text = _clean_content_text(_element_text(cleaned))
+                if text:
+                    return text
     for selector in _CONTENT_SELECTORS:
         tags = soup.select(selector)
         best = ""
@@ -1609,6 +1901,66 @@ def _extract_content(soup: BeautifulSoup, url: str = "") -> str:
     return _clean_content_text(_element_text(candidates[0][1]))
 
 
+def _extract_kanunu_chapter_title(
+    soup: BeautifulSoup, book_title: str, fallback_title: str = ""
+) -> str:
+    """从努努书坊正文页提取章节名。
+
+    新版页面 h1 形如「书名 第X部 卷名 章节名 作者: xxx」，目录里已经
+    有干净的章节名时，优先采用目录标题，避免把卷名和作者拼进章节标题。
+    """
+    candidates: list[str] = []
+    for selector in (
+        ".book-content h1",
+        ".book-content h2",
+        "h1",
+        "h2",
+        ".title",
+    ):
+        for tag in soup.select(selector)[:3]:
+            text = _plain_text(tag)
+            text = re.sub(
+                r"\s*(?:作\s*者|author)\s*[:：].*$",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            ).strip()
+            if text:
+                candidates.append(text)
+    crumb = soup.select_one("div.crumb, .crumb")
+    if crumb is not None:
+        parts = [
+            part.strip()
+            for part in re.split(r"[>》»]+", _plain_text(crumb))
+            if part.strip()
+        ]
+        for part in reversed(parts):
+            if _is_nav_title(part):
+                continue
+            candidates.append(part)
+            break
+    if soup.title:
+        raw_title = soup.title.get_text("", strip=True)
+        raw_title = re.split(r"\s+by\s+", raw_title, maxsplit=1)[0].strip()
+        # 「第一天_西游日记_今何在 小说在线阅读」这类标题，章节名在最前面。
+        candidates.append(re.split(r"[_|｜]", raw_title, maxsplit=1)[0].strip())
+    # 目录里有一字章节名（例如「病」「序」），通用清洗会把单字当成占位标题
+    # 丢掉；这里保留目录提供的原始标题，再用它从「卷名 + 章节名」里截取。
+    fallback = _clean_chapter_title(fallback_title, book_title) or _norm(
+        fallback_title
+    )
+    fallback_key = _compact_label_key(fallback)
+    for raw in candidates:
+        title = _clean_chapter_title(raw, book_title)
+        if title:
+            if fallback and _compact_label_key(title).endswith(fallback_key):
+                return fallback
+            return title
+    if fallback:
+        return fallback
+    return ""
+
+
 def _is_next_label(text: str) -> bool:
     key = _label_key(text)
     compact = re.sub(r"[\s>＞»→➔➜➤›》〉\)）\]】]+", "", key)
@@ -1624,6 +1976,22 @@ def _has_next_navigation(soup: BeautifulSoup) -> bool:
 
 
 def _extract_next_url(soup: BeautifulSoup, url: str) -> str | None:
+    if site_key(url) == "kanunu":
+        for selector in (
+            "div.book-nav div.next a[href]",
+            ".book-nav .next a[href]",
+            ".book-nav a[rel='next'][href]",
+        ):
+            for anchor in soup.select(selector)[:3]:
+                target = clean_href(url, str(anchor.get("href")))
+                if (
+                    target
+                    and _same_site(url, target)
+                    and is_chapter_like_url(target)
+                    and _same_book(url, target)
+                    and strip_fragment(target) != strip_fragment(url)
+                ):
+                    return target
     for anchor in soup.find_all("a", href=True):
         if not _is_next_label(_anchor_title(anchor)):
             continue
@@ -1649,6 +2017,11 @@ def _same_book(first_url: str, second_url: str) -> bool:
     if site_key(first_url) == "hjwzw" or site_key(second_url) == "hjwzw":
         first_id = hjwzw_book_id(first_url)
         return bool(first_id) and first_id == hjwzw_book_id(second_url)
+    if site_key(first_url) == "kanunu" or site_key(second_url) == "kanunu":
+        if site_key(first_url) != site_key(second_url):
+            return False
+        first_key = kanunu_book_key(first_url)
+        return bool(first_key) and first_key == kanunu_book_key(second_url)
     first_scope = book_scope(first_url)
     return bool(first_scope) and first_scope == book_scope(second_url)
 
@@ -1662,19 +2035,25 @@ def parse_chapter(
 ) -> ChapterPage:
     soup = _make_soup(html)
     is_hjwzw = site_key(url) == "hjwzw"
-    # 黄金屋中文网是服务端渲染页面，末章没有「下一章」链接，因此不要求出现下一章导航。
-    if not is_hjwzw and not _has_next_navigation(soup):
+    is_kanunu = site_key(url) == "kanunu"
+    # 黄金屋中文网、努努书坊是服务端渲染页面，末章没有「下一章」链接，
+    # 因此不要求出现下一章导航。
+    if not (is_hjwzw or is_kanunu) and not _has_next_navigation(soup):
         raise ChapterNotReadyError(
             "章节页面尚未加载完成：没有检测到「下一頁」/「下一章」导航。"
         )
-    title = _chapter_title_from_tag(soup, book_title)
+    title = (
+        _extract_kanunu_chapter_title(soup, book_title, fallback_title)
+        if is_kanunu
+        else _chapter_title_from_tag(soup, book_title)
+    )
     if not title:
         title = _clean_chapter_title(fallback_title, book_title) or _norm(fallback_title) or "未命名章节"
     content = _extract_content(soup, url)
     if not content:
         raise ParseError(
             "章节页面没有正文内容"
-            + ("" if is_hjwzw else "（已检测到「下一頁」导航）")
+            + ("" if is_hjwzw or is_kanunu else "（已检测到「下一頁」导航）")
             + "，已跳过。"
         )
 
@@ -1687,6 +2066,9 @@ def parse_chapter(
         duplicate_heads.add(f"{book_key} {title_key}")
         duplicate_heads.add(f"{title_key} {book_key}")
     while lines and _label_key(lines[0]) in duplicate_heads:
+        lines.pop(0)
+    compact_heads = {_compact_label_key(item) for item in duplicate_heads}
+    while lines and _compact_label_key(lines[0]) in compact_heads:
         lines.pop(0)
     content = "\n\n".join(lines).strip()
     if not content:
@@ -1730,6 +2112,27 @@ def find_reading_link(soup: BeautifulSoup, url: str) -> str | None:
         if best is None or score > best[0]:
             best = (score, target)
     return best[1] if best else None
+
+
+def _resolve_kanunu_directory(fetcher: Any, url: str) -> BookDirectory:
+    original_url = strip_fragment(url)
+    if not kanunu_book_key(original_url):
+        raise ParseError(
+            "没有找到这本书的章节目录。请确认链接指向努努书坊的作品页、目录页或正文页。"
+        )
+    directory_url = kanunu_directory_url(original_url)
+    result = fetcher.get(directory_url, referer=original_url)
+    final_url = strip_fragment(result.url)
+    if site_key(final_url) != "kanunu":
+        raise ParseError("章节目录跳转到了不支持的站点，无法继续解析。")
+    directory = parse_book_directory(result.text, final_url, source_url=original_url)
+    if not directory.chapters:
+        raise ParseError(
+            "没有找到这本书的章节目录。请确认链接指向努努书坊的作品页或目录页，并且页面包含章节列表。"
+        )
+    if not directory.title:
+        raise ParseError("未能识别书名，请确认链接指向正确的作品页面。")
+    return directory
 
 
 def _resolve_hjwzw_directory(fetcher: Any, url: str) -> BookDirectory:
@@ -1781,6 +2184,8 @@ def _b111_detail_link(soup: BeautifulSoup, base_url: str) -> str:
 def resolve_book_directory(fetcher: Any, url: str, *, max_hops: int = 4) -> BookDirectory:
     """从目录页、作品详情页或正文页出发，解析出有序章节目录。"""
     original_url = strip_fragment(url)
+    if site_key(original_url) == "kanunu":
+        return _resolve_kanunu_directory(fetcher, original_url)
     if site_key(original_url) == "hjwzw":
         return _resolve_hjwzw_directory(fetcher, original_url)
     current = original_url

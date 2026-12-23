@@ -182,6 +182,10 @@
       hint: "输入书名或作者搜索，点击搜索结果中的「下载」下载 TXT 并加入书库",
     },
   };
+  const URL_SITE_HINTS = {
+    b111: "支持作品详情页和章节目录页",
+    kanunu: "粘贴努努书坊的作品目录页链接，例如 https://www.kanunu8.com/book4/9332/index.html",
+  };
 
   function isSearchSite(site) {
     return Object.prototype.hasOwnProperty.call(SEARCH_SITES, site);
@@ -389,6 +393,8 @@
     bookInfoModal: $("#bookInfoModal"),
     bookInfoTitle: $("#bookInfoTitle"),
     bookInfoAuthor: $("#bookInfoAuthor"),
+    bookInfoPublishedAt: $("#bookInfoPublishedAt"),
+    bookInfoIntro: $("#bookInfoIntro"),
     bookInfoSource: $("#bookInfoSource"),
     bookInfoCrawledAt: $("#bookInfoCrawledAt"),
     bookInfoChapters: $("#bookInfoChapters"),
@@ -1932,9 +1938,16 @@
       $$("input,select,button", panel).forEach(el => el.disabled = value);
       if (!value) for (const item of $$("article", output)) item.updateSelection?.();
     }
-    const post = (action, data) => requestJson("/api/text/" + action, {
-      method: "POST", body: JSON.stringify(data)
-    });
+    const post = async (action, data) => {
+      const result = await requestJson("/api/text/" + action, {
+        method: "POST", body: JSON.stringify(data)
+      });
+      // An already running server may still return the entire list.
+      if (action === "find" && data.limit_preview) {
+        for (const book of result.results) book.samples = book.samples.slice(0, 100);
+      }
+      return result;
+    };
     form.onsubmit = async event => {
       event.preventDefault();
       if (panel.dataset.busy) return;
@@ -1942,6 +1955,7 @@
       data.book_ids = selected();
       if (!data.book_ids.length) { output.textContent = "请至少选择一本书。"; return; }
       const predict = tab === "predict";
+      if (!predict) data.limit_preview = data.limit_preview === "on";
       if (predict) {
         data.minimum = Number(data.minimum);
         data.maximum = Number(data.maximum);
@@ -1996,6 +2010,7 @@
               renderGroup(group);
             }
           }
+          let checked = predict ? null : new Uint8Array(row.samples.length).fill(1);
           function renderGroup(group) {
             const previous = rendered.get(group.length);
             if (!group.samples.length) {
@@ -2006,24 +2021,72 @@
             const details = document.createElement("details");
             details.open = previous?.open ?? (!predict || entry.isConnected || (groups.length === 1 && results.length === 1));
             const label = predict ? group.length + " 字 · 共 " + group.count + " 条" :
-              "全部匹配 · " + group.samples.length + " 条";
-            details.innerHTML = "<summary>" + label + "</summary><ol>" +
-              group.samples.map(s => "<li>" + (predict ? "" : '<input type="checkbox" checked aria-label="替换此处"> ') + "<small>" + escapeHtml(s.title || "正文") +
+              (group.count > group.samples.length ? "仅显示前 " : "全部匹配 · ") + group.samples.length + " 条";
+            details.innerHTML = "<summary>" + label + "</summary><ol></ol>";
+            const list = $("ol", details);
+            function renderItem(s, index) {
+              const item = document.createElement("li");
+              item.innerHTML = (predict ? "" : '<input type="checkbox" aria-label="替换此处"> ') + "<small>" + escapeHtml(s.title || "正文") +
                 (predict ? " · " + s.length + " 字" : "") + "</small>" +
                 escapeHtml(s.before) + "<mark>" + escapeHtml(s.text) + "</mark>" +
-                escapeHtml(s.after) + (predict ? "" : " → " + escapeHtml(s.value || "（删除）")) +
-                "</li>").join("") + "</ol>";
-            $$("li", details).forEach((item, index) => {
-              const sample = group.samples[index];
+                escapeHtml(s.after) + (predict ? "" : " → " + escapeHtml(s.value || "（删除）"));
+              if (!predict) {
+                const box = $("input", item);
+                box.dataset.index = index;
+                box.checked = !!checked[index];
+              }
               const link = document.createElement("button");
               link.type = "button";
               link.className = "prediction-link";
               link.title = "打开并编辑所属章节正文";
-              link.setAttribute("aria-label", link.title + " · " + (sample.title || "正文"));
+              link.setAttribute("aria-label", link.title + " · " + (s.title || "正文"));
               link.textContent = "🔗";
-              link.onclick = () => openMatchChapter(row, sample, post, data, predict ? updateChapter : refreshMatches);
+              link.onclick = () => openMatchChapter(row, s, post, data, predict ? updateChapter : refreshMatches);
               $("small", item).append(link);
-            });
+              return item;
+            }
+            if (predict) group.samples.forEach((s, i) => list.append(renderItem(s, i)));
+            else {
+              const total = group.samples.length;
+              const windowSize = 500;
+              const batchSize = 100;
+              const lastStart = Math.max(0, total - windowSize);
+              let firstMatch = 0;
+              function fillWindow(start) {
+                const end = Math.min(start + windowSize, total);
+                while (list.children.length && firstMatch < start) {
+                  list.firstElementChild.remove();
+                  firstMatch++;
+                }
+                while (firstMatch + list.children.length > end) list.lastElementChild.remove();
+                while (firstMatch > start) {
+                  firstMatch--;
+                  list.prepend(renderItem(group.samples[firstMatch], firstMatch));
+                }
+                for (let i = firstMatch + list.children.length; i < end; i++) {
+                  list.append(renderItem(group.samples[i], i));
+                }
+                list.start = firstMatch + 1;
+                if (lastStart) $("summary", details).textContent =
+                  "滚动浏览 · 第 " + (start + 1) + "～" + end + " 条 / 共 " + total + " 条";
+              }
+              fillWindow(firstMatch);
+              if (lastStart) {
+                list.className = "match-window";
+                list.onscroll = () => {
+                  if (panel.dataset.busy || !list.clientHeight) return;
+                  const down = list.scrollHeight - list.clientHeight - list.scrollTop < 200;
+                  if (!down && list.scrollTop > 200) return;
+                  const next = Math.min(lastStart, Math.max(0, firstMatch + (down ? batchSize : -batchSize)));
+                  if (next === firstMatch) return;
+                  // Anchor a retained row so wrapped lines don't cause scroll jumps.
+                  const anchor = list.children[down ? batchSize : windowSize - batchSize - 1];
+                  const top = anchor.getBoundingClientRect().top;
+                  fillWindow(next);
+                  list.scrollTop += anchor.getBoundingClientRect().top - top;
+                };
+              }
+            }
             if (previous) previous.replaceWith(details);
             else {
               const next = groups.find(g => g.length > group.length && rendered.has(g.length));
@@ -2036,36 +2099,44 @@
           if (predict || !row.count) continue;
           const button = document.createElement("button");
           button.className = "btn btn-secondary btn-sm";
-          let matches = $$("li input", entry);
+          const replaceAll = document.createElement("button");
+          replaceAll.className = "btn btn-secondary btn-sm";
+          replaceAll.textContent = "替换全部匹配";
           const toggle = document.createElement("label");
-          toggle.innerHTML = '<input type="checkbox" checked> 全选';
+          toggle.innerHTML = '<input type="checkbox" checked> ' + (data.limit_preview ? "全选预览项" : "全选本书匹配");
           const master = $("input", toggle);
-          let selected = matches.length;
+          let selected = checked.length;
           function showSelection() {
-            master.disabled = !matches.length;
-            master.checked = selected > 0 && selected === matches.length;
+            master.disabled = !checked.length;
+            master.checked = selected > 0 && selected === checked.length;
             master.indeterminate = selected > 0 && !master.checked;
             button.textContent = "替换已选 " + selected + " 处";
             button.disabled = !selected || !row.changed;
+            replaceAll.hidden = !data.limit_preview;
+            replaceAll.disabled = !row.count || !row.changed;
             $(".tool-heading strong", entry).textContent = row.name + " · 共 " + row.count + " 处匹配";
           }
           entry.onchange = event => {
             if (event.target === master) {
-              matches.forEach(box => box.checked = master.checked);
-              selected = master.checked ? matches.length : 0;
-            } else selected += event.target.checked ? 1 : -1;
+              checked.fill(Number(master.checked));
+              $$("li input", entry).forEach(box => box.checked = master.checked);
+              selected = master.checked ? checked.length : 0;
+            } else {
+              checked[event.target.dataset.index] = Number(event.target.checked);
+              selected += event.target.checked ? 1 : -1;
+            }
             showSelection();
           };
           entry.updateSelection = showSelection;
           showSelection();
-          $(".tool-heading", entry).append(toggle, button);
+          $(".tool-heading", entry).append(toggle, button, replaceAll);
           const status = document.createElement("p");
           entry.append(status);
           async function refreshMatches(chapter) {
             const excluded = new Set();
             let reviewChapter = false;
-            matches.forEach((box, i) => {
-              if (box.checked) return;
+            checked.forEach((chosen, i) => {
+              if (chosen) return;
               const hit = row.samples[i];
               excluded.add(hit.revision + ":" + hit.offset);
               if (hit.chapter === chapter) reviewChapter = true;
@@ -2076,16 +2147,15 @@
               // The replacement revision covers the entire book, including unmatched chapters.
               const {results} = await post("find", {...data, book_ids: [row.book_id]});
               Object.assign(row, results[0]);
-              renderGroup(row);
-              matches = $$("li input", entry);
+              checked = new Uint8Array(row.samples.length);
               selected = 0;
-              matches.forEach((box, i) => {
-                const hit = row.samples[i];
-                box.checked = !(reviewChapter && hit.chapter === chapter) &&
+              row.samples.forEach((hit, i) => {
+                checked[i] = !(reviewChapter && hit.chapter === chapter) &&
                   !excluded.has(hit.revision + ":" + hit.offset);
-                if (box.checked) selected++;
+                if (checked[i]) selected++;
               });
-              status.textContent = !matches.length ? "本书已无匹配。" :
+              renderGroup(row);
+              status.textContent = !checked.length ? "本书已无匹配。" :
                 reviewChapter ? "修改前本章有未勾选项，请重新勾选本章需要替换的内容。" : "";
             } catch (error) {
               delete entry.updateSelection;
@@ -2094,18 +2164,23 @@
               busy(false);
             }
           }
-          button.onclick = async () => {
-            const indices = matches.flatMap((box, i) => box.checked ? [i] : []);
-            if (!indices.length) return;
-            const chapters = new Set(indices.map(i => row.samples[i].chapter));
-            if (!window.confirm("确认修改《" + row.name + "》的 " + chapters.size + " 章正文？已选 " +
-              indices.length + " 处，替换为 " + (data.replacement || "（删除）") +
+          button.onclick = () => applyReplacement(false);
+          replaceAll.onclick = () => applyReplacement(true);
+          async function applyReplacement(all) {
+            const indices = all ? undefined : [];
+            if (!all) checked.forEach((chosen, i) => { if (chosen) indices.push(i); });
+            if (!all && !indices.length) return;
+            const scope = all
+              ? "全书全部 " + row.count + " 处匹配（包括未显示和未勾选的项目）"
+              : "已勾选的 " + indices.length + " 处匹配（涉及 " +
+                new Set(indices.map(i => row.samples[i].chapter)).size + " 章）";
+            if (!window.confirm("确认修改《" + row.name + "》" + scope + "？替换为 " + (data.replacement || "（删除）") +
               "。将先备份，旧译文将失效。")) return;
             busy(true);
             status.textContent = "正在备份并替换…";
             try {
               const res = await post("replace", {...data, book_ids: [row.book_id],
-                revision: row.revision, confirm: true, selected: indices});
+                revision: row.revision, confirm: true, selected: indices, replace_all: all});
               const info = res.results[0];
               if (!info.changed) {
                 status.textContent = "选中的匹配项无需修改。";
@@ -2122,7 +2197,7 @@
             } finally {
               busy(false);
             }
-          };
+          }
         }
       } catch (err) { output.textContent = err.message; }
       finally { busy(false); }
@@ -2600,6 +2675,8 @@
   function openBookInfoModal(book) {
     els.bookInfoTitle.textContent = `《${book.title || "未命名"}》`;
     els.bookInfoAuthor.textContent = book.author || "佚名";
+    els.bookInfoPublishedAt.textContent = book.published_at || "—";
+    els.bookInfoIntro.textContent = book.intro || "—";
     const sourceUrl = safeHttpUrl(book.source_url || book.directory_url || "");
     const sourceText = book.source_url || book.directory_url || "";
     if (book.is_local_upload) {
@@ -3080,7 +3157,8 @@
   }
 
   function setActiveSite(site, { focus = false } = {}) {
-    const nextSite = isSearchSite(site) || site === "b111" ? site : "b111";
+    const nextSite =
+      isSearchSite(site) || site === "b111" || site === "kanunu" ? site : "b111";
     state.activeSite = nextSite;
     $$(".site-option", els.sitePicker).forEach((button) => {
       const active = button.dataset.site === nextSite;
@@ -3091,8 +3169,10 @@
     const copy = searchSite ? SEARCH_SITES[nextSite] : null;
     els.urlPanel.hidden = searchSite;
     els.searchPanel.hidden = !searchSite;
-    els.quickLinks.hidden = searchSite;
-    els.urlHint.textContent = copy ? copy.hint : "支持作品详情页和章节目录页";
+    els.quickLinks.hidden = searchSite || nextSite !== "b111";
+    els.urlHint.textContent = copy
+      ? copy.hint
+      : URL_SITE_HINTS[nextSite] || "支持作品详情页和章节目录页";
     if (copy) els.bookSearchInput.placeholder = copy.placeholder;
     els.urlField.classList.remove("is-error");
     els.bookSearchField.classList.remove("is-error");

@@ -131,6 +131,7 @@ def search_book(book_id, rows, payload):
         selected = set(selected)
     changes = []
     samples = []
+    preview_limit = 100 if payload.get("limit_preview") is True else None
     count = 0
     deadline = time.monotonic() + 20
     try:
@@ -157,7 +158,7 @@ def search_book(book_id, rows, payload):
                     raise ApiError("替换后章节过大，请检查替换内容。", 400)
                 pieces.extend((text[pos:start], value))
                 pos = end
-                if selected is None:
+                if selected is None and (preview_limit is None or count <= preview_limit):
                     if revision is None:
                         revision = chapter_revision(row)
                     samples.append(dict(chapter=row["idx"], revision=revision, offset=start,
@@ -183,6 +184,12 @@ def run(service, action, payload):
         raise ApiError("请至少选择一本书。", 400)
     if action == "replace" and (len(ids) != 1 or payload.get("confirm") is not True):
         raise ApiError("请在查找后逐本确认替换。", 400)
+    if action == "replace" and payload.get("limit_preview") is True:
+        if "selected" not in payload and payload.get("replace_all") is not True:
+            raise ApiError("请勾选预览项或确认替换全部匹配。", 400)
+        if isinstance(payload.get("selected"), list) and any(
+                type(i) is int and i >= 100 for i in payload["selected"]):
+            raise ApiError("只能勾选预览范围内的匹配项。", 400)
     results = []
     for key in dict.fromkeys(ids):
         book = service.db.get_book(key)

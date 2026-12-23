@@ -53,6 +53,7 @@ class FetchBytes:
     content: bytes
     status_code: int
     content_type: str = ""
+    location: str = ""
 
 
 _COOKIE_CHALLENGE_SIZE_LIMIT = 20000
@@ -280,9 +281,13 @@ class Fetcher:
             self._local.http2_client = client
         return client
 
-    def _http2_get(self, url: str, headers: dict[str, str]):
+    def _http2_get(
+        self, url: str, headers: dict[str, str], *, follow_redirects: bool = True
+    ):
         try:
-            return self._http2_client().get(url, headers=headers)
+            return self._http2_client().get(
+                url, headers=headers, follow_redirects=follow_redirects
+            )
         except httpx.ProxyError as exc:
             raise requests.exceptions.ProxyError(str(exc)) from exc
         except httpx.ConnectError as exc:
@@ -338,19 +343,35 @@ class Fetcher:
         )
 
     def get_bytes(
-        self, url: str, *, referer: str | None = None, retries: int | None = None
+        self,
+        url: str,
+        *,
+        referer: str | None = None,
+        retries: int | None = None,
+        follow_redirects: bool = True,
     ) -> FetchBytes:
         """抓取二进制内容（例如爱下电子书的 TXT 压缩包），不按 HTML 解码。"""
-        response = self._get_response(url, referer=referer, retries=retries)
+        response = self._get_response(
+            url,
+            referer=referer,
+            retries=retries,
+            follow_redirects=follow_redirects,
+        )
         return FetchBytes(
             url=strip_fragment(str(response.url)),
             content=response.content,
             status_code=response.status_code,
             content_type=response.headers.get("Content-Type") or "",
+            location=response.headers.get("Location") or "",
         )
 
     def _get_response(
-        self, url: str, *, referer: str | None = None, retries: int | None = None
+        self,
+        url: str,
+        *,
+        referer: str | None = None,
+        retries: int | None = None,
+        follow_redirects: bool = True,
     ):
         url = strip_fragment(url)
         self._validate_url(url)
@@ -371,14 +392,18 @@ class Fetcher:
             response: requests.Response | None = None
             try:
                 if self._use_http2(current_url):
-                    response = self._http2_get(current_url, headers)
+                    response = self._http2_get(
+                        current_url,
+                        headers,
+                        follow_redirects=follow_redirects,
+                    )
                 else:
                     response = self._session().get(
                         current_url,
                         headers=headers,
                         proxies=proxies or {},
                         timeout=self.timeout,
-                        allow_redirects=True,
+                        allow_redirects=follow_redirects,
                     )
             except requests.exceptions.ProxyError as exc:
                 last_error = str(exc)

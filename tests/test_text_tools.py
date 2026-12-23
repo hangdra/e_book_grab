@@ -105,6 +105,29 @@ class TextToolsTests(unittest.TestCase):
         self.assertEqual(rows[0]["content"], "🌱春来。花落。")
         self.assertEqual(rows[1]["content"], second["content"])
 
+    def test_limited_preview_and_explicit_replace_all(self):
+        for key in self.ids:
+            first, second = self.service.db.get_all_chapters(key)
+            self.service.replace_chapter(key, first["idx"], content="甲！？" * 100)
+            self.service.replace_chapter(key, second["idx"], content="乙！？")
+        query = dict(book_ids=self.ids, mode="regex", pattern=r"[^\w\s]{2}",
+                     replacement="/1", limit_preview=True)
+        hits = self.service.text_tools("find", query)["results"]
+        for hit in hits:
+            self.assertEqual((hit["count"], len(hit["samples"]), hit["changed"]), (101, 100, 2))
+        for hit, all_matches in zip(hits, [False, True]):
+            key = hit["book_id"]
+            request = dict(query, book_ids=[key], revision=hit["revision"], confirm=True)
+            with self.assertRaises(ApiError):
+                self.service.text_tools("replace", request)
+            with self.assertRaises(ApiError):
+                self.service.text_tools("replace", dict(request, selected=[100]))
+            request.update(dict(replace_all=True) if all_matches else dict(selected=[99]))
+            self.service.text_tools("replace", request)
+            first, second = self.service.db.get_all_chapters(key)
+            self.assertEqual(first["content"].count("/1"), 100 if all_matches else 1)
+            self.assertEqual(second["content"], "乙/1" if all_matches else "乙！？")
+
     def test_multiline_and_selection(self):
         key = self.ids[0]
         chapter = self.service.db.get_all_chapters(key)[0]
@@ -149,7 +172,7 @@ class TextToolsTests(unittest.TestCase):
     def test_shared_local_catalog(self):
         import json
         from ebook_crawler.server import create_server
-        from ebook_crawler.local_books import catalog, open_book, source
+        from ebook_crawler.local_books import catalog, local_origins, open_book, source
         server = create_server(self.service, host="127.0.0.1", port=0)
         self.addCleanup(server.server_close)
         root = self.root / "synthesis"
@@ -161,6 +184,24 @@ class TextToolsTests(unittest.TestCase):
         (folder.parent / "books.json").write_text(json.dumps({"books": {
             "demo": {"dir": "demo", "name": "晨光"}, "alias": {"dir": "demo"}}}), "utf8")
         self.assertEqual(len(list(catalog(server))), 3)
+        from reader_app import bookid
+        original = source(server, "clean:" + self.ids[0])[1]
+        digest = bookid.parse_book_identity(original)["summary"]["book_md5"]
+        self.assertEqual(local_origins(server)[digest], ["本机清洗书库"])
+        server.library.publish("same", "另一个名字", original, "测试")
+        self.assertCountEqual(local_origins(server)[digest], ["本机清洗书库", "本机阅读库"])
+        from unittest.mock import patch
+        restarted = create_server(self.service, host="127.0.0.1", port=0)
+        self.addCleanup(restarted.server_close)
+        restarted.local_speech.directory = root
+        with patch.object(bookid, "parse_book", wraps=bookid.parse_book) as parse:
+            self.assertCountEqual(local_origins(restarted)[digest], ["本机清洗书库", "本机阅读库"])
+            parse.assert_not_called()
+            chapter = next(c for c in self.service.db.get_all_chapters(self.ids[0]) if c.get("content"))
+            self.service.db.save_chapter(self.ids[0], chapter["idx"], title=chapter["title"],
+                                         content="新正文。", word_count=4)
+            self.assertEqual(local_origins(restarted)[digest], ["本机阅读库"])
+            self.assertEqual(parse.call_count, 1)
         self.assertIn("天亮了", source(server, "tts:demo")[1])
         item = open_book(server, dict(id="tts:demo", target="reader"))
         self.assertIn("天亮了", open_book(server, dict(id="reader:" + item["id"], target="tts"))["text"])

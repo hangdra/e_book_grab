@@ -436,6 +436,7 @@ class IxdzsServiceTests(unittest.TestCase):
         self.assertEqual(book["total_chapters"], 3)
         self.assertEqual(book["crawled_chapters"], 3)
         self.assertIn("/read/9001/", self.fixture.state.requests)
+        self.assertIn("/down", self.fixture.state.requests)
         self.assertIn("/ixdzs_download/9001.zip", self.fixture.state.requests)
 
         chapters = self.get(f"/api/books/{book['id']}/chapters").json()

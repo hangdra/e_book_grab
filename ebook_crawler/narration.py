@@ -101,11 +101,12 @@ class Narration:
                 (key, self.profile, self.voice, len(data), remote_key))
 
     def render(self, key, text):
+        """Return True only when a request to the speech service was needed."""
         with self.lock:
             with self.db._connection() as con:
                 row = con.execute("SELECT byte_count FROM speech_assets WHERE asset=?", (key,)).fetchone()
             if row and self.ready(key, row[0]):
-                return
+                return False
             if not self.url or not self.voice:
                 raise ApiError("请在启动时配置 EBOOK_TTS_URL 和 EBOOK_TTS_VOICE。", 503)
             try:
@@ -124,6 +125,7 @@ class Narration:
                             if len(data) > MAX_BYTES:
                                 raise ApiError("单句音频过大。", 502)
                         self.publish(key, data, result.headers.get("x-tts-cache-key"))
+                        return True
             except requests.RequestException as exc:
                 raise ApiError("无法连接 Windows 合成服务，请检查网络后重试。", 502) from exc
 

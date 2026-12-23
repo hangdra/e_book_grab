@@ -5208,6 +5208,9 @@ class Library:
         endpoint = "/api/v1/reader/ebook-sync/" + summary["book_md5"]
         check = self._tts_get_json(base, endpoint)
         if check.get("exists") is True:
+            if check.get("needs_origin"):
+                self._tts_bytes(base, endpoint + "?" + urlencode({"name": book["name"]}),
+                                method="POST", payload=b"", timeout=30)
             return {"imported": False}
         if check.get("exists") is not False:
             raise ApiError(502, "远端未确认电子书是否存在")

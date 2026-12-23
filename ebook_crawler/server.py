@@ -5,6 +5,7 @@ import logging
 import mimetypes
 import secrets
 import re
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -42,6 +43,8 @@ class AdminServer(ThreadingHTTPServer):
         self.library = Shelf(service.data_dir / "reader")
         self.library.narration = self.narration
         self.local_speech = LocalSpeech(service.db)
+        self.origins_lock = threading.Lock()
+        self.origins_progress = None
         self.web_dir = Path(web_dir).resolve()
         self.lan_pages = False
         self.sync_id = secrets.token_hex(16)
@@ -226,6 +229,15 @@ class AdminHandler(BaseHTTPRequestHandler):
                     data = data[start:end+1]
                     status = 206
                 self._send_bytes(data, status=status, content_type="audio/wav", headers=headers)
+                return
+            if path == "/api/local-books/origins":
+                if not self._is_local_client():
+                    raise ApiError("仅限本机共享。", 403)
+                from .local_books import local_origins, origins_progress
+                mode = parse_qs(urlsplit(self.path).query).get("mode", [""])[0]
+                result = (origins_progress(self.server, mode == "poll")
+                          if mode in ("start", "poll") else local_origins(self.server))
+                self._send_json(200, result)
                 return
             if path == "/api/local-books":
                 if not self._is_local_client():

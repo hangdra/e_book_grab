@@ -61,11 +61,16 @@ def split_document(text):
     return parsed["volumes"], rows, text[cursor:]
 
 
-def replace_sentence(body, pos, old, new):
-    if (type(pos) is not int or pos < 0 or not isinstance(new, str)
-            or not new.strip() or len(new) > 8192 or len(new.splitlines()) != 1
-            or "\r" in new or "\n" in new):
-        raise ApiError(400, "一次只能修改一句非空正文，不能换行")
+def replace_sentence(body, pos, old, new, action="replace"):
+    if action not in ("replace", "before", "after", "delete", "chapter"):
+        raise ApiError(400, "未知的正文编辑操作")
+    if not isinstance(new, str) or (new != "" if action == "delete" else not new.strip()):
+        raise ApiError(400, "请填写正文，删除请使用删除本句")
+    new = new.replace("\r\n", "\n").replace("\r", "\n")
+    if action == "chapter":
+        return new
+    if type(pos) is not int or pos < 0:
+        raise ApiError(400, "句子位置无效")
     before = bookid.chapter_sentences({"text": body})
     if pos >= len(before) or before[pos] != old:
         raise ApiError(409, "原句已变更，请重新打开章节")
@@ -75,12 +80,11 @@ def replace_sentence(body, pos, old, new):
         if start < 0:
             raise ApiError(409, "句子定位失败，未修改正文")
         cursor = start + len(part)
-    new = new.strip()
-    updated = body[:start] + new + body[cursor:]
-    before[pos] = new
-    if bookid.chapter_sentences({"text": updated}) != before:
-        raise ApiError(400, "修改会合并或拆分句子，请检查句末标点和引号")
-    return updated
+    if action == "before":
+        cursor = start
+    elif action == "after":
+        start = cursor
+    return body[:start] + new + body[cursor:]
 
 
 class Shelf(Library):
@@ -229,7 +233,10 @@ class Shelf(Library):
                                 (key, chapter)).fetchone()
             if not target:
                 raise ApiError(404, "章节不存在")
-            body = replace_sentence(target[0], pos, data.get("old"), data.get("text"))
+            action = data.get("action", "replace")
+            if action == "chapter":
+                pos = 0
+            body = replace_sentence(target[0], pos, data.get("old"), data.get("text"), action)
             if body == target[0]:
                 return {"revision": row["revision"], "body": body}
             db.execute("UPDATE sections SET body=? WHERE book=? AND seq=?", (body, key, chapter))
@@ -243,7 +250,8 @@ class Shelf(Library):
             db.execute("UPDATE editions SET revision=?,signature=? WHERE id=?",
                        (revision, signature(path), key))
             db.execute("INSERT INTO corrections VALUES(?,?,?,?,?,?,CURRENT_TIMESTAMP)",
-                       (key, revision, chapter, pos, data["old"], data["text"].strip()))
+                       (key, revision, chapter, pos,
+                        target[0] if action == "chapter" else data["old"], data["text"]))
             origin = book.get("work_id") or portable.work_id(portable.revision(self, book))
             self._content_cache.pop(key, None)
             self._save_book_fields(key, book_path=self.store_path(path), content={}, work_id=origin,
@@ -311,7 +319,6 @@ def sentence_audio(shelf, narration, key, data):
         parts = audio_sentences(section[0]) if section else []
         if pos >= len(parts):
             raise ApiError(404, "句子不存在")
-        text = parts[pos]
     speaker = copy(narration)
     speaker.voice = voice.strip()
     speed = data.get("speed", 1.0)
@@ -324,14 +331,22 @@ def sentence_audio(shelf, narration, key, data):
             break
     if data.get("offline"):
         speaker.url = ""
-    asset = speaker.key(text)
-    clip = shelf.clips.find(asset, key)
-    if clip:
-        return clip
-    try:
-        speaker.render(asset, text)
-    except SpeechError as exc:
-        raise ApiError(exc.status_code, exc.message) from exc
-    with shelf.connection() as db:
-        db.execute("INSERT OR IGNORE INTO shelf_speech VALUES(?,?)", (key,asset))
-    return {"key": asset}
+    # Scan cached sentences together, but keep each request to at most one TTS call.
+    batch = data.get("prefetch") is True
+    requested = False
+    for index in range(pos, min(len(parts), pos + 64)):
+        text = parts[index]
+        asset = speaker.key(text)
+        clip = shelf.clips.find(asset, key)
+        if not clip:
+            try:
+                requested = speaker.render(asset, text)
+            except SpeechError as exc:
+                raise ApiError(exc.status_code, exc.message) from exc
+            with shelf.connection() as db:
+                db.execute("INSERT OR IGNORE INTO shelf_speech VALUES(?,?)", (key,asset))
+        if not batch:
+            return clip or {"key": asset}
+        if requested:
+            break
+    return {"next": index + 1, "total": len(parts), "requested": int(requested)}

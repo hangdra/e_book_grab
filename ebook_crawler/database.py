@@ -45,6 +45,8 @@ _BOOK_FIELDS = {
     "directory_url",
     "title",
     "author",
+    "intro",
+    "published_at",
     "status",
     "total_chapters",
     "crawled_chapters",
@@ -303,6 +305,8 @@ class Database:
                     directory_url TEXT NOT NULL UNIQUE,
                     title TEXT NOT NULL,
                     author TEXT NOT NULL DEFAULT '',
+                    intro TEXT NOT NULL DEFAULT '',
+                    published_at TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL,
                     total_chapters INTEGER NOT NULL DEFAULT 0,
                     crawled_chapters INTEGER NOT NULL DEFAULT 0,
@@ -483,6 +487,15 @@ class Database:
             if "serial_status" not in book_columns:
                 connection.execute(
                     "ALTER TABLE books ADD COLUMN serial_status TEXT NOT NULL DEFAULT 'unknown'"
+                )
+            # 作品简介和站点显示的发布时间（例如努努书坊目录页的「内容简介」「发布时间」）。
+            if "intro" not in book_columns:
+                connection.execute(
+                    "ALTER TABLE books ADD COLUMN intro TEXT NOT NULL DEFAULT ''"
+                )
+            if "published_at" not in book_columns:
+                connection.execute(
+                    "ALTER TABLE books ADD COLUMN published_at TEXT NOT NULL DEFAULT ''"
                 )
             task_columns = {
                 row["name"]
@@ -868,6 +881,19 @@ class Database:
             row = connection.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
         return dict(row) if row else None
 
+    def original_revisions(self) -> dict[str, list]:
+        """只读取版本信息，不加载章节正文。章节修改时间精确到微秒。"""
+        with self._connection() as connection:
+            rows = connection.execute("""
+                SELECT b.id, b.updated_at, b.crawled_chapters, b.word_count,
+                       COUNT(c.id), MAX(c.title_updated_at), MAX(c.content_updated_at),
+                       (SELECT MAX(v.title_updated_at) FROM volumes v WHERE v.book_id=b.id)
+                  FROM books b JOIN chapters c ON c.book_id=b.id
+                 WHERE b.crawled_chapters > 0
+                 GROUP BY b.id
+            """).fetchall()
+        return {row[0]: list(row[1:]) for row in rows}
+
     def list_books(self) -> list[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute(
@@ -1012,6 +1038,8 @@ class Database:
         original_file: str | None = None,
         chapters: list[dict[str, Any]],
         serial_status: str = "unknown",
+        intro: str = "",
+        published_at: str = "",
         complete_snapshot: bool = False,
     ) -> dict[str, Any]:
         now = now_utc()
@@ -1019,13 +1047,13 @@ class Database:
             connection.execute(
                 """
                 INSERT INTO books (
-                    id, source_url, directory_url, title, author, status,
+                    id, source_url, directory_url, title, author, intro, published_at, status,
                     total_chapters, crawled_chapters, word_count,
                     original_file, simplified_file, simplified_status,
                     simplified_error, simplified_progress, serial_status, error,
                     created_at, updated_at, completed_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, 'none', NULL, 0, ?, NULL, ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, 'none', NULL, 0, ?, NULL, ?, ?, NULL)
                 """,
                 (
                     book_id,
@@ -1033,6 +1061,8 @@ class Database:
                     directory_url,
                     title,
                     author,
+                    intro or "",
+                    published_at or "",
                     status,
                     sum(
                         1

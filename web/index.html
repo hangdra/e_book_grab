@@ -250,7 +250,7 @@
           <p class="hero-kicker"><span class="kicker-dot"></span>新建采集</p>
           <h2 id="heroTitle">把想读的书，整本搬回本地。</h2>
           <p class="hero-desc">
-            选择站点后开始采集：云台书屋支持链接、排行榜和分类阅读；黄金屋中文网和爱下电子书支持按书名搜索，在结果中点击「下载」即可加入爬取。
+            选择站点后开始采集：云台书屋支持链接、排行榜和分类阅读；黄金屋中文网和爱下电子书支持按书名搜索，在结果中点击「下载」即可加入爬取；努努书坊粘贴作品目录页链接即可整本采集。
           </p>
           <form class="crawl-form" id="crawlForm" autocomplete="off">
             <div class="site-picker" id="sitePicker" role="group" aria-label="选择爬取站点">
@@ -266,6 +266,10 @@
               <button type="button" class="site-option" data-site="ixdzs" aria-pressed="false">
                 <span class="site-option-name">爱下电子书</span>
                 <span class="site-option-host">ixdzs8.com</span>
+              </button>
+              <button type="button" class="site-option" data-site="kanunu" aria-pressed="false">
+                <span class="site-option-name">努努书坊</span>
+                <span class="site-option-host">kanunu8.com</span>
               </button>
             </div>
             <div id="urlPanel">
@@ -865,8 +869,9 @@
               <label>查找内容<input name="pattern" placeholder="『色』" required></label>
               <label>替换为<input name="replacement" placeholder="留空即删除匹配内容"></label>
               <button class="btn btn-primary" type="submit">查找</button>
+              <label class="preview-limit"><input type="checkbox" name="limit_preview">每本书只显示前 100 条</label>
             </form>
-            <div class="settings-panel-desc">正则模式下 ^ 和 $ 匹配每行首尾。全部匹配默认勾选，可取消单项。点击 🔗 可定位并编辑所属章节正文。去掉单字外的引号并保留原字，选正则，查找 <code>『([^\r\n])』</code>，替换为 <code>\1</code>。</div>
+            <div class="settings-panel-desc">预览项默认勾选，可取消单项。「替换已选」只修改勾选项。点击 🔗 可定位并编辑所属章节正文。正则模式下 ^ 和 $ 匹配每行首尾。去掉单字外的引号并保留原字，查找 <code>『([^\r\n])』</code>，替换为 <code>\1</code>。</div>
             <div class="tool-output" aria-live="polite"></div>
           </section>
           <section class="settings-panel" data-settings-panel="translation" aria-label="默认翻译设置">
@@ -1284,6 +1289,14 @@
         <div class="book-info-row">
           <dt>作者</dt>
           <dd id="bookInfoAuthor">—</dd>
+        </div>
+        <div class="book-info-row">
+          <dt>发布时间</dt>
+          <dd id="bookInfoPublishedAt">—</dd>
+        </div>
+        <div class="book-info-row">
+          <dt>内容简介</dt>
+          <dd id="bookInfoIntro" class="book-info-intro">—</dd>
         </div>
         <div class="book-info-row">
           <dt>来源</dt>

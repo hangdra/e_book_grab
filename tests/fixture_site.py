@@ -521,6 +521,118 @@ def render_hjwzw_detail(book: FixtureBook) -> str:
 <div>【作    者】<a href="/List/{book.author}">{book.author}</a></div>
 <a href="/Book/Chapter/{book.id}" title="小說名:{book.title} 作者:{book.author} TXT下載 手打">【目錄】</a>
 <div>最新章節：<a href="/Book/Read/{book.id},{latest.id}">{latest.title}</a></div>
+    </body>
+</html>
+"""
+
+
+def render_kanunu_directory(book: FixtureBook) -> str:
+    links = "".join(
+        f'<a href="{chapter.id}.html">{chapter.title}</a>'
+        for chapter in book.chapters
+    )
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk" />
+<title>{book.title} - {book.author} - 努努书坊</title>
+</head>
+<body>
+<div class="catalog">
+  <h1>{book.title}</h1>
+  <div class="info">作者：{book.author} 发布时间：2013-01-19</div>
+  <div class="summary">
+    <b>内容简介：</b>
+    <div class="intro"><p>這是一本用於測試努努書坊目錄解析的書。</p></div>
+  </div>
+  <div class="mulu-list">{links}</div>
+</div>
+</body>
+</html>
+"""
+
+
+def render_kanunu_chapter(book: FixtureBook, chapter_id: str) -> str:
+    index, chapter = chapter_by_id(book, chapter_id)
+    if index + 1 < len(book.chapters):
+        next_href = f"{book.chapters[index + 1].id}.html"
+        next_nav = f'<div class="next"><a href="{next_href}">下一页</a></div>'
+    else:
+        next_nav = ""
+    previous_nav = (
+        f'<div class="prev"><a href="{book.chapters[index - 1].id}.html">上一页</a></div>'
+        if index > 0
+        else ""
+    )
+    paragraphs = "".join(
+        f"<p>&nbsp;&nbsp;&nbsp;&nbsp;{paragraph}</p>" for paragraph in chapter.paragraphs
+    )
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk" />
+<title>{book.title} {chapter.title}_努努书坊</title>
+</head>
+<body>
+<div class="crumb"><a href="/">努努书坊</a>&nbsp;&gt;&nbsp;<a href="/book4/{book.id}/">{book.title}</a>&nbsp;&gt;&nbsp;{chapter.title}</div>
+<div class="book-content">
+  <h1>{book.title} {chapter.title}</h1>
+  <div id="neirong">
+    {paragraphs}
+    <ins class="adsbygoogle">廣告</ins>
+  </div>
+</div>
+<div class="book-nav">{previous_nav}{next_nav}</div>
+</body>
+</html>
+"""
+
+
+KANUNU_VOLUME_BOOK = FixtureBook(
+    id="11009",
+    cat="2",
+    title="聽雪樓(全集)",
+    author="滄月",
+    chapters=(
+        FixtureChapter("198281", "第一節", ("卷一第一章正文。",)),
+        FixtureChapter("198282", "第二節", ("卷一第二章正文。",)),
+        FixtureChapter("198287", "第一章 夢幻空花", ("卷二第一章正文。",)),
+        FixtureChapter("198288", "第二章 星墮往世", ("卷二第二章正文。",)),
+    ),
+)
+
+
+KANUNU_VOLUME_GROUPS = (
+    ("第一部 血薇", ("198281", "198282")),
+    ("第二部 護花鈴（拜月教之戰）", ("198287", "198288")),
+)
+
+
+def render_kanunu_volume_directory(book: FixtureBook) -> str:
+    sections = []
+    for volume_title, chapter_ids in KANUNU_VOLUME_GROUPS:
+        links = "".join(
+            f'<li><a href="{chapter_id}.html">'
+            f"{chapter_by_id(book, chapter_id)[1].title}</a></li>"
+            for chapter_id in chapter_ids
+        )
+        sections.append(
+            f'<div class="mulu-title"><h2>{volume_title}</h2></div>'
+            f'<div class="mulu-list"><ul>{links}</ul></div>'
+        )
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk" />
+<title>{book.title} - {book.author} - 努努书坊</title>
+</head>
+<body>
+<div class="catalog">
+  <h1>{book.title}</h1>
+  <div class="info">作者：{book.author}</div>
+  <div class="summary"><div class="intro"><p>測試多卷目錄。</p></div></div>
+  {''.join(sections)}
+</div>
 </body>
 </html>
 """
@@ -815,6 +927,18 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(payload)
                 return
+        if path == "/down":
+            query = parse_qs(urlsplit(self.path).query)
+            book_id = (query.get("id") or [""])[0]
+            if IXDZS_BOOKS.get(book_id) and (query.get("type") or [""])[0] == "zip":
+                host = self.headers.get("Host") or "127.0.0.1"
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://{host}/ixdzs_download/{book_id}.zip"
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         ixdzs_chapter = re.fullmatch(r"/read/(\d+)/p(\d+)\.html", decoded_path)
         if ixdzs_chapter:
             book = IXDZS_BOOKS.get(ixdzs_chapter.group(1))
@@ -831,7 +955,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 host = self.headers.get("Host") or "127.0.0.1"
                 self._send_html(
                     render_ixdzs_read(
-                        book, f"http://{host}/ixdzs_download/{book['id']}.zip"
+                        book, f"http://{host}/down?id={book['id']}&type=zip"
                     ),
                     encoding="utf-8",
                 )
@@ -845,6 +969,46 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if decoded_path in ("/List", "/List/"):
             self._send_html(render_hjwzw_search(""), encoding="utf-8")
             return
+        kanunu_directory = re.fullmatch(r"/book4/(\d+)/(?:index\.html)?/?", decoded_path)
+        if kanunu_directory:
+            book = BOOKS.get(kanunu_directory.group(1))
+            if book:
+                self._send_html(render_kanunu_directory(book), encoding="gb18030")
+                return
+        kanunu_chapter = re.fullmatch(r"/book4/(\d+)/(\d+)\.html", decoded_path)
+        if kanunu_chapter:
+            book = BOOKS.get(kanunu_chapter.group(1))
+            chapter_id = kanunu_chapter.group(2)
+            if book and any(chapter.id == chapter_id for chapter in book.chapters):
+                self._send_html(
+                    render_kanunu_chapter(book, chapter_id), encoding="gb18030"
+                )
+                return
+        kanunu_volume_directory = re.fullmatch(
+            r"/book2/(\d+)/(?:index\.html)?/?", decoded_path
+        )
+        if kanunu_volume_directory:
+            if kanunu_volume_directory.group(1) == KANUNU_VOLUME_BOOK.id:
+                self._send_html(
+                    render_kanunu_volume_directory(KANUNU_VOLUME_BOOK),
+                    encoding="gb18030",
+                )
+                return
+        kanunu_volume_chapter = re.fullmatch(
+            r"/book2/(\d+)/(\d+)\.html", decoded_path
+        )
+        if kanunu_volume_chapter:
+            if kanunu_volume_chapter.group(1) == KANUNU_VOLUME_BOOK.id:
+                chapter_id = kanunu_volume_chapter.group(2)
+                if any(
+                    chapter.id == chapter_id
+                    for chapter in KANUNU_VOLUME_BOOK.chapters
+                ):
+                    self._send_html(
+                        render_kanunu_chapter(KANUNU_VOLUME_BOOK, chapter_id),
+                        encoding="gb18030",
+                    )
+                    return
         hjwzw_directory = re.fullmatch(r"/Book/Chapter/(\d+)", decoded_path)
         if hjwzw_directory:
             book = BOOKS.get(hjwzw_directory.group(1))

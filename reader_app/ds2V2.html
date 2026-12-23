@@ -852,7 +852,10 @@
   #fixSentence h3{margin:0 0 14px}
   #fixSentence small{display:block;line-height:1.6;margin:10px 0;opacity:.8}
   #fixSentence textarea{width:100%;resize:vertical;font:18px/1.8 var(--font-family);color:inherit;padding:12px;background:var(--bg);border:1px solid var(--accent);border-radius:8px}
-  #fixSentence footer{display:flex;align-items:center;gap:8px;justify-content:flex-end}
+  #fixSentence footer,#sentenceActions:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:flex-end}
+  #fixSentence.wide{width:min(94vw,960px)}
+  #fixSentence.wide textarea{height:55vh}
+  #fixSentence #deleteSentence{color:#d85448}
   #fixSentence button{padding:9px 14px;border-radius:8px;background:transparent;border:1px solid var(--border);color:inherit;cursor:pointer}
   #fixSentence #saveFix{background:var(--accent);color:var(--panel)}
   #fixMessage{overflow-wrap:anywhere}
@@ -884,7 +887,7 @@
       <div class="grow"></div>
       <button class="icon-btn" id="btnTts" title="朗读（A 开始 · 空格/P 暂停/继续 · S 停止；快捷键可在顶部 ⌨ 修改）">🔊</button>
       <button class="icon-btn" id="btnGen" title="预生成朗读数据（G）">⚡</button>
-      <button class="topbar-manage" id="editMode" hidden aria-pressed="false" title="修改句子、章名或卷名">改句 / 标题</button>
+      <button class="topbar-manage" id="editMode" hidden aria-pressed="false" title="编辑正文、章名或卷名">正文编辑</button>
       <button class="icon-btn" id="btnBookmark" title="书签（B：添加书签，鼠标划过的句子优先）">🔖</button>
       <button class="icon-btn" id="btnShelf" title="本机书架">📚</button>
       <button class="icon-btn" id="btnOpen2" title="打开文件">📂</button>
@@ -894,6 +897,7 @@
     </header>
 
     <div id="headingTools" hidden>
+      <button type="button" id="editBody">编辑整章</button>
       <button type="button" id="editVolume" hidden>改卷名</button>
       <button type="button" id="editChapter">改章名</button>
       <span id="headingContext"></span>
@@ -1149,6 +1153,12 @@
     <small id="fixBefore"></small>
     <textarea id="fixText" rows="4" maxlength="8192" required aria-label="修改后的句子"></textarea>
     <small id="fixAfter"></small>
+    <div id="sentenceActions" hidden>
+      <button type="button" id="insertBefore">前面插入</button>
+      <button type="button" id="insertAfter">后面插入</button>
+      <button type="button" id="deleteSentence">删除本句</button>
+      <button type="button" id="editWhole">编辑整章</button>
+    </div>
     <small id="fixMessage" role="status"></small>
     <footer><button type="button" id="resetFix">恢复原句</button><button type="button" id="cancelFix">取消</button><button type="submit" id="saveFix">保存本句</button></footer>
   </form>
@@ -1257,6 +1267,7 @@
 
   /* 生成任务 UI 状态 */
   const gen = {
+    shelfTask: null,
     open: false,
     busy: false,
     job: null,
@@ -2581,7 +2592,7 @@
   }
 
   async function loadGenEstimate(force) {
-    if (!gen.open) return;
+    if (!gen.open || gen.shelfTask) return;
     if (!svc.online || !state.bookId) {
       gen.estimate = null;
       gen.estimateError = '';
@@ -3491,7 +3502,6 @@
         chapters: order,
         voice_id: svc.voiceId || null,
         speed: svc.speed,
-        /* 不同音色 / 语速在朗读服务里是独立版本：补齐缺失块即可，绝不覆盖其它版本 */
         overwrite: false
       });
       gen.job = job;
@@ -6289,12 +6299,12 @@
 
     const hasJob = !!(job && job.status === 'running');
     const stopBtn = $('#genStop');
-    if (stopBtn) stopBtn.disabled = !hasJob;
+    if (stopBtn) stopBtn.disabled = !hasJob && !gen.shelfTask;
     const thisBtn = $('#genThis');
     if (thisBtn) {
       thisBtn.textContent = '生成本章';
-      thisBtn.title = '为当前选择的音色补齐本章缺失语料；不同音色 / 语速分别保存，不会覆盖已有的其它版本';
-      thisBtn.disabled = gen.busy || !svc.online;
+      thisBtn.title = '补齐当前音色和语速的本章音频';
+      thisBtn.disabled = gen.busy || (!svc.online && !state.revision);
     }
     ['#genNext', '#genAll', '#genClear', '#genExport'].forEach(sel => {
       const el = $(sel);
@@ -6306,7 +6316,14 @@
       importBtn.disabled = gen.busy;
       importBtn.title = '读取本地 .readaloud 目录（不需要连接服务）';
     }
-    if (gen.busy) {
+    const task = gen.shelfTask || gen.shelfResult;
+    if (task && (gen.shelfTask || (task.revision === state.revision && task.chapter === state.current &&
+        task.voice === shelfVoice() && task.speed === svc.speed && !hasJob))) {
+      $('#genLine').textContent = task.title + (gen.shelfTask ? ' · 正在检查并补齐单句音频' : ' · 单句音频已就绪');
+      $('#genSummary').textContent = task.done + ' / ' + task.total + ' 句，已复用 ' + (task.done - task.requests) + ' 句';
+      $('#genFill').style.width = (100 * task.done / task.total) + '%';
+    }
+    if (gen.busy || gen.shelfTask) {
       ['#genThis', '#genNext', '#genAll', '#genClear', '#genExport', '#genImport'].forEach(sel => {
         const el = $(sel); if (el) el.disabled = true;
       });
@@ -8593,17 +8610,64 @@
     if (e.target === $('#compactMask')) closeCompactDialog();
   });
 
-  $('#genThis').addEventListener('click', () => {
-    /* 只补齐当前音色缺失的块；其它音色 / 语速的数据保持不变 */
-    startGen([state.current]);
-  });
+  async function generateShelfChapter(chapter, voice) {
+    const url = libraryApi('/books/' + encodeURIComponent(state.libraryId) + '/sentence-audio');
+    const options = {chapter, voice, speed:svc.speed, service:svc.base.replace(/\/+$/, ''),
+      revision:state.revision, prefetch:true};
+    gen.shelfResult = null;
+    const task = gen.shelfTask = {...options, title:state.chapters[chapter].title, done:0,
+      total:state.sentences.length, requests:0, stopped:false};
+    try {
+      openGenPanel();
+      while (task.done < task.total && !task.stopped) {
+        const response = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({...options, position:task.done})});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '生成失败');
+        if (!(data.next > task.done && data.next <= data.total)) throw new Error('请重启阅读服务以启用增量合成');
+        task.done = data.next;
+        task.total = data.total;
+        task.requests += data.requested;
+        updateGenUI();
+      }
+      if (task.done === task.total) gen.shelfResult = task;
+      const msg = task.title + (task.stopped ? ' 已停止' : ' 音频已就绪') +
+        '，复用 ' + (task.done - task.requests) + ' 句，提交合成 ' + task.requests + ' 句。';
+      logGen(msg);
+      toast(msg);
+    } catch (err) {
+      const msg = '本章已完成 ' + task.done + ' 句。' + err.message;
+      logGen(msg);
+      toast(msg);
+    } finally {
+      gen.shelfTask = null;
+      updateGenUI();
+    }
+  }
+
+  function regenerateChapter(saved) {
+    const chapter = state.current;
+    const prefix = saved ? '正文已保存并重新分句。' : '';
+    if (!state.sentences.length) return toast(prefix + '本章没有可朗读的正文。');
+    if (gen.shelfTask) return toast(prefix + '已有合成任务，请稍后点击「生成本章」。');
+    if (!confirm(prefix + '是否立即合成本章音频？\n复用当前音色和语速下已有的音频，只合成缺失部分。')) return;
+    if (!state.revision || !state.libraryId) return startGen([chapter]);
+    const voice = shelfVoice();
+    if (!voice) return toast('请先选择 AI 音色，再点击「生成本章」。');
+    generateShelfChapter(chapter, voice);
+  }
+  $('#genThis').addEventListener('click', () => regenerateChapter(false));
   $('#genNext').addEventListener('click', () => {
     startGen(chapterRange(state.current, 20));
   });
   $('#genAll').addEventListener('click', () => {
     startGen(chapterRange(state.current, state.chapters.length - state.current));
   });
-  $('#genStop').addEventListener('click', stopGen);
+  $('#genStop').addEventListener('click', () => {
+    if (!gen.shelfTask) return stopGen();
+    gen.shelfTask.stopped = true;
+    toast('当前请求完成后停止。');
+  });
   $('#genClear').addEventListener('click', clearGen);
   $('#genExport').addEventListener('click', openExportDialog);
   $('#genImport').addEventListener('click', importFromNovelDir);
@@ -8625,7 +8689,7 @@
   function setCorrectionMode(active) {
     content.classList.toggle('correcting', active);
     $('#editMode').setAttribute('aria-pressed', String(active));
-    $('#editMode').textContent = active ? '完成校对' : '改句 / 标题';
+    $('#editMode').textContent = active ? '完成校对' : '正文编辑';
     $('#headingTools').hidden = !active;
     if (active) updateHeadingTools();
   }
@@ -8645,8 +8709,12 @@
 
   function configureFix(label) {
     const field = $('#fixText');
+    fixDialog.classList.remove('wide');
+    $('#sentenceActions').hidden = !!label;
+    field.required = true;
     field.rows = label ? 1 : 4;
-    field.maxLength = label ? 60 : 8192;
+    if (label) field.maxLength = 60;
+    else field.removeAttribute('maxlength');
     field.setAttribute('aria-label', '修改后的' + (label || '句子'));
     $('#resetFix').textContent = label ? '恢复原名' : '恢复原句';
     $('#saveFix').textContent = '保存' + (label || '本句');
@@ -8685,15 +8753,59 @@
     $('#fixAfter').textContent = state.sentences[idx+1]?.text || '';
     $('#fixText').value = old;
     $('#fixMessage').className = '';
-    $('#fixMessage').textContent = '保留句子边界，不可换行。仅更新本句，原采集稿不变。';
+    $('#fixMessage').textContent = '可输入多句或换行，保存后自动重新分句。Ctrl + Enter 保存。';
     fixDialog.showModal();
     $('#fixText').focus();
   }
+  function editBody() {
+    stopSpeaking();
+    configureFix('');
+    const ch = state.chapters[state.current];
+    editTarget = {chapter:state.current, action:'chapter', old:ch.text, revision:state.revision};
+    fixDialog.classList.add('wide');
+    $('#sentenceActions').hidden = true;
+    $('#fixTitle').textContent = ch.title + ' · 编辑整章';
+    $('#fixBefore').textContent = $('#fixAfter').textContent = '';
+    $('#fixText').value = ch.text;
+    $('#fixText').setAttribute('aria-label','本章正文');
+    $('#resetFix').textContent = '恢复原文';
+    $('#saveFix').textContent = '保存整章';
+    $('#fixMessage').className = '';
+    $('#fixMessage').textContent = '只编辑正文，无需填写章名。保存后自动重新分句。';
+    if (!fixDialog.open) fixDialog.showModal();
+    $('#fixText').focus();
+  }
+  $('#editBody').onclick = editBody;
+  $('#editWhole').onclick = () => {
+    if ($('#fixText').value === editTarget.old || confirm('放弃本句未保存的修改并编辑整章？')) editBody();
+  };
+  function insertSentence(before) {
+    if ($('#fixText').value !== editTarget.old && !confirm('放弃本句未保存的修改并插入新句？')) return;
+    editTarget.action = before ? 'before' : 'after';
+    $(before ? '#fixAfter' : '#fixBefore').textContent = editTarget.old;
+    $('#sentenceActions').hidden = true;
+    $('#fixTitle').textContent = before ? '在本句前插入' : '在本句后插入';
+    $('#saveFix').textContent = '保存插入';
+    $('#resetFix').textContent = '清空';
+    $('#fixText').value = '';
+    $('#fixText').focus();
+  }
+  $('#insertBefore').onclick = () => insertSentence(true);
+  $('#insertAfter').onclick = () => insertSentence(false);
+  $('#deleteSentence').onclick = () => {
+    if (!confirm('确定删除本句？\n' + editTarget.old)) return;
+    editTarget.action = 'delete';
+    $('#fixText').required = false;
+    $('#fixForm').requestSubmit();
+  };
   $('#cancelFix').onclick = () => fixDialog.close();
-  $('#resetFix').onclick = () => { $('#fixText').value = editTarget.old; $('#fixText').focus(); };
+  $('#resetFix').onclick = () => {
+    $('#fixText').value = ['before','after'].includes(editTarget.action) ? '' : editTarget.old;
+    $('#fixText').focus();
+  };
   fixDialog.oncancel = e => { if ($('#saveFix').disabled) e.preventDefault(); };
   $('#fixText').onkeydown = e => {
-    if (e.key === 'Enter' && !e.isComposing) {
+    if (e.key === 'Enter' && !e.isComposing && (editTarget.kind || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       if (e.ctrlKey || e.metaKey) $('#fixForm').requestSubmit();
     }
@@ -8701,8 +8813,9 @@
   $('#fixForm').onsubmit = async e => {
     e.preventDefault();
     if ($('#saveFix').disabled) return;
-    const text = $('#fixText').value.trim();
-    if (text === editTarget.old) { fixDialog.close(); return; }
+    const action = editTarget.action;
+    const text = action === 'delete' ? '' : editTarget.kind ? $('#fixText').value.trim() : $('#fixText').value;
+    if ((!action || action === 'chapter') && text === editTarget.old) { fixDialog.close(); return; }
     const buttons = fixDialog.querySelectorAll('button,textarea');
     buttons.forEach(b => b.disabled = true);
     try {
@@ -8731,17 +8844,29 @@
       svc.registered = false;
       svc.status = null;
       svc.chapterMap.clear();
+      pre.chapters.delete(chapter);
+      pre.manifests.clear();
+      pre.local?.chapters.delete(chapter);
+      for (const corpus of pre.voices.values()) corpus.chapters?.delete(chapter);
+      tts.voiceByChapter.delete(chapter);
+      gen.job = null;
       clearLiveAudio();
       fixDialog.close();
       const scroll = reader.scrollTop;
       renderChapter(chapter, 0);
       reader.scrollTop = scroll;
-      highlightSentence(position);
-      toast('已保存。可继续点选其他句子，或点「完成校对」返回朗读。');
+      if (position != null) highlightSentence(Math.min(position + (action === 'after' ? 1 : 0), state.sentences.length - 1));
+      regenerateChapter(true);
     } catch(err) {
       $('#fixMessage').className = 'error';
       $('#fixMessage').textContent = err.message;
-    } finally { buttons.forEach(b => b.disabled = false); }
+    } finally {
+      if (action === 'delete') {
+        delete editTarget.action;
+        $('#fixText').required = true;
+      }
+      buttons.forEach(b => b.disabled = false);
+    }
   };
 
   content.addEventListener('click', e => {

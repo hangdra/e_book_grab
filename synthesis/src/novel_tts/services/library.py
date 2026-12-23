@@ -2420,10 +2420,21 @@ def _public_batch(batch: dict, already_running: bool = False) -> dict:
 
 
 def batch_state() -> dict | None:
-    """最近一次批量合成任务（含逐书进度）；没有则 None。"""
+    """返回可恢复的批量任务。保留磁盘历史，跳过已经移除的书籍版本。"""
     with _BATCH_LOCK:
         batch = _batch_record()
-        return _public_batch(batch) if batch is not None else None
+        if batch is None:
+            return None
+        if batch.get("status") != "running":
+            # 同名的其他版本可能有不同的章节顺序，不能按书名套用旧选章。
+            items = [item for item in batch.get("items") or []
+                     if isinstance(item, dict) and _read_book(str(item.get("book_id") or ""))]
+            if not items:
+                return None
+            batch = dict(batch, items=items)
+            if not any(item["book_id"] == batch.get("current_book_id") for item in items):
+                batch["current_book_id"] = ""
+        return _public_batch(batch)
 
 
 def _run_batch(
@@ -4022,6 +4033,7 @@ def register(
     total: int | None = None,
     source_novel_id: str | None = None,
     work_id: str | None = None,
+    origin: str = "",
 ) -> dict:
     book_id = validate_id(book_id)
     if work_id:
@@ -4139,6 +4151,8 @@ def register(
     meta["chunk_sentences"] = int(meta.get("chunk_sentences") or _chunk_sentences_default())
     # 三级内容指纹：写进 book.json，消费端按 md5 关联/去重
     _apply_identity(meta, source_path)
+    if origin and origin not in meta.setdefault("origins", []):
+        meta["origins"].append(origin)
     if work_id:
         meta.setdefault("work_id", work_id)
     _promote_md5_book_id(book_id, meta)
@@ -4248,7 +4262,8 @@ def import_edition_zip(raw: bytes) -> dict:
             expected = b["book_md5"]
     except (KeyError, TypeError, AttributeError, zipfile.BadZipFile) as exc:
         raise ValueError("无法读取书库元数据包") from exc
-    return import_text_book(Path(name).name, text, name=b.get("name"), work_id=uid, expected=expected)
+    return import_text_book(Path(name).name, text, name=b.get("name"), work_id=uid,
+                            expected=expected, origin="上传 ZIP")
 
 
 def import_text_book(
@@ -4258,6 +4273,7 @@ def import_text_book(
     name: str | None = None,
     work_id: str | None = None,
     expected: str | None = None,
+    origin: str = "上传 TXT",
 ) -> dict:
     """上传一份 TXT：解析分章；命中已收录书的签名则复用，否则保存并登记。"""
     raw = bytes(data or b"")
@@ -4286,8 +4302,13 @@ def import_text_book(
     matched = _find_book_by_signature(content_md5, raw_md5, text_md5)
     if matched is not None:
         matched_id, matched_meta, matched_by = matched
+        changed = origin not in matched_meta.setdefault("origins", [])
+        if changed:
+            matched_meta["origins"].append(origin)
         if work_id and not matched_meta.get("work_id"):
             matched_meta["work_id"] = str(UUID(work_id))
+            changed = True
+        if changed:
             _write_book(matched_id, matched_meta)
         payload = status(matched_id) or {}
         source = matched_meta.get("source")
@@ -4365,6 +4386,7 @@ def import_text_book(
             batch,
             total=len(chapters),
             source_novel_id=_novel_id(target),
+            origin=origin,
             work_id=work_id,
         )
     status_payload["similar"] = candidate
@@ -5698,7 +5720,49 @@ def delete_chapter(book_id: str, chapter: int, variant: str | None = None) -> No
     _touch_variant(book_id, selected)
 
 
-def delete_book(book_id: str) -> None:
+def delete_collected_book(book_id: str, digest: str) -> list[str]:
+    """按列表的整书指纹删除所有别名，只处理合成库管理的文件。"""
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if not meta or not re.fullmatch("[a-f0-9]{32}", digest) or meta.get("md5") != digest:
+        raise RuntimeError("书籍已变化，请刷新后再删除")
+    if (_batch_record() or {}).get("status") == "running":
+        raise RuntimeError("请等待批量任务结束")
+    base = paths.data_dir().resolve()
+    novels = base / "novels"
+    ids, files, retained = [], set(), set()
+    for key in list(_load_index()["books"]):
+        item = _read_book(key) or {}
+        source = item.get("source") or {}
+        src = Path(source.get("path") or "")
+        if item.get("md5") != digest:
+            if src.name:
+                retained.add(src.resolve())
+            continue
+        location = locate(key)
+        directory = location.resolve()
+        if location.is_symlink() or location.absolute() != directory:
+            raise ValueError("拒绝删除链接指向的合成目录")
+        if directory.parent == novels and directory.name.endswith(".readaloud"):
+            if (source.get("kind") == "shelf" and src.parent == novels
+                    and src.suffix.lower() in _NOVEL_EXTS and src.is_file()
+                    and src.resolve() == src and src.with_suffix(".readaloud") == directory
+                    and hashlib.md5(src.read_bytes()).hexdigest() == item.get("file_md5")):
+                files.add(src)
+        elif directory.parent != base / "readaloud":
+            raise ValueError("拒绝删除合成书库以外的目录")
+        ids.append(key)
+    with _JOBS_LOCK:
+        if any((_JOBS.get(key) or {}).get("status") == "running" for key in ids):
+            raise RuntimeError("请等待本书合成结束")
+    for key in ids:
+        delete_book(key, strict=True)
+    for path in files - retained:
+        path.unlink(missing_ok=True)
+    return ids
+
+
+def delete_book(book_id: str, *, strict: bool = False) -> None:
     book_id = validate_id(book_id)
     directory = locate(book_id)
     if directory is None:
@@ -5711,6 +5775,8 @@ def delete_book(book_id: str) -> None:
     with _JOBS_LOCK:
         job = _JOBS.get(book_id)
         if job and job.get("status") == "running":
+            if strict:
+                raise RuntimeError("请等待本书合成结束")
             _stop_event(job).set()
     # 任务在"当前块"合成完才会退出；没退出就先别删目录，否则线程会把目录写回来
     deadline = time.time() + 2.5
@@ -5739,7 +5805,7 @@ def delete_book(book_id: str) -> None:
             except OSError:
                 continue
     if not shared:
-        shutil.rmtree(resolved, ignore_errors=True)
+        shutil.rmtree(resolved, ignore_errors=not strict)
     shutil.rmtree(paths.cache_dir() / "reader_transcode" / book_id, ignore_errors=True)
     with _INDEX_LOCK:
         idx = _load_index()
@@ -6348,6 +6414,7 @@ def list_books() -> list[dict]:
                 "book_id": canonical,
                 "work_id": _work_id(meta),
                 "name": meta.get("name") or canonical_entry.get("name", ""),
+                "origins": list(meta.get("origins") or []),
                 "md5": meta.get("md5", ""),
                 "file_md5": meta.get("file_md5", ""),
                 "text_md5": meta.get("text_md5", ""),
@@ -6373,8 +6440,11 @@ def list_books() -> list[dict]:
         if pos is None:
             by_md5[md5] = len(deduped)
             deduped.append(item)
-        elif _book_list_rank(item) > _book_list_rank(deduped[pos]):
-            deduped[pos] = item
+        else:
+            previous = deduped[pos]
+            winner = max((previous, item), key=_book_list_rank)
+            winner["origins"] = list(dict.fromkeys(previous["origins"] + item["origins"]))
+            deduped[pos] = winner
     items = deduped
     items.sort(key=lambda item: item["updated_at"], reverse=True)
     return items

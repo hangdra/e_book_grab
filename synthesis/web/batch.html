@@ -99,7 +99,17 @@
       font-size:13px;min-width:0;cursor:pointer}
     .chapter-book-title input{width:auto;margin:0}
     .chapter-book-title span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .chapter-book-head .hint{margin:0;white-space:nowrap}
+    .chapter-book-head .hint{margin:0 0 0 auto;white-space:nowrap}
+    .chapter-toggle{flex:none;display:inline-flex;align-items:center;gap:6px;cursor:pointer;
+      font-size:12px;padding:5px 9px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--text)}
+    .chapter-toggle::after{content:"";width:6px;height:6px;border:solid currentColor;
+      border-width:0 1.5px 1.5px 0;transform:translateY(2px) rotate(225deg)}
+    .chapter-toggle[aria-expanded="false"]::after{transform:translateY(-2px) rotate(45deg)}
+    @media(max-width:680px){
+      .chapter-book-head{flex-wrap:wrap;gap:5px}
+      .chapter-book-title{flex:1}
+      .chapter-book-head .hint{order:1;flex-basis:100%;white-space:normal}
+    }
     .chapter-book-body{padding:3px}
     .chap{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;font-size:13px}
     .chap:hover{background:#faf6ee}
@@ -121,6 +131,12 @@
     .book-row{display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:8px;
       font-size:13px;color:var(--text);cursor:pointer}
     .book-row:hover{background:#faf6ee}
+    .book-choice{display:flex;align-items:center;gap:9px;min-width:0;flex:1;cursor:pointer;margin:0}
+    .book-tags{display:flex;flex-wrap:wrap;gap:4px;margin:3px 0}
+    .book-tags:empty{display:none}
+    .book-tags span{font-size:11px;color:#235d50;background:#e6f4ee;padding:2px 6px;border-radius:5px;overflow-wrap:anywhere}
+    .book-remove{flex:none;color:#a13028;background:transparent;border:1px solid #e6c6c1;border-radius:6px;padding:4px 8px;cursor:pointer}
+    .book-remove:disabled{opacity:.5;cursor:default}
     .book-row input{width:auto;margin:0}
     .book-row-main{display:flex;flex-direction:column;min-width:0;gap:1px}
     .book-row-main strong{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -387,6 +403,7 @@
     books: [],
     bookSource: 'upload',
     picked: new Map(),
+    collapsedBooks: new Set(),
     selectedChapters: new Map(),
     voices: [],
     profiles: [],
@@ -638,7 +655,7 @@
     if (file) file.disabled = busy;
     const uploadBtn = $('#uploadBtn');
     if (uploadBtn) uploadBtn.disabled = busy;
-    $$('#localBook input[data-book-check]').forEach(cb => { cb.disabled = busy; });
+    $$('#localBook input[data-book-check], #localBook button').forEach(cb => { cb.disabled = busy; });
     const refreshBtn = $('#refreshLocalBookBtn');
     if (refreshBtn) refreshBtn.disabled = busy;
     const all = $('#allLocalBooks');
@@ -656,6 +673,12 @@
     updateBookControls();
   }
 
+  function originTags(book) {
+    const tags = [...new Set([...(book.origins || []), ...(book.localOrigins || [])])];
+    if (!tags.length && book.localOrigins) tags.push('来源待核实');
+    return tags.map(tag => '<span>' + esc(tag) + '</span>').join('');
+  }
+
   function renderLocalBooks() {
     const box = $('#localBook');
     if (!box) return;
@@ -670,16 +693,49 @@
         const total = Number(book.total || 0);
         const variants = Number(book.variants || 0);
         const md5 = book.md5 ? ' · md5 ' + String(book.md5).slice(0, 8) : '';
-        return '<label class="book-row">' +
+        return '<div class="book-row"><label class="book-choice">' +
           '<input type="checkbox" data-book-check="' + esc(id) + '"' + checked + disabled + '>' +
           '<span class="book-row-main"><strong>' + esc(book.name || id) + '</strong>' +
+          '<span class="book-tags">' + originTags(book) + '</span>' +
           '<span class="book-row-meta">' + (total ? fmtInt(total) + ' 章' : '') +
           (variants ? ' · ' + fmtInt(variants) + ' 个音色' : '') + md5 + '</span></span>' +
-        '</label>';
+          '</label><button type="button" class="book-remove" data-remove="' + esc(id) + '"' +
+          disabled + '>删除</button></div>';
       }).join('');
     }
     updateLocalBooksSummary();
     updateBookControls();
+  }
+
+  const knownOrigins = new Map();
+  async function updateOrigins(books) {
+    const state = $('#localState');
+    let mode = 'start';
+    try {
+      while (books === S.books) {
+        const {origins, remaining, failed} = await api('/api/local-books/origins?mode=' + mode);
+        if (books !== S.books) return;
+        if (failed || !origins) throw new Error();
+        const nodes = $$('#localBook .book-tags');
+        for (const [index, book] of books.entries()) {
+          const tags = origins[book.md5] || (remaining ? null : []);
+          if (!tags || String(book.localOrigins) === String(tags)) continue;
+          book.localOrigins = tags;
+          knownOrigins.set(book.md5, tags);
+          if (nodes[index]) nodes[index].innerHTML = originTags(book);
+        }
+        if (state) state.textContent = '共 ' + books.length + ' 本，可多选' +
+          (remaining > 0 ? ' · 后台核对来源，还剩 ' + remaining + ' 本' : '');
+        if (!remaining) return;
+        mode = 'poll';
+        await new Promise(resolve => setTimeout(resolve, 600));
+      }
+    } catch (err) {
+      if (books !== S.books) return;
+      if (state) state.textContent = '共 ' + books.length + ' 本 · 未能核对本机来源';
+      books.forEach(book => { book.localOrigins ||= []; });
+      renderLocalBooks();
+    }
   }
 
   async function loadLocalBooks() {
@@ -691,7 +747,9 @@
     try {
       const data = await api('/api/v1/reader/books');
       S.books = Array.isArray(data.books) ? data.books : [];
+      S.books.forEach(book => { book.localOrigins = knownOrigins.get(book.md5); });
       renderLocalBooks();
+      if (S.books.length) updateOrigins(S.books);
       if (state) {
         state.className = 'muted';
         state.textContent = S.books.length
@@ -936,6 +994,8 @@
         }).join('');
       }
       const pickedCount = selectedIndicesFor(bookId).length;
+      const collapsed = S.collapsedBooks.has(bookId);
+      const bodyId = 'chapters-' + esc(bookId);
       const chars = rows.reduce((sum, row) => sum + Number(row.chars || 0), 0);
       return '<div class="chapter-book" data-book-group="' + esc(bookId) + '">' +
         '<div class="chapter-book-head">' +
@@ -946,8 +1006,11 @@
           '</label>' +
           '<span class="hint">' + rows.length + ' 章 · 已选 ' + pickedCount + ' 章 · ' +
             fmtInt(chars) + ' 字</span>' +
+          '<button type="button" class="chapter-toggle" data-toggle-book="' + esc(bookId) +
+            '" aria-controls="' + bodyId + '" aria-expanded="' + !collapsed + '">' +
+            (collapsed ? '展开' : '折叠') + '</button>' +
         '</div>' +
-        '<div class="chapter-book-body">' + body + '</div>' +
+        '<div class="chapter-book-body" id="' + bodyId + '"' + (collapsed ? ' hidden' : '') + '>' + body + '</div>' +
       '</div>';
     }).join('');
     syncChapterCheckboxes();
@@ -1256,6 +1319,15 @@
       return;
     }
     if (batch && ['interrupted', 'stopped', 'done', 'error'].includes(batch.status)) {
+      // 上一次任务可能引用已删除的版本，也不能覆盖等待请求时用户刚做的选择。
+      await initialBooks;
+      if (S.picked.size || S.uploading || S.running) return;
+      const available = new Set(S.books.map(book => book.book_id));
+      const items = (batch.items || []).filter(item => available.has(item.book_id));
+      if (!items.length) return;
+      batch.items = items;
+      batch.total_books = items.length;
+      batch.done_books = items.filter(item => item.status === 'done').length;
       await applyBatchVoiceProfile(batch);
       await applyBatchToState(batch, true, { switchToLocal: true });
       S.batch = batch;
@@ -1395,13 +1467,13 @@
     refreshAllStatus({ rebuild: true, quiet: true });
   }
 
-  window.onLocalBookAdded = async ({name, text}) => {
+  window.onLocalBookAdded = async ({name, text, origin}) => {
     if (S.running || S.uploading) throw new Error('请等待当前任务结束。');
     S.uploading = true;
     updateStartButton();
     try {
       const data = await api('/api/v1/reader/import?filename=' + encodeURIComponent(name + '.txt') +
-        '&name=' + encodeURIComponent(name), {method:'POST', headers:{'content-type':'application/octet-stream'},
+        '&origin=' + encodeURIComponent(origin) + '&name=' + encodeURIComponent(name), {method:'POST', headers:{'content-type':'application/octet-stream'},
         body:new Blob([text])});
       addPickedBook(data);
       S.batch = S.job = null;
@@ -1952,6 +2024,17 @@
     markSelectionChanged();
   });
   $('#chapterList').addEventListener('click', (e) => {
+    const toggle = e.target.closest('button[data-toggle-book]');
+    if (toggle) {
+      const id = toggle.dataset.toggleBook;
+      const body = document.getElementById(toggle.getAttribute('aria-controls'));
+      body.hidden = !body.hidden;
+      if (body.hidden) S.collapsedBooks.add(id);
+      else S.collapsedBooks.delete(id);
+      toggle.setAttribute('aria-expanded', String(!body.hidden));
+      toggle.textContent = body.hidden ? '展开' : '折叠';
+      return;
+    }
     const btn = e.target.closest('button[data-pick-from]');
     if (!btn || S.running || S.uploading) return;
     const bookId = btn.dataset.book;
@@ -1965,6 +2048,33 @@
     syncChapterCheckboxes();
     updateChapterSummary();
     markSelectionChanged();
+  });
+  $('#localBook').addEventListener('click', async (e) => {
+    const button = e.target.closest('button[data-remove]');
+    if (!button || S.running || S.uploading) return;
+    const book = S.books.find(item => item.book_id === button.dataset.remove);
+    if (!book || !confirm('从合成库删除《' + book.name + '》？\n将移除同一整书 MD5 的全部收录记录、合成库 TXT 副本及所有音色的合成数据，无法撤销。\n本机清洗书库和阅读库不会受到影响。')) return;
+    S.uploading = true;
+    updateStartButton();
+    try {
+      const result = await api('/api/v1/reader/collection/' + encodeURIComponent(book.book_id) +
+        '?md5=' + encodeURIComponent(book.md5), {method:'DELETE'});
+      result.deleted.forEach(removePickedBook);
+      S.batch = S.job = null;
+      renderBookInfo('');
+      renderBookProgress();
+      renderJob(null, true);
+      await loadLocalBooks();
+      $('[data-local-books="tts"] > button')?.click();
+      addLog('已从合成库删除《' + book.name + '》');
+    } catch (err) {
+      alert('删除失败：' + err.message);
+    } finally {
+      S.uploading = false;
+      renderChapterList();
+      updateChapterSummary();
+      updateStartButton();
+    }
   });
   $('#localBook').addEventListener('change', async (e) => {
     const cb = e.target.closest('input[data-book-check]');
@@ -2030,7 +2140,7 @@
   loadVram();
   setInterval(loadVram, 5000);
   loadPauseSettings();
-  loadLocalBooks();
+  const initialBooks = loadLocalBooks();
 
   async function bootstrap() {
     await loadOptions();

@@ -145,6 +145,24 @@ class SynthesisPartialsTest(unittest.TestCase):
         self.assertEqual(record.call_args.args[0], 1)
         self.assertEqual(record.call_args.args[2], 1.0)
 
+    def test_batch_restore_skips_deleted_editions(self):
+        from novel_tts.services import library
+        stale = dict(book_id="book_old", name="同名书", chapters=[4], pending_chars=90)
+        valid = dict(book_id="book_keep", name="保留书", chapters=[1], pending_chars=10)
+        history = dict(status="stopped", current_book_id="book_old", items=[stale, valid])
+        books = {"book_new": {"name": "同名书"}, "book_keep": {"name": "保留书"}}
+        with patch.object(library, "_batch_record", return_value=history), \
+                patch.object(library, "_read_book", side_effect=books.get), \
+                patch.object(library, "_batch_item_job", return_value=None):
+            result = library.batch_state()
+            self.assertEqual([i["book_id"] for i in result["items"]], ["book_keep"])
+            self.assertEqual(result["items"][0]["chapters"], [1])
+            self.assertEqual(result["task_chars_total"], 10)
+            self.assertFalse(result["current_book_id"])
+            self.assertEqual(len(history["items"]), 2)
+            books.pop("book_keep")
+            self.assertIsNone(library.batch_state())
+
     def test_revision_partial_index(self):
         import numpy as np
         from novel_tts.services import library, partials
