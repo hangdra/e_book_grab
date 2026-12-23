@@ -841,13 +841,13 @@
             <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-filter"></use></svg>分句预测
           </button>
           <button type="button" class="settings-nav-item" data-settings-tab="replace" aria-pressed="false">
-            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-search"></use></svg>替换标签
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-search"></use></svg>替换
           </button>
         </nav>
         <div class="settings-panels">
           <section class="settings-panel text-tool" data-settings-panel="predict" aria-label="分句预测" hidden>
             <div class="settings-panel-head"><h3>分句预测</h3>
-              <p class="settings-panel-desc">按合成规则预切分原文。仅计算可发音的字母、数字和汉字，不计标点。每本按字数分组，每组随机抽取最多 100 条，按原文顺序展示，标出前后各 5 个字符。</p></div>
+              <p class="settings-panel-desc">按合成规则预切分原文。仅计算可发音的字母、数字和汉字，不计标点。每本按字数分组，每组按原文顺序展示全部匹配，标出前后各 5 个字符。</p></div>
             <div class="tool-books"></div>
             <form class="tool-fields">
               <label>最少字数<input name="minimum" type="number" min="0" value="1" required></label>
@@ -856,8 +856,8 @@
             </form>
             <div class="tool-output" aria-live="polite"></div>
           </section>
-          <section class="settings-panel text-tool" data-settings-panel="replace" aria-label="替换标签" hidden>
-            <div class="settings-panel-head"><h3>替换标签</h3>
+          <section class="settings-panel text-tool" data-settings-panel="replace" aria-label="替换" hidden>
+            <div class="settings-panel-head"><h3>替换</h3>
               <p class="settings-panel-desc">仅修改原文章节正文。先查找，再逐本确认。自动备份，旧译文将失效，已推送版本保持不变。</p></div>
             <div class="tool-books"></div>
             <form class="tool-fields">
@@ -866,7 +866,7 @@
               <label>替换为<input name="replacement" placeholder="留空即删除匹配内容"></label>
               <button class="btn btn-primary" type="submit">查找</button>
             </form>
-            <div class="settings-panel-desc">去掉单字外的引号并保留原字，选正则，查找 <code>『([^\r\n])』</code>，替换为 <code>\1</code>。</div>
+            <div class="settings-panel-desc">正则模式下 ^ 和 $ 匹配每行首尾。全部匹配默认勾选，可取消单项。点击 🔗 可定位并编辑所属章节正文。去掉单字外的引号并保留原字，选正则，查找 <code>『([^\r\n])』</code>，替换为 <code>\1</code>。</div>
             <div class="tool-output" aria-live="polite"></div>
           </section>
           <section class="settings-panel" data-settings-panel="translation" aria-label="默认翻译设置">

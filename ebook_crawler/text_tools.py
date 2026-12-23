@@ -34,13 +34,23 @@ def prediction_chapter(server, data):
         if not row or row.get("kind") == "volume" or not row.get("content"):
             raise ApiError("找不到该章正文。", 404)
         if chapter_revision(row) != data.get("revision"):
-            raise ApiError("该章节已变化，请重新预测后再编辑。", 409)
+            raise ApiError("该章节已变化，请刷新匹配结果后再编辑。", 409)
         if "content" not in data:
             return dict(content=row["content"])
+        before = predict_book(service, [row], data) if "minimum" in data else None
         if ":" in key:
             body = service._manual_chapter_text(data["content"], None)
-            return save_prediction_copy(service, name, parsed, idx, body)
-        return service.replace_chapter(key, idx, content=data["content"])
+            result = save_prediction_copy(service, name, parsed, idx, body)
+            key = result["copy_id"]
+            idx = result["mapping"][idx]["chapter"]
+        else:
+            service.replace_chapter(key, idx, content=data["content"])
+            result = {"ok": True}
+        if before is not None:
+            updated = service.db.get_chapter(key, idx, include_content=True)
+            result["before"] = before
+            result["after"] = predict_book(service, [updated], data)
+        return result
 
 
 def save_prediction_copy(service, name, parsed, idx, body):
@@ -69,7 +79,9 @@ def save_prediction_copy(service, name, parsed, idx, body):
     title = name + " · 修订"
     service.db.create_book(book_id=key, source_url=url, directory_url=url, title=title,
                            author="", status="completed", chapters=rows, complete_snapshot=True)
-    return dict(copy_id=key, title=title)
+    mapping = [dict(chapter=r["idx"], revision=chapter_revision(r))
+               for r in service.db.get_all_chapters(key) if r["kind"] == "chapter"]
+    return dict(copy_id=key, title=title, mapping=mapping)
 
 
 def predict_book(service, rows, payload):
@@ -111,15 +123,22 @@ def search_book(book_id, rows, payload):
             or mode not in ("literal", "regex")):
         raise ApiError("请填写查找内容并选择文字或正则模式。", 400)
     digest = hashlib.sha256(json.dumps([book_id, pattern, replacement, mode]).encode())
+    selected = payload.get("selected")
+    if "selected" in payload:
+        if (not isinstance(selected, list) or not selected
+                or any(type(i) is not int or i < 0 for i in selected)):
+            raise ApiError("请选择要替换的匹配项。", 400)
+        selected = set(selected)
     changes = []
     samples = []
     count = 0
     deadline = time.monotonic() + 20
     try:
-        compiled = regex.compile(pattern if mode == "regex" else regex.escape(pattern))
+        compiled = regex.compile(pattern, regex.MULTILINE) if mode == "regex" else regex.compile(regex.escape(pattern))
         for row in rows:
             text = row["content"]
             digest.update(json.dumps([row["id"], row["idx"], text], ensure_ascii=False).encode())
+            revision = None
             pieces = []
             pos = 0
             size = 0
@@ -130,15 +149,20 @@ def search_book(book_id, rows, payload):
                 if start == end:
                     raise ApiError("不支持匹配空字符串，请收紧查找条件。", 400)
                 value = match.expand(replacement) if mode == "regex" else replacement
+                count += 1
+                if selected is not None and count - 1 not in selected:
+                    continue
                 size += start - pos + len(value)
                 if size > max(2_000_000, len(text) * 10):
                     raise ApiError("替换后章节过大，请检查替换内容。", 400)
                 pieces.extend((text[pos:start], value))
                 pos = end
-                count += 1
-                if len(samples) < 5:
-                    samples.append(dict(title=row["title"], before=text[max(0, start-5):start],
-                                        text=text[start:end][:100], after=text[end:end+5], value=value[:100]))
+                if selected is None:
+                    if revision is None:
+                        revision = chapter_revision(row)
+                    samples.append(dict(chapter=row["idx"], revision=revision, offset=start,
+                                        title=row["title"], before=text[max(0, start-5):start],
+                                        text=text[start:end], after=text[end:end+5], value=value))
             if pos:
                 pieces.append(text[pos:])
                 result = "".join(pieces)
@@ -148,6 +172,8 @@ def search_book(book_id, rows, payload):
         raise ApiError("匹配超时，请简化表达式。", 400) from exc
     except (regex.error, IndexError, ValueError, OverflowError, RecursionError) as exc:
         raise ApiError(f"表达式或替换内容无效，{exc}", 400) from exc
+    if selected is not None and max(selected) >= count:
+        raise ApiError("匹配项已变化，请重新查找。", 409)
     return dict(count=count, samples=samples, revision=digest.hexdigest(), changed=len(changes)), changes
 
 

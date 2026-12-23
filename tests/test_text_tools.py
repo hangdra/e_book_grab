@@ -34,11 +34,12 @@ class TextToolsTests(unittest.TestCase):
                      if row["idx"] != sample["chapter"] and row.get("content"))
         with self.assertRaises(ApiError):
             prediction_chapter(server, dict(data, chapter=other["idx"], content="误改"))
-        prediction_chapter(server, dict(data, content=original + "修订。"))
+        updated = prediction_chapter(server, dict(data, content="好。", minimum=2, maximum=200))
+        self.assertEqual(updated["after"]["count"], 0)
         with self.assertRaises(ApiError):
             prediction_chapter(server, dict(data, content="过期提交"))
         rows = {r["idx"]: r["content"] for r in self.service.db.get_all_chapters(key)}
-        self.assertTrue(rows[data["chapter"]].endswith("修订。"))
+        self.assertEqual(rows[data["chapter"]], "好。")
         self.assertEqual(rows[other["idx"]], other["content"])
 
     def test_preview(self):
@@ -49,7 +50,7 @@ class TextToolsTests(unittest.TestCase):
             self.assertEqual(book["count"], book["total"])
         result = predict([(0, "春", ["前面五个字。", "“啊！”", "后面五个字。"] * 110)], 1, 1)
         self.assertEqual(result["count"], 110)
-        self.assertEqual(len(result["samples"]), 100)
+        self.assertEqual(len(result["samples"]), 110)
         self.assertEqual(result["samples"][0]["before"], "面五个字。")
         self.assertEqual(result["samples"][0]["after"], "后面五个字")
         with self.assertRaises(ValueError):
@@ -78,6 +79,47 @@ class TextToolsTests(unittest.TestCase):
             with self.assertRaises(ApiError):
                 self.service.text_tools("find", dict(request, pattern=bad))
 
+    def test_find_link_edits_only_matching_chapter(self):
+        from types import SimpleNamespace
+        from ebook_crawler.text_tools import prediction_chapter
+        server = SimpleNamespace(service=self.service)
+        key = self.ids[0]
+        first, second = self.service.db.get_all_chapters(key)
+        body = "🌱花开。花开。"
+        self.service.replace_chapter(key, first["idx"], content=body)
+        query = dict(book_ids=[key], mode="regex", pattern="花开", replacement="春来")
+        hit = self.service.text_tools("find", query)["results"][0]
+        self.assertEqual([s["offset"] for s in hit["samples"]], [1, 4])
+        sample = hit["samples"][1]
+        target = dict(book_id=key, chapter=sample["chapter"], revision=sample["revision"])
+        self.assertEqual(prediction_chapter(server, target)["content"], body)
+        prediction_chapter(server, dict(target, content="🌱花开。花落。"))
+        with self.assertRaises(ApiError):
+            prediction_chapter(server, dict(target, content="过期修改"))
+        with self.assertRaises(ApiError):
+            self.service.text_tools("replace", dict(query, revision=hit["revision"], confirm=True))
+        fresh = self.service.text_tools("find", query)["results"][0]
+        self.assertEqual(fresh["count"], 1)
+        self.service.text_tools("replace", dict(query, selected=[0], revision=fresh["revision"], confirm=True))
+        rows = self.service.db.get_all_chapters(key)
+        self.assertEqual(rows[0]["content"], "🌱春来。花落。")
+        self.assertEqual(rows[1]["content"], second["content"])
+
+    def test_multiline_and_selection(self):
+        key = self.ids[0]
+        chapter = self.service.db.get_all_chapters(key)[0]
+        text = "\n".join(f"第{i}处。网" for i in range(8))
+        self.service.replace_chapter(key, chapter["idx"], content=text)
+        query = dict(book_ids=[key], mode="regex", pattern=r"(^|[^\u4e00-\u9fffA-Za-z0-9])网$", replacement=r"\1")
+        found = self.service.text_tools("find", query)["results"][0]
+        self.assertEqual(len(found["samples"]), 8)
+        apply = dict(query, revision=found["revision"], confirm=True)
+        with self.assertRaises(ApiError):
+            self.service.text_tools("replace", dict(apply, selected=[]))
+        self.service.text_tools("replace", dict(apply, selected=[0, 6]))
+        saved = self.service.db.get_chapter(key, chapter["idx"], include_content=True)
+        self.assertEqual(saved["content"], text.replace("0处。网", "0处。").replace("6处。网", "6处。"))
+
     def test_quoted_character(self):
         text = "韩立神『色』平静的说道。"
         unit = _unit_from_marked_sentence(text, split_dialogue=True)
@@ -96,15 +138,13 @@ class TextToolsTests(unittest.TestCase):
             self.service.text_tools("replace", dict(request, revision=hit["revision"], confirm=True))
         self.assertIn("神『色』", self.service.download_info(self.ids[0], "original")[0])
 
-    def test_random_samples_are_grouped_and_ordered(self):
-        from unittest.mock import patch
-        with patch("synthesis.src.novel_tts.frontend.speech.random.randrange", return_value=0):
-            result = predict([(i, str(i), ["一。", "二二。"]) for i in range(123)], 1, 7)
+    def test_all_matches_are_grouped_and_ordered(self):
+        result = predict([(i, str(i), ["一。", "二二。"]) for i in range(123)], 1, 7)
         self.assertEqual(result["count"], 246)
         self.assertEqual([g["length"] for g in result["groups"]], [1, 2])
         for group in result["groups"]:
             self.assertEqual(group["count"], 123)
-            self.assertEqual([s["chapter"] for s in group["samples"]], [*range(1, 100), 122])
+            self.assertEqual([s["chapter"] for s in group["samples"]], list(range(123)))
 
     def test_shared_local_catalog(self):
         import json

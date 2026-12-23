@@ -1812,8 +1812,9 @@
 
   window.onLocalBookAdded = () => refreshDashboard();
 
-  async function openPredictionChapter(book, sample, form, post) {
-    const target = {book_id: book.book_id, chapter: sample.chapter, revision: sample.revision};
+  async function openMatchChapter(book, sample, post, data, updateChapter) {
+    const target = {book_id: book.book_id, chapter: sample.chapter, revision: sample.revision,
+      minimum: data.minimum, maximum: data.maximum};
     const shared = book.book_id.includes(":");
     const dialog = document.createElement("dialog");
     dialog.className = "prediction-editor";
@@ -1825,7 +1826,7 @@
     const [close, save] = $$("button", dialog);
     $("small", dialog).textContent = book.name;
     $("h3", dialog).textContent = sample.title || "正文";
-    $("p", dialog).textContent = "匹配句 · " + sample.text;
+    $("p", dialog).textContent = (sample.offset == null ? "匹配句 · " : "匹配内容 · ") + sample.text;
     save.textContent = shared ? "另存到清洗库" : "保存本章";
     const hint = shared ? "仅修改本章，整本另存为清洗库修订副本，来源保留。" :
       "仅修改本章正文，保存后需重新生成已有的简体版。";
@@ -1853,12 +1854,18 @@
       area.disabled = false;
       status.textContent = hint;
       area.focus();
-      const text = sample.text;
-      const positions = [];
-      for (let i = 0; text && (i = initial.indexOf(text, i)) !== -1; i += text.length) positions.push(i);
-      const score = i => Number(!!sample.before && initial.slice(0, i).endsWith(sample.before)) +
-        Number(!!sample.after && initial.startsWith(sample.after, i + text.length));
-      const start = positions.sort((a, b) => score(b) - score(a))[0];
+      const text = sample.text.replace(/\r\n?/g, "\n");
+      let start;
+      if (sample.offset != null) {
+        // Python indexes Unicode code points, textarea selections use UTF-16.
+        start = Array.from(content).slice(0, sample.offset).join("").replace(/\r\n?/g, "\n").length;
+      } else {
+        const positions = [];
+        for (let i = 0; text && (i = initial.indexOf(text, i)) !== -1; i += text.length) positions.push(i);
+        const score = i => Number(!!sample.before && initial.slice(0, i).endsWith(sample.before)) +
+          Number(!!sample.after && initial.startsWith(sample.after, i + text.length));
+        start = positions.sort((a, b) => score(b) - score(a))[0];
+      }
       if (start !== undefined) {
         area.setSelectionRange(start, start + text.length);
         const mirror = area.cloneNode();
@@ -1880,21 +1887,12 @@
         const result = await post("prediction-chapter", {...target, content: area.value});
         dialog.close();
         showToast(result.copy_id ? "已另存《" + result.title + "》" : "本章正文已保存");
-        await refreshDashboard();
-        if (result.copy_id) {
-          await setupTextTool("predict");
-          const panel = form.closest(".text-tool");
-          for (const box of $$("input[data-book]", panel)) {
-            if (box.value === book.book_id) box.checked = false;
-            if (box.value === result.copy_id) box.checked = true;
-          }
-          $(".tool-books", panel).dispatchEvent(new Event("change"));
-        }
-        form.requestSubmit();
+        await updateChapter(sample.chapter, result);
+        refreshDashboard();
       } catch (error) {
         saving = close.disabled = save.disabled = area.readOnly = false;
         status.textContent = error.message;
-        if (!dialog.open) showToast("正文已保存，请手动刷新预测。");
+        if (!dialog.open) showToast("正文已保存，请重新获取匹配结果。");
       }
     };
   }
@@ -1932,6 +1930,7 @@
       if (value) panel.dataset.busy = "1";
       else delete panel.dataset.busy;
       $$("input,select,button", panel).forEach(el => el.disabled = value);
+      if (!value) for (const item of $$("article", output)) item.updateSelection?.();
     }
     const post = (action, data) => requestJson("/api/text/" + action, {
       method: "POST", body: JSON.stringify(data)
@@ -1961,51 +1960,158 @@
           entry.innerHTML = '<div class="tool-heading"><strong>' + escapeHtml(row.name) +
             ' · ' + description + '</strong></div>';
           const groups = predict ? row.groups : [row];
-          for (const group of groups) {
-            if (!group.samples.length) continue;
+          const rendered = new Map();
+          function updateChapter(chapter, result) {
+            if (result.copy_id) {
+              const box = $$("input[data-book]", books).find(b => b.value === row.book_id);
+              if (box) {
+                box.value = result.copy_id;
+                box.parentElement.lastChild.textContent = result.title;
+              }
+              row.book_id = result.copy_id;
+              row.name = result.title;
+              for (const group of groups) {
+                for (const sample of group.samples) Object.assign(sample, result.mapping[sample.chapter]);
+              }
+              chapter = result.mapping[chapter].chapter;
+            }
+            row.count += result.after.count - result.before.count;
+            row.total += result.after.total - result.before.total;
+            $(".tool-heading strong", entry).textContent = row.name + " · " + row.count +
+              " 条切分句子 · " + data.minimum + "～" + data.maximum + " 字（含） / 共 " + row.total + " 条";
+            const sizes = new Set([...result.before.groups, ...result.after.groups].map(g => g.length));
+            for (const length of sizes) {
+              let group = groups.find(g => g.length === length);
+              if (!group) {
+                group = {length, count: 0, samples: []};
+                groups.push(group);
+                groups.sort((a,b) => a.length - b.length);
+              }
+              const old = result.before.groups.find(g => g.length === length);
+              const fresh = result.after.groups.find(g => g.length === length);
+              group.count += (fresh?.count || 0) - (old?.count || 0);
+              const kept = group.samples.filter(s => s.chapter !== chapter);
+              group.samples = kept.concat(fresh?.samples || [])
+                .sort((a,b) => a.chapter - b.chapter);
+              renderGroup(group);
+            }
+          }
+          function renderGroup(group) {
+            const previous = rendered.get(group.length);
+            if (!group.samples.length) {
+              previous?.remove();
+              rendered.delete(group.length);
+              return;
+            }
             const details = document.createElement("details");
-            details.open = !predict || (groups.length === 1 && results.length === 1);
-            const label = predict ? group.length + " 字 · 共 " + group.count + " 条" +
-              (group.count > 100 ? " · 随机展示 100 条" : "") : "查看前 " + group.samples.length + " 条";
+            details.open = previous?.open ?? (!predict || entry.isConnected || (groups.length === 1 && results.length === 1));
+            const label = predict ? group.length + " 字 · 共 " + group.count + " 条" :
+              "全部匹配 · " + group.samples.length + " 条";
             details.innerHTML = "<summary>" + label + "</summary><ol>" +
-              group.samples.map(s => "<li><small>" + escapeHtml(s.title || "正文") +
+              group.samples.map(s => "<li>" + (predict ? "" : '<input type="checkbox" checked aria-label="替换此处"> ') + "<small>" + escapeHtml(s.title || "正文") +
                 (predict ? " · " + s.length + " 字" : "") + "</small>" +
                 escapeHtml(s.before) + "<mark>" + escapeHtml(s.text) + "</mark>" +
                 escapeHtml(s.after) + (predict ? "" : " → " + escapeHtml(s.value || "（删除）")) +
                 "</li>").join("") + "</ol>";
-            if (predict) {
-              $$("li", details).forEach((item, index) => {
-                const sample = group.samples[index];
-                const link = document.createElement("button");
-                link.type = "button";
-                link.className = "prediction-link";
-                link.title = "打开并编辑所属章节正文";
-                link.setAttribute("aria-label", link.title + " · " + (sample.title || "正文"));
-                link.textContent = "🔗";
-                link.onclick = () => openPredictionChapter(row, sample, form, post);
-                $("small", item).append(link);
-              });
+            $$("li", details).forEach((item, index) => {
+              const sample = group.samples[index];
+              const link = document.createElement("button");
+              link.type = "button";
+              link.className = "prediction-link";
+              link.title = "打开并编辑所属章节正文";
+              link.setAttribute("aria-label", link.title + " · " + (sample.title || "正文"));
+              link.textContent = "🔗";
+              link.onclick = () => openMatchChapter(row, sample, post, data, predict ? updateChapter : refreshMatches);
+              $("small", item).append(link);
+            });
+            if (previous) previous.replaceWith(details);
+            else {
+              const next = groups.find(g => g.length > group.length && rendered.has(g.length));
+              entry.insertBefore(details, next ? rendered.get(next.length) : null);
             }
-            entry.append(details);
+            rendered.set(group.length, details);
           }
+          groups.forEach(renderGroup);
           output.append(entry);
-          if (predict || !row.changed) continue;
+          if (predict || !row.count) continue;
           const button = document.createElement("button");
           button.className = "btn btn-secondary btn-sm";
-          button.textContent = "替换";
-          $(".tool-heading", entry).append(button);
+          let matches = $$("li input", entry);
+          const toggle = document.createElement("label");
+          toggle.innerHTML = '<input type="checkbox" checked> 全选';
+          const master = $("input", toggle);
+          let selected = matches.length;
+          function showSelection() {
+            master.disabled = !matches.length;
+            master.checked = selected > 0 && selected === matches.length;
+            master.indeterminate = selected > 0 && !master.checked;
+            button.textContent = "替换已选 " + selected + " 处";
+            button.disabled = !selected || !row.changed;
+            $(".tool-heading strong", entry).textContent = row.name + " · 共 " + row.count + " 处匹配";
+          }
+          entry.onchange = event => {
+            if (event.target === master) {
+              matches.forEach(box => box.checked = master.checked);
+              selected = master.checked ? matches.length : 0;
+            } else selected += event.target.checked ? 1 : -1;
+            showSelection();
+          };
+          entry.updateSelection = showSelection;
+          showSelection();
+          $(".tool-heading", entry).append(toggle, button);
           const status = document.createElement("p");
           entry.append(status);
+          async function refreshMatches(chapter) {
+            const excluded = new Set();
+            let reviewChapter = false;
+            matches.forEach((box, i) => {
+              if (box.checked) return;
+              const hit = row.samples[i];
+              excluded.add(hit.revision + ":" + hit.offset);
+              if (hit.chapter === chapter) reviewChapter = true;
+            });
+            busy(true);
+            status.textContent = "正在更新本书的匹配结果…";
+            try {
+              // The replacement revision covers the entire book, including unmatched chapters.
+              const {results} = await post("find", {...data, book_ids: [row.book_id]});
+              Object.assign(row, results[0]);
+              renderGroup(row);
+              matches = $$("li input", entry);
+              selected = 0;
+              matches.forEach((box, i) => {
+                const hit = row.samples[i];
+                box.checked = !(reviewChapter && hit.chapter === chapter) &&
+                  !excluded.has(hit.revision + ":" + hit.offset);
+                if (box.checked) selected++;
+              });
+              status.textContent = !matches.length ? "本书已无匹配。" :
+                reviewChapter ? "修改前本章有未勾选项，请重新勾选本章需要替换的内容。" : "";
+            } catch (error) {
+              delete entry.updateSelection;
+              entry.textContent = "《" + row.name + "》正文已保存，请重新查找。" + error.message;
+            } finally {
+              busy(false);
+            }
+          }
           button.onclick = async () => {
-            if (!window.confirm("确认修改《" + row.name + "》的 " + row.changed + " 章正文？\n匹配 " +
-              row.count + " 处，替换为 " + (data.replacement || "（删除）") +
+            const indices = matches.flatMap((box, i) => box.checked ? [i] : []);
+            if (!indices.length) return;
+            const chapters = new Set(indices.map(i => row.samples[i].chapter));
+            if (!window.confirm("确认修改《" + row.name + "》的 " + chapters.size + " 章正文？已选 " +
+              indices.length + " 处，替换为 " + (data.replacement || "（删除）") +
               "。将先备份，旧译文将失效。")) return;
             busy(true);
             status.textContent = "正在备份并替换…";
             try {
               const res = await post("replace", {...data, book_ids: [row.book_id],
-                revision: row.revision, confirm: true});
+                revision: row.revision, confirm: true, selected: indices});
               const info = res.results[0];
+              if (!info.changed) {
+                status.textContent = "选中的匹配项无需修改。";
+                return;
+              }
+              delete entry.updateSelection;
               entry.textContent = "《" + row.name + "》已修改 " + info.changed + " 章。备份位于 " +
                 info.backup_dir + "。" + (info.simplified_invalidated ? "请重新转换简体。" : "") +
                 "要更新合成书库，请重新推送定稿。";
@@ -2013,7 +2119,9 @@
               refreshDashboard();
             } catch (err) {
               status.textContent = err.message;
-            } finally { busy(false); }
+            } finally {
+              busy(false);
+            }
           };
         }
       } catch (err) { output.textContent = err.message; }

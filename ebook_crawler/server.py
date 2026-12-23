@@ -478,7 +478,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._send_json(200, prediction_chapter(self.server, payload))
                 return
             if path in ("/api/text/predict", "/api/text/find", "/api/text/replace"):
-                payload = self._read_json()
+                payload = self._read_json(max_bytes=8 * 1024 * 1024)
                 ids = payload.get("book_ids")
                 if path == "/api/text/predict" and isinstance(ids, list) and any(
                     isinstance(key, str) and ":" in key for key in ids

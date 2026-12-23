@@ -1,7 +1,6 @@
 """语料预览与实际合成共用的文本前端，无需加载模型或音频依赖。"""
 from __future__ import annotations
 
-import random
 from dataclasses import dataclass, field
 
 from . import clean, markup, normalize
@@ -142,7 +141,7 @@ def _prepared_sentences(sentences: list[str]) -> list[tuple[int, str]]:
 
 
 def predict(chapters, minimum, maximum, *, split_markup=False, split_dialogue=True):
-    """按章节和原文顺序计数，每档等概率无放回抽样，按来源位置展示。上下文不跨章。"""
+    """按字数分组，每组按原文顺序保留全部匹配。上下文不跨章。"""
     if type(minimum) is not int or type(maximum) is not int or not 0 <= minimum <= maximum:
         raise ValueError("字数范围应为非负整数，最少字数不能超过最多字数")
     count = total = 0
@@ -165,19 +164,12 @@ def predict(chapters, minimum, maximum, *, split_markup=False, split_dialogue=Tr
                 count += 1
                 group = buckets.setdefault(size, dict(length=size, count=0, samples=[]))
                 group["count"] += 1
-                n = group["count"]
-                slot = n - 1 if n <= 100 else random.randrange(n)
-                if slot < 100:
-                    sample = dict(chapter=index, title=title, length=size, text=text,
-                                  before=joined[max(0, pos - 5):pos], after=joined[end:end + 5],
-                                  position=count)
-                    if n <= 100:
-                        group["samples"].append(sample)
-                    else:
-                        group["samples"][slot] = sample
+                group["samples"].append(dict(
+                    chapter=index, title=title, length=size, text=text,
+                    before=joined[max(0, pos - 5):pos], after=joined[end:end + 5],
+                    position=count,
+                ))
             pos = end
     groups = [buckets[k] for k in sorted(buckets)]
-    for group in groups:
-        group["samples"].sort(key=lambda row: row["position"])
     return dict(count=count, total=total, groups=groups,
                 samples=groups[0]["samples"] if len(groups) == 1 else [])
