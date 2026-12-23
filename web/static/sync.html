@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>同步电子书 · 云台书屋</title>
+<link rel="icon" href="/static/favicon.svg">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;color:#183e33;background:linear-gradient(130deg,#faf7eb,#e4ece4) fixed;font:16px/1.65 system-ui,sans-serif}
+main{width:min(900px,92%);margin:5vh auto}
+a{color:#276350;text-decoration:none}
+h1,h2{font-family:Georgia,"Songti SC",SimSun,serif}
+h1{font-size:clamp(32px,5vw,46px);margin:24px 0 0}
+h2{font-size:21px;margin:0}
+p,small{color:#526a60}
+p{margin:6px 0 20px}
+section,form{background:#fffef9;border:1px solid #153f3220;border-radius:18px;padding:clamp(16px,4vw,30px);margin:18px 0}
+.row,label{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.row{justify-content:space-between}
+input,button{accent-color:#205b49;font:inherit}
+input:not([type=checkbox]){flex:1;min-width:160px;border-radius:9px;border:1px solid #b7c7bc;padding:10px;background:white}
+button{cursor:pointer;background:#174437;color:white;border:0;border-radius:9px;padding:11px 20px}
+button:disabled{opacity:.52;cursor:default}
+input[type=checkbox]{width:18px;height:18px;margin:0}
+#list{max-height:46vh;overflow:auto;margin:16px 0}
+#list label{border-top:1px solid #e2e9e3;padding:13px 4px;cursor:pointer}
+#list span{flex:1;min-width:120px;overflow-wrap:anywhere}
+#list b{display:block;font-weight:500}
+#list strong{font-size:14px;color:#267058}
+.error,#list .error{color:#a53521}
+progress{width:100%;accent-color:#205b49}
+output{display:block;margin-top:10px;overflow-wrap:anywhere}
+</style>
+<main>
+<a href="/">← 云台书屋</a>
+<h1>同步电子书</h1>
+<p>从本机发送到目标书屋。只传书名、作者和当前正文及目录，不传音频、阅读进度、任务或清洗设置。</p>
+<form id="connect">
+<label for="address"><b>目标服务器</b></label>
+<div class="row" style="margin:10px 0">
+<input id="address" required placeholder="192.168.1.20:8111" list="history" autocomplete="off">
+<datalist id="history"></datalist>
+<button id="handshake">握手连接</button>
+</div>
+<small>仅在可信局域网使用。目标端需更新并用 --lan 启动，HTTP 传输未加密。可从输入框选择最近连接的地址。</small>
+<output id="status"></output>
+</form>
+<section id="books" hidden>
+<h2>选择本机书籍</h2>
+<p>爬虫与清洗优先发送已生成的简体版。相同版本跳过，同名书内容有变化时另存一本。</p>
+<div class="row">
+<label><input type="checkbox" id="all">全选可同步书籍</label>
+<input id="filter" type="search" placeholder="按书名筛选" aria-label="按书名筛选">
+</div>
+<div id="list"></div>
+<div class="row"><b id="count"></b><button id="send" disabled>确认同步</button></div>
+<output id="summary"></output>
+<progress hidden id="progress" aria-label="同步进度"></progress>
+</section>
+</main>
+<script src="/static/sync.js"></script>
+</html>

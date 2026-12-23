@@ -5871,7 +5871,8 @@ input[type="checkbox"] {
 .home-desk small { opacity:.72; letter-spacing:.12em; }
 .home-desk strong { margin:54px 0 10px; font:600 26px var(--serif); }
 .home-desk span { font-size:14px; line-height:1.65; opacity:.8; }
-.home-desk nav a:last-child { background:#f8eddb; color:#674320; }
+.home-desk nav a[href="#synthesis"] { background:#f8eddb; color:#674320; }
+.home-desk nav a[href="/static/sync.html"] { grid-column:1; background:#dcece5; color:#174437; }
 #synthDesk { width:min(680px,94vw); max-height:90svh; padding:clamp(18px,4vw,32px); border:0; border-radius:20px; color:#173e32; background:#fffdf7; box-shadow:0 20px 70px #09241933; }
 #synthDesk::backdrop { background:#102c25a6; }
 #synthDesk header,#synthDesk footer,.synth-source { display:flex; align-items:center; justify-content:space-between; gap:12px; }

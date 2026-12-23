@@ -1012,6 +1012,7 @@ class Database:
         original_file: str | None = None,
         chapters: list[dict[str, Any]],
         serial_status: str = "unknown",
+        complete_snapshot: bool = False,
     ) -> dict[str, Any]:
         now = now_utc()
         with self._connection() as connection:
@@ -1045,6 +1046,9 @@ class Database:
                 ),
             )
             self._insert_catalog_rows(connection, book_id, chapters)
+            if complete_snapshot:
+                self._refresh_book_counts(connection, book_id)
+                connection.execute("UPDATE books SET completed_at = ? WHERE id = ?", (now, book_id))
         book = self.get_book(book_id)
         assert book is not None
         return book

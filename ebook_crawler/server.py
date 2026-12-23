@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import secrets
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .errors import ApiError
+from .book_sync import dispatch_sync, ReaderError
 from reader_app.worker import LocalSpeech
 from reader_app.routes import dispatch_reader
 from reader_app.shelf import Shelf, publish_cleaned
@@ -42,6 +44,8 @@ class AdminServer(ThreadingHTTPServer):
         self.local_speech = LocalSpeech(service.db)
         self.web_dir = Path(web_dir).resolve()
         self.lan_pages = False
+        self.sync_id = secrets.token_hex(16)
+        self.sync_session = None
         super().__init__(address, handler)
         self.local_speech.set_public_address(*self.server_address[:2])
 
@@ -345,6 +349,12 @@ class AdminHandler(BaseHTTPRequestHandler):
         try:
             path = self._route_path()
             if self._handle_tts_request(path):
+                return
+            if path.startswith("/api/sync/"):
+                try:
+                    self._send_json(200, dispatch_sync(self, path))
+                except ReaderError as exc:
+                    raise ApiError(exc.message, exc.status) from exc
                 return
             if dispatch_reader(self):
                 return
