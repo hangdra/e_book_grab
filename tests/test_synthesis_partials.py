@@ -145,6 +145,48 @@ class SynthesisPartialsTest(unittest.TestCase):
         self.assertEqual(record.call_args.args[0], 1)
         self.assertEqual(record.call_args.args[2], 1.0)
 
+    def test_revision_partial_index(self):
+        import numpy as np
+        from novel_tts.services import library, partials
+        synth = self.synth
+        self.enterContext(patch.object(synth, "_engine_for", return_value=SimpleNamespace(name="mock")))
+        folder = self.root / "voices" / "test" / "partial"
+        pending = {}
+        options = dict(voice=synth.VoiceAsset("test", "test", "preset"), auto_markup=False)
+        synth.synthesize_groups_streaming(
+            [["春风来了。", "天气很好。"]], partial_dir=folder, group_keys=[(1, 0)],
+            previous_parts=lambda items, rate: {i: np.ones(30+i) for i, _, _ in items},
+            index_rows=[pending], **options)
+        partials.refresh_index(folder, pending)
+        db = folder / "parts.sqlite3"
+        self.assertTrue(db.exists())
+        ctx = dict(book_id="new", variant="test", meta=dict(work_id="shared"))
+        self.enterContext(patch.object(library, "_load_index", return_value={
+            "books": {"old": {"work_id": "shared"}}}))
+        self.enterContext(patch.object(library, "_book_dir_key", side_effect=str))
+        self.enterContext(patch.object(library, "locate", return_value=self.root))
+        self.enterContext(patch.object(library, "_read_book", return_value={"chapters": {}}))
+        lookup = library._previous_audio([(ctx, 7, 0, 0, [], {})])
+        hits = {}
+        def revision(items, rate):
+            hits.update(lookup(items, rate))
+            return {i: hits.get(i, np.zeros(20)) for i, _, _ in items}
+        with patch.object(partials, "index_completed", side_effect=AssertionError):
+            synth.synthesize_groups_streaming(
+                [["天气很好。", "春雨来了。"]], partial_dir=self.root / "new",
+                group_keys=[(7, 0)], previous_parts=revision, **options)
+        self.assertEqual(list(hits), [0])
+        self.assertEqual(len(hits[0]), 31)
+        print(db.resolve())
+        db.unlink()
+        recovered = {}
+        partials.refresh_index(folder, found=recovered)
+        self.assertEqual(len(recovered), 2)
+        print(folder.resolve())
+        library.delete_partials("old1")
+        self.assertFalse(db.exists())
+        self.assertFalse(folder.exists())
+
     def test_old_part_keeps_sentence_positions(self):
         import json
         import numpy as np

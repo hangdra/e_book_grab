@@ -2847,6 +2847,23 @@ def _previous_audio(window):
                for ctx in {id(row[0]): row[0] for row in window}.values()):
         return None
 
+    def previous_partials(ctx, work_id):
+        # 同一任务的各窗口共享位置索引，允许章节和块整体移位。
+        if "_previous_partials" not in ctx:
+            found = {}
+            for old_id, entry in books:
+                if not work_id or entry.get("work_id") != work_id:
+                    continue
+                if _book_dir_key(old_id) == _book_dir_key(ctx["book_id"]):
+                    continue
+                try:
+                    folder = _variant_dir(old_id, ctx["variant"]) / "partial"
+                    partials.refresh_index(folder, found=found)
+                except OSError:
+                    continue
+            ctx["_previous_partials"] = found
+        return ctx["_previous_partials"]
+
     @lru_cache(maxsize=64)
     def sources(book_id, work_id, variant, chapter, title):
         found = {}
@@ -2890,7 +2907,17 @@ def _previous_audio(window):
         hits = {}
         for i, group, key in requests:
             ctx, chapter, _, _, _, row = window[group]
-            match = sources(ctx["book_id"], _work_id(ctx["meta"]), ctx["variant"],
+            work_id = _work_id(ctx["meta"])
+            location = previous_partials(ctx, work_id).get(key)
+            if location:
+                try:
+                    pcm = partials.read_indexed(*location)
+                    if pcm is not None:
+                        hits[i] = pcm
+                        continue
+                except (OSError, ValueError):
+                    pass
+            match = sources(ctx["book_id"], work_id, ctx["variant"],
                             chapter, row.get("title")).get(key)
             if not match:
                 continue
@@ -3068,6 +3095,8 @@ def _run_contexts(
                     )
                     # 最终块已原子落盘：这一块的中间片段文件不再需要，删掉。
                     partials.discard(ctx["partial_dir"], chapter, chunk)
+                    ctx.get("_index_rows", {}).pop(
+                        partials.part_path(ctx["partial_dir"], chapter, chunk), None)
                     try:
                         estimate_service.record_manifest(manifest)
                     except Exception:  # noqa: BLE001
@@ -3512,6 +3541,7 @@ def _run_contexts(
                     partial_dirs=[entry[0]["partial_dir"] for entry in window],
                     group_keys=[(entry[1], entry[2]) for entry in window],
                     previous_parts=_previous_audio(window),
+                    index_rows=[entry[0].setdefault("_index_rows", {}) for entry in window],
                     context_breaks=context_breaks,
                 )
                 with _JOBS_LOCK:
@@ -3635,6 +3665,9 @@ def _run_contexts(
         write_queue.put(None)
         write_queue.join()
         writer.join(timeout=5.0)
+        for ctx in contexts:
+            if "_index_rows" in ctx:
+                partials.refresh_index(ctx["partial_dir"], ctx.pop("_index_rows"))
         if writer_failed.is_set() and status != "error":
             err = writer_errors[0] if writer_errors else RuntimeError("写入朗读语料失败")
             status = "error"
@@ -3872,6 +3905,7 @@ def _purge_chapter_files(book_id: str, chapter: int) -> None:
                     path.unlink()
                 except OSError:
                     pass
+            partials.refresh_index(partial_dir)
     for variant in (data.get("voices") or {}):
         with _SUMMARY_LOCK:
             _SUMMARY_CACHE.pop((book_id, variant, chapter), None)

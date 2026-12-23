@@ -12,6 +12,9 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+from contextlib import closing
 import struct
 from pathlib import Path
 from typing import BinaryIO
@@ -31,7 +34,9 @@ def _new_header(
 ) -> bytes:
     payload = {"v": HEADER_VERSION, "hash": chunk_hash, "config": config_key}
     if params:
-        payload["params"] = params
+        payload["params"] = params.copy()
+        if "sentence_index" in params:
+            payload["sentence_index"] = payload["params"].pop("sentence_index")
     return (
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         + b"\n"
@@ -43,6 +48,7 @@ def open_for_resume(
     chunk_hash: str,
     config_key: str,
     params: dict | None = None,
+    indexed: dict | None = None,
 ) -> tuple[BinaryIO, dict[tuple[int, int], tuple[int, int]]]:
     """打开/新建块中间文件，返回 (句柄, {(句下标, 片段下标): (数据偏移, 采样数)})。"""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,6 +85,11 @@ def open_for_resume(
                         break
                     handle.seek(end)
                     parts[(sentence_index, part_index)] = (data_pos, n_samples)
+                    if indexed is not None and header.get("sentence_index"):
+                        row = header["sentence_index"].get(str(sentence_index), {})
+                        key = row.get("parts", {}).get(str(part_index))
+                        if key and row.get("md5"):
+                            indexed[key] = (row["md5"], data_pos, n_samples)
                 handle.seek(0, 2)
             else:
                 handle.close()
@@ -106,6 +117,84 @@ def read_header(path: Path) -> dict | None:
         return header if isinstance(header, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def index_completed(path: Path, found: dict) -> None:
+    """只索引实际写完的记录。跳过 PCM，不修复或截断历史文件。"""
+    try:
+        with path.open("rb") as handle:
+            stat = os.fstat(handle.fileno())
+            header = json.loads(handle.readline())
+            if header.get("v") != HEADER_VERSION:
+                return
+            index = header.get("sentence_index")
+            if not index:
+                return
+            while len(record := handle.read(_RECORD.size)) == _RECORD.size:
+                sentence, piece, count = _RECORD.unpack(record)
+                offset = handle.tell()
+                end = offset + count * 2
+                if end > stat.st_size:
+                    break
+                key = index[str(sentence)]["parts"][str(piece)]
+                if count and isinstance(key, str):
+                    found[key] = (index[str(sentence)]["md5"], offset, count)
+                handle.seek(end)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+
+
+def sync_index(folder, pending=None, found=None):
+    """任务结束批量写入。异常中断后只补扫大小或时间变化的文件。"""
+    if not folder.is_dir():
+        return
+    with os.scandir(folder) as entries:
+        files = {e.name: e.stat() for e in entries if e.name.endswith(".part")
+                 and e.is_file(follow_symlinks=False)}
+    db = folder / "parts.sqlite3"
+    if not files:
+        db.unlink(missing_ok=True)
+        return
+    with closing(sqlite3.connect(db, timeout=1)) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS chunks(name TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, records TEXT)")
+        saved = dict((name, (size, mtime)) for name, size, mtime in
+                     conn.execute("SELECT name,size,mtime FROM chunks"))
+        conn.executemany("DELETE FROM chunks WHERE name=?", [(n,) for n in saved.keys() - files.keys()])
+        for name, stat in files.items():
+            path = folder / name
+            stamp = (stat.st_size, stat.st_mtime_ns)
+            if saved.get(name) == stamp:
+                if found is None:
+                    continue
+                rows = json.loads(conn.execute("SELECT records FROM chunks WHERE name=?", (name,)).fetchone()[0])
+            else:
+                rows = (pending or {}).get(path)
+                if not rows or max(v[1] + v[2]*2 for v in rows.values()) != stat.st_size:
+                    rows = {}
+                    index_completed(path, rows)
+                conn.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?)",
+                             (name, *stamp, json.dumps(rows)))
+            if found is not None:
+                for key, (_, offset, count) in rows.items():
+                    found.setdefault(key, (path, stat, offset, count))
+
+
+def refresh_index(folder, pending=None, found=None):
+    try:
+        sync_index(folder, pending, found)
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
+        # 索引是缓存，不能阻断合成或覆盖断点。
+        return
+
+
+def read_indexed(path, stat, offset, count):
+    with path.open("rb") as handle:
+        current = os.fstat(handle.fileno())
+        if (current.st_size != stat.st_size
+                or current.st_mtime_ns != stat.st_mtime_ns):
+            return None
+        pcm = read_part(handle, offset, count)
+        return pcm if len(pcm) == count else None
 
 
 def append_part(

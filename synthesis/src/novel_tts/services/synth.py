@@ -1414,6 +1414,7 @@ def synthesize_groups_streaming(
     partial_dirs: list[str | Path | None] | None = None,
     group_keys: list[tuple[int, int]] | None = None,
     previous_parts: Callable | None = None,
+    index_rows: list[dict] | None = None,
     context_breaks: Iterable[int] | None = None,
 ) -> dict:
     """任务级按预计时长排序的流式合成：块完成一个就回调一个。
@@ -1525,7 +1526,14 @@ def synthesize_groups_streaming(
         ]
 
     def _header(g):
-        return dict(config_sig, embedded_char_v2=g not in legacy_groups)
+        index = {}
+        for i in group_part_ids[g]:
+            sentence, piece = part_idents[i]
+            row = index.setdefault(str(sentence), {"parts": {}})
+            if "md5" not in row:
+                row["md5"] = hashlib.md5(groups[g][sentence].encode("utf-8")).hexdigest()
+            row["parts"][str(piece)] = part_keys[i]
+        return dict(config_sig, embedded_char_v2=g not in legacy_groups, sentence_index=index)
 
     # 把每个块拆成引擎最小合成片段，记录 片段 -> 块 的归属和块内顺序。
     part_keys: list[str] = []
@@ -1744,6 +1752,11 @@ def synthesize_groups_streaming(
                 chunk_files[group_index] = handle
         with handle if persistent else nullcontext(handle):
             part_meta[part_id] = partials.append_part(handle, *part_idents[part_id], piece)
+        if persistent and index_rows is not None:
+            sentence, _ = part_idents[part_id]
+            digest = hashlib.md5(groups[group_index][sentence].encode("utf-8")).hexdigest()
+            index_rows[group_index].setdefault(path, {})[part_keys[part_id]] = (
+                digest, *part_meta[part_id])
         part_ready[part_id] = True
         part_event = (
             group_index,
@@ -1782,8 +1795,9 @@ def synthesize_groups_streaming(
             path = partials.part_path(directory, chapter, chunk)
             if not path.exists():
                 continue
+            indexed = {} if index_rows is not None else None
             handle, available = partials.open_for_resume(
-                path, group_hashes[group_index], config_key, _header(group_index)
+                path, group_hashes[group_index], config_key, _header(group_index), indexed
             )
             handle.close()
             expected_keys = {part_idents[part_id] for part_id in part_ids}
@@ -1793,6 +1807,8 @@ def synthesize_groups_streaming(
                 path.unlink(missing_ok=True)
                 continue
             chunk_paths[group_index] = path
+            if index_rows is not None and indexed:
+                index_rows[group_index][path] = indexed
             for part_id in part_ids:
                 meta = available.get(part_idents[part_id])
                 if meta is None:

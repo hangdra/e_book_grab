@@ -863,7 +863,7 @@
     }
     const message = '确定删除《' + (d.name || d.book_id) + '》的全部中间生成数据？\n\n' +
       '将删除 ' + fmtInt(files) + ' 个未最终落盘的中间文件（' + fmtBytes(bytes) + '）。\n' +
-      '只删除本地中间文件，不影响已生成的最终语料；删除后这些块下次合成需要重新生成。';
+      '将一并删除中间音频和复用索引。修订版将无法再从这些文件复用片段。已生成的最终语料不受影响。';
     if (!confirm(message)) return;
     S.deleting = true;
     stopPreview();
