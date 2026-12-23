@@ -1043,6 +1043,14 @@ class LibraryService:
                     runs.append((int(row["id"]), name, ts))
             self.db.save_content_script_runs(runs)
 
+    def text_tools(self, action: str, payload: dict) -> dict:
+        from .text_tools import run
+
+        if action == "replace":
+            with self._state_lock:
+                return run(self, action, payload)
+        return run(self, action, payload)
+
     def clean_books_with_preprocess(self, payload: Any) -> dict[str, Any]:
         """用当前勾选的预处理脚本清洗选中的电子书（卷 / 章 / 正文）。
 
@@ -2674,9 +2682,11 @@ class LibraryService:
         )
         message = f"《{book['title']}》爬取完成，共 {total} 章"
         self.db.update_task(task_id, progress=1.0, message=message)
-        self.db.finish_task(task_id, status="completed", message=message)
-        logger.info(message)
-        self._after_crawl_completed(book_id)
+        # 切换到自动转换时，不允许正文替换或书库快照误认为该书已空闲。
+        with self._state_lock:
+            self.db.finish_task(task_id, status="completed", message=message)
+            logger.info(message)
+            self._after_crawl_completed(book_id)
 
     def _book_original_is_simplified(self, book_id: str) -> bool:
         """判断整本原文是否已是简体。
@@ -3059,17 +3069,18 @@ class LibraryService:
                 if provider_chars
                 else requested_provider
             )
-            self.db.update_book(
-                book_id,
-                simplified_status="done",
-                simplified_file=None,
-                simplified_error=None,
-                simplified_progress=1.0,
-                simplified_provider=used_provider,
-            )
-            message = f"《{book['title']}》简体版转换完成"
-            self.db.update_task(task_id, progress=1.0, message=message)
-            self.db.finish_task(task_id, status="completed", message=message)
+            with self._state_lock:
+                self.db.update_book(
+                    book_id,
+                    simplified_status="done",
+                    simplified_file=None,
+                    simplified_error=None,
+                    simplified_progress=1.0,
+                    simplified_provider=used_provider,
+                )
+                message = f"《{book['title']}》简体版转换完成"
+                self.db.update_task(task_id, progress=1.0, message=message)
+                self.db.finish_task(task_id, status="completed", message=message)
             logger.info(message)
         except TaskPaused:
             self._handle_convert_paused(task_id, book_id)
@@ -3089,13 +3100,14 @@ class LibraryService:
 
     def _handle_convert_failure(self, task_id: str, book_id: str | None, message: str) -> None:
         error = _truncate(message or "转换失败")
-        if book_id:
-            self.db.update_book(
-                book_id,
-                simplified_status="failed",
-                simplified_error=error,
-            )
-        self.db.finish_task(task_id, status="failed", message="转换失败", error=error)
+        with self._state_lock:
+            if book_id:
+                self.db.update_book(
+                    book_id,
+                    simplified_status="failed",
+                    simplified_error=error,
+                )
+            self.db.finish_task(task_id, status="failed", message="转换失败", error=error)
 
     def _handle_convert_paused(self, task_id: str, book_id: str | None) -> None:
         task = self.db.get_task(task_id)
@@ -5052,8 +5064,11 @@ class LibraryService:
         return notices
 
     def dashboard(self) -> dict[str, Any]:
-        books = self.db.list_books()
-        active_tasks = self.db.list_active_tasks()
+        # 后台先写完书籍状态再结束任务。先取任务，避免把旧的 converting
+        # 和更新后的空任务列表拼在一起。
+        with self._state_lock:
+            active_tasks = self.db.list_active_tasks()
+            books = self.db.list_books()
         active_by_book: dict[str, dict[str, Any]] = {}
         for task in active_tasks:
             book_id = task.get("book_id")

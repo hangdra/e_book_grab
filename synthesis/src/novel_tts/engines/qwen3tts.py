@@ -25,6 +25,8 @@ from typing import Any
 
 import numpy as np
 
+from . import performance
+
 from ..assets import store
 from ..assets.model import VoiceAsset
 from ..platform import audio, paths
@@ -145,6 +147,30 @@ def _codec_groups(items: list, budget: int) -> list[list[int]]:
     return groups
 
 
+def _codec_keep(items, count, budget):
+    # 保留最后一条真实语料所在的完整解码组，避免改变卷积的批形状。
+    for group in _codec_groups(items, budget):
+        if group[-1] >= count - 1:
+            return group[-1] + 1
+    return len(items)
+
+
+def _codec_plan(items, budget, optimize):
+    groups = _codec_groups(items, budget)
+    if not optimize or len(groups) < 2:
+        return groups
+    # 从最长的开始装，优先保留紧张的长句组容量，输出按原下标归位。
+    lengths = [_codes_frames(item) for item in items]
+    order = sorted(range(len(items)), key=lengths.__getitem__, reverse=True)
+    packed = [[order[i] for i in group]
+              for group in _codec_groups([items[i] for i in order], budget)]
+
+    def cost(plan):
+        return sum(len(group) * max(lengths[i] for i in group) for group in plan)
+
+    return packed if len(packed) <= len(groups) and cost(packed) < cost(groups) else groups
+
+
 def _install_codec_limit(model) -> None:
     """把整批 codec 解码拆成小批，避免单次请求把显存打满。
 
@@ -172,7 +198,7 @@ def _install_codec_limit(model) -> None:
             or not all(isinstance(it, dict) and "audio_codes" in it for it in items)
         ):
             return original(items, *args, **kwargs)
-        groups = _codec_groups(list(items), budget)
+        groups = _codec_plan(items, budget, performance.enabled("codec_sort"))
         if len(groups) <= 1:
             return original(items, *args, **kwargs)
         wavs_by_index: dict[int, Any] = {}
@@ -187,6 +213,7 @@ def _install_codec_limit(model) -> None:
 
     tok.decode = types.MethodType(limited_decode, tok)
     tok._novel_tts_codec_limit = True
+    tok._novel_tts_codec_budget = budget
 
 
 def _release_cuda_cache(min_mb: int = 256) -> None:
@@ -385,7 +412,7 @@ def _official_batch_limit(model, max_new_tokens: int, count: int) -> int:
         return count
 
 
-def _run_chunked_batches(model, count: int, max_tokens_at, call):
+def _run_chunked_batches(model, count: int, max_tokens_at, call, *, refill=False):
     """调用 call(indices) -> (wavs, sr)，显存不足/图预算不足时自动拆小批。"""
     try:
         from .qwen3tts_graph import GraphBudgetExceeded  # noqa: PLC0415
@@ -396,6 +423,60 @@ def _run_chunked_batches(model, count: int, max_tokens_at, call):
     wavs_all: list = []
     sr_out = 0
 
+    def measured(indices, count, runner=None):
+        if runner is not None:
+            runner.last_perf = None
+        start = time.perf_counter()
+        # 仅在持有引擎锁的批次内计时，退出时恢复 tokenizer 原有方法。
+        tokenizer = getattr(getattr(model, "model", None), "speech_tokenizer", None)
+        decode = getattr(tokenizer, "decode", None)
+        decode_sec = 0.0
+        skipped = 0
+        trim = (count < len(indices) and performance.enabled("codec_trim")
+                and getattr(tokenizer, "_novel_tts_codec_limit", False))
+
+        def timed_decode(*args, **kwargs):
+            nonlocal decode_sec, skipped
+            begin = time.perf_counter()
+            # 仅裁掉 run() 追加的尾部补位，保留真实重复文本及克隆参考码。
+            if (trim and args and isinstance(args[0], (list, tuple))
+                    and len(args[0]) == len(indices)
+                    and all(isinstance(item, dict) and "audio_codes" in item for item in args[0])):
+                keep = _codec_keep(args[0], count, tokenizer._novel_tts_codec_budget)
+                skipped = len(indices) - keep
+                args = (args[0][:keep], *args[1:])
+            result = decode(*args, **kwargs)
+            decode_sec += time.perf_counter() - begin
+            return result
+
+        instrument = runner is not None and decode and (trim or performance.enabled("graph_metrics"))
+        if instrument:
+            local = "decode" in vars(tokenizer)
+            tokenizer.decode = timed_decode
+        if runner is not None:
+            runner.real_count = count if performance.enabled("real_eos") else None
+        try:
+            part, sr = call(indices)
+        finally:
+            if runner is not None:
+                runner.real_count = None
+            if instrument:
+                if local:
+                    tokenizer.decode = decode
+                else:
+                    del tokenizer.decode
+        try:
+            elapsed = time.perf_counter() - start
+            graph = getattr(runner, "last_perf", None)
+            if graph:
+                graph["codec_skipped"] = skipped
+                graph["decode_sec"] = decode_sec
+                graph["useful"] = sum(graph.pop("lengths")[:count])
+            performance.record(count, elapsed, sum(len(w) for w in part[:count]) / sr, graph, started=start)
+        except Exception:
+            logger.debug("批次性能统计失败", exc_info=True)
+        return part, sr
+
     def run(indices: list[int]) -> None:
         nonlocal sr_out
         if not indices:
@@ -404,6 +485,20 @@ def _run_chunked_batches(model, count: int, max_tokens_at, call):
         max_tokens = max(int(max_tokens_at(i)) for i in indices)
         if _graph_runner_active(model):
             target = _graph_batch_target()
+            runner = _talker_of(model)._novel_tts_graph
+            if (refill and target > 1 and len(indices) == 2 * target and max_tokens <= 384
+                    and runner.backend == "manual" and performance.enabled("incremental_penalty")):
+                runner.refill_width = target
+                try:
+                    # 先调度较长句，缩短最后一批等待。返回时恢复原顺序。
+                    part, sr = measured(indices[::-1], len(indices), runner)
+                    wavs_all.extend(reversed(part))
+                    sr_out = int(sr)
+                    return
+                except GraphBudgetExceeded:
+                    pass
+                finally:
+                    runner.refill_width = None
             if len(indices) > target:
                 for start in range(0, len(indices), target):
                     run(indices[start : start + target])
@@ -413,10 +508,11 @@ def _run_chunked_batches(model, count: int, max_tokens_at, call):
                 # 固定批形状：2..N 句一律补到 batch_size，只捕获一张图、永不驱逐。
                 padded.extend([indices[-1]] * (target - len(padded)))
             try:
-                part, sr = call(padded)
+                part, sr = measured(padded, len(indices), _talker_of(model)._novel_tts_graph)
             except GraphBudgetExceeded as exc:
                 # 不再拆小批去捕获新形状：直接停用图路径，整批改走安全官方分片。
                 logger.warning("CUDA Graph 不可用，停用图路径并改用官方分片: %s", exc)
+                performance.count(downgrades=1)
                 _disable_graph(model)
                 run(indices)
                 return
@@ -427,6 +523,7 @@ def _run_chunked_batches(model, count: int, max_tokens_at, call):
         if not _graph_runner_active(model):
             limit = _official_batch_limit(model, max_tokens, len(indices))
             if limit < len(indices):
+                performance.count(downgrades=1)
                 logger.warning(
                     "显存紧张，批 %d 拆为 %d + %d 走官方解码",
                     len(indices),
@@ -436,7 +533,7 @@ def _run_chunked_batches(model, count: int, max_tokens_at, call):
                 run(indices[:limit])
                 run(indices[limit:])
                 return
-        part, sr = call(indices)
+        part, sr = measured(indices, len(indices))
         wavs_all.extend(part)
         if sr:
             sr_out = int(sr)
@@ -898,7 +995,10 @@ class Qwen3TTSEngine(TTSEngine):
             return []
         if len(jobs) == 1:
             text, voice = jobs[0]
-            return [self.synthesize(text, voice, speed=speed, sample_rate=sample_rate, sampling=sampling)]
+            started = time.perf_counter()
+            wave = self.synthesize(text, voice, speed=speed, sample_rate=sample_rate, sampling=sampling)
+            performance.record(1, time.perf_counter() - started, len(wave) / sample_rate, started=started)
+            return [wave]
 
         custom_ok = custom_available() and all((v.design or {}).get("speaker") for _, v in jobs)
         if custom_ok:
@@ -932,6 +1032,7 @@ class Qwen3TTSEngine(TTSEngine):
                     len(texts),
                     lambda i: max_tokens[i],
                     _call_custom,
+                    refill=performance.enabled("continuous"),
                 )
             _release_cuda_cache()
             return [self._post(np.asarray(w, dtype=np.float32), int(sr), sample_rate, speed) for w in wavs]

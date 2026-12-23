@@ -31,17 +31,22 @@ def _default_batch_size() -> int:
     保持主服务不加载 torch 的约束。没有 NVIDIA GPU / 查询失败时回退旧的默认 6。
     """
     raw = os.environ.get("NOVEL_TTS_BATCH_SIZE")
-    if raw not in (None, ""):
-        return max(1, min(32, _env_int("NOVEL_TTS_BATCH_SIZE", 6)))
+    if raw not in (None, "", "auto"):
+        return max(1, min(48, _env_int("NOVEL_TTS_BATCH_SIZE", 6)))
     try:
+        device = os.getenv("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=2,
+            ["nvidia-smi", "-i", device, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout
-        line = next((row.strip() for row in out.splitlines() if row.strip()), "")
-        vram_mb = int(float(line))
+        name, memory = out.strip().rsplit(",", 1)
+        vram_mb = int(float(memory))
+        if raw == "auto":
+            from .batch_tuning import latest
+            profile = latest(name, vram_mb)
+            if profile and profile["recommended"]:
+                return profile["recommended"]
     except Exception:  # noqa: BLE001
         return 6
     if vram_mb >= 14000:

@@ -4,7 +4,7 @@ import io
 import re
 import sqlite3
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -266,7 +266,7 @@ class RunChapterCleaningTests(_BookFixture):
         self.assertNotIn("第一章开端", a_text)
         self.assertIn("    正文一", a_text)
 
-        with sqlite3.connect(report.backup_dir / "library.sqlite3") as connection:
+        with closing(sqlite3.connect(report.backup_dir / "library.sqlite3")) as connection:
             old_content = connection.execute(
                 """
                 SELECT cc.content
@@ -283,7 +283,7 @@ class RunChapterCleaningTests(_BookFixture):
             )
             self.assertEqual(backup_txt, old_txts[book["id"]])
 
-        with sqlite3.connect(self.data_dir / "library.sqlite3") as connection:
+        with closing(sqlite3.connect(self.data_dir / "library.sqlite3")) as connection:
             self.assertEqual(
                 connection.execute(
                     "SELECT COUNT(*) FROM chapter_keyword_applications"

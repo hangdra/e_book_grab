@@ -701,6 +701,14 @@
     .sync-top{ grid-template-columns:1fr; }
     #voicesDialog .sync-top{ grid-template-columns:1fr; }
   }
+
+[data-local-books] {margin: 12px 0; padding: 12px; border: 1px solid var(--line,#ccc); border-radius: 10px;}
+[data-local-books] summary {cursor: pointer; font-weight: 600;}
+[data-local-books][open] summary {margin-bottom: 10px;}
+[data-local-books] > div {max-height: 260px; overflow: auto;}
+[data-local-books] p {font-size: 13px; margin: 8px 0;}
+.shared-row {display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 6px 0; overflow-wrap: anywhere;}
+.shared-row button {flex-shrink: 0;}
 </style>
 </head>
 <body>
@@ -763,6 +771,12 @@
         <button class="btn primary" id="btnAddBook">＋ 新增书籍</button>
       </div>
     </div>
+        <details data-local-books="reader" hidden>
+          <summary>本机共享书籍</summary>
+          <button type="button" class="btn btn-secondary btn-sm">刷新共享列表</button>
+          <p role="status">按需加入当前书库，保留来源版本。只在本机显示。</p>
+          <div></div>
+        </details>
     <div class="book-grid" id="books"></div>
     <div class="empty" id="booksEmpty" hidden>
       <div class="big">📚</div>
@@ -2676,6 +2690,8 @@
   });
 
   /* ---------------- 上传 ---------------- */
+
+  window.onLocalBookAdded = () => load(true);
 
   async function uploadFiles(files) {
     const list = Array.from(files || []).filter(f => /\.(txt|text|md)$/i.test(f.name));
@@ -5684,5 +5700,6 @@
   }, 30000);
 })();
 </script>
+<script src="/static/local-books.js" defer></script>
 </body>
 </html>

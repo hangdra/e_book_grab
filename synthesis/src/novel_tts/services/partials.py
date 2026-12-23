@@ -49,7 +49,7 @@ def open_for_resume(
     parts: dict[tuple[int, int], tuple[int, int]] = {}
     handle: BinaryIO | None = None
     if path.exists():
-        handle = open(path, "r+b", buffering=0)
+        handle = open(path, "r+b")
         try:
             line = handle.readline()
             try:
@@ -134,3 +134,38 @@ def discard(directory: str | Path, chapter: int, chunk: int) -> None:
         part_path(directory, chapter, chunk).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+class RetryLedger:
+    """只保存未解决片段的最后一次 seed。单写者与合成任务共用生成锁。"""
+
+    def __init__(self, directories):
+        self.rows = {}
+        for folder in set(directories):
+            path = folder / "retry-seeds.json"
+            if path.is_file():
+                self.rows[folder] = json.loads(path.read_text("utf8"))
+
+    def __bool__(self):
+        return any(self.rows.values())
+
+    def get(self, key):
+        folder, part = key
+        return self.rows.get(folder, {}).get(part)
+
+    def update(self, keys, seed):
+        dirty = set()
+        for folder, part in keys:
+            items = self.rows.setdefault(folder, {})
+            if seed is None:
+                if items.pop(part, None) is None:
+                    continue
+            else:
+                items[part] = seed
+            dirty.add(folder)
+        for folder in dirty:
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / "retry-seeds.json"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.rows[folder]), "utf8")
+            tmp.replace(path)

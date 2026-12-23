@@ -77,3 +77,101 @@ class SynthesisPartialsTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 partials.open_for_resume(path, "hash", "config")
         self.assertEqual(path.read_bytes(), original)
+
+    def test_compact_after_reuse_and_stop(self):
+        import numpy as np
+        synth = self.synth
+        calls = []
+
+        def run_batch(jobs, sampling, **kwargs):
+            calls.append((len(jobs), sampling.seed))
+            return [np.ones(1000, dtype=np.float32) for _ in jobs]
+
+        engine = SimpleNamespace(name="mock", synthesize_batch=run_batch)
+        self.enterContext(patch.object(synth, "_engine_for", return_value=engine))
+        self.enterContext(patch.object(synth, "settings", replace(synth.settings, batch_size=4)))
+        check = self.enterContext(patch.object(synth.quality, "check_audio"))
+        check.return_value = synth.quality.QualityReport(ok=False, issues=["test"])
+        options = dict(groups=[["甲。", "乙。"]] * 8, auto_markup=False,
+                       voice=synth.VoiceAsset("test", "test", "preset"),
+                       partial_dir=self.root, group_keys=[(n, 0) for n in range(8)],
+                       previous_parts=lambda rows, sr: {i: np.ones(1000) for i, g, k in rows if i % 2 == 0},
+                       sampling={"seed": 42})
+        run = synth.synthesize_groups_streaming
+        self.assertTrue(run(**options, should_stop=lambda: bool(calls))["stopped"])
+        self.assertEqual(calls, [(4, 42)])
+        check.return_value = synth.quality.QualityReport()
+        self.assertFalse(run(**options)["stopped"])
+        self.assertEqual(calls[1:], [(4, 42), (4, 43)])
+        self.assertEqual((self.root / "retry-seeds.json").read_text(), "{}")
+        self.assertEqual(run(**options)["parts"], 16)
+        self.assertEqual(len(calls), 3)
+
+    def test_retry_does_not_block_other_groups(self):
+        import numpy as np
+        synth = self.synth
+        seeds = []
+
+        def generate(jobs, sampling, **kwargs):
+            seeds.append(sampling.seed)
+            return [np.ones(1000) for _ in jobs]
+
+        self.enterContext(patch.object(synth, "_engine_for", return_value=SimpleNamespace(
+            name="mock", synthesize_batch=generate)))
+        self.enterContext(patch.object(synth, "settings", replace(synth.settings, batch_size=2)))
+        self.enterContext(patch.object(synth.quality, "seed_retries", return_value=1))
+        self.enterContext(patch.object(synth.quality, "record_failed_audio", return_value=None))
+        self.enterContext(patch.object(synth.quality, "check_audio",
+            side_effect=lambda w, sr, text: synth.quality.QualityReport(ok="甲" not in text)))
+        completed = []
+        with self.assertRaises(synth.quality.QualityError):
+            synth.synthesize_groups_streaming(
+                [["甲。"], ["甲。"], ["乙。"], ["乙。"]], synth.VoiceAsset("test", "test", "preset"),
+                partial_dir=self.root, group_keys=[(i, 0) for i in range(4)], auto_markup=False,
+                sampling={"seed": 42}, on_group=lambda i, result: completed.append(i))
+        self.assertEqual(seeds, [42, 43, 42])
+        self.assertEqual(completed, [2, 3])
+
+    def test_decorative_quotes_retry_and_single_metrics(self):
+        import numpy as np
+        from novel_tts.engines.qwen3tts import Qwen3TTSEngine
+        self.assertEqual(self.synth._retry_text("『吟』『吟』"), "吟吟")
+        self.assertEqual(self.synth._retry_text("『色』怒『色』"), "色怒色")
+        self.assertEqual(self.synth._retry_text("他喊：『走！』"), "他喊：『走！』")
+        engine = Qwen3TTSEngine()
+        with patch.object(engine, "synthesize", return_value=np.ones(24000)), \
+                patch.object(self.synth.performance, "record") as record:
+            engine.synthesize_batch([("甲", None)])
+        self.assertEqual(record.call_args.args[0], 1)
+        self.assertEqual(record.call_args.args[2], 1.0)
+
+    def test_old_part_keeps_sentence_positions(self):
+        import json
+        import numpy as np
+        synth = self.synth
+        engine = SimpleNamespace(name="mock")
+        self.enterContext(patch.object(synth, "_engine_for", return_value=engine))
+        options = dict(groups=[["韩立神『色』平静的说道。"]], auto_markup=False,
+                       voice=synth.VoiceAsset("test", "test", "preset"),
+                       partial_dir=self.root, group_keys=[(0, 0)])
+        run = synth.synthesize_groups_streaming
+        prepare = synth._unit_from_marked_sentence
+
+        def legacy(text, **kwargs):
+            return prepare(text, **dict(kwargs, legacy=True))
+
+        emitted = []
+        def reuse(items, rate):
+            return {i: np.ones(20 + i, dtype=np.float32) for i, _, _ in items}
+
+        with patch.object(synth, "_unit_from_marked_sentence", legacy):
+            run(**options, previous_parts=reuse, on_group=lambda _, result: emitted.append(result))
+        path = synth.partials.part_path(self.root, 0, 0)
+        line, pcm = path.read_bytes().split(b"\n", 1)
+        header = json.loads(line)
+        header["params"].pop("embedded_char_v2")
+        path.write_bytes(json.dumps(header).encode() + b"\n" + pcm)
+        run(**options, on_group=lambda _, result: emitted.append(result))
+        self.assertEqual(len(emitted), 2)
+        self.assertEqual(len(emitted[0].reusable_parts), 3)
+        self.assertEqual(emitted[0].reusable_parts, emitted[1].reusable_parts)

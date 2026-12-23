@@ -18,7 +18,7 @@ Qwen3-TTS 是 12 Hz 自回归模型：每 83 ms 音频要跑 1 次 28 层 talker
 2. 模型内部 `create_causal_mask(...)` 每步新建 mask（形状/内容随步变，不可捕获）→ 换成
    **预分配 mask 缓冲**，每步只把新列置为可见；
 3. `cache_position` / `position_ids` / 输入 embedding 全部走固定缓冲，每步 `copy_` 进去；
-4. 采样留在图外（图内 RNG 会被冻结，每帧噪声相同），只在 logits 上做 top-k/top-p/多项式采样；
+4. 主码在图外采样。子码可在整帧图内采样，使用 PyTorch 默认 CUDA 生成器随 replay 推进随机序列；
 5. 图按批大小缓存，一次捕获反复使用；普通（非图）路径仍是回退方案。
 
 ## 边界
@@ -28,11 +28,14 @@ codec 解码仍走官方实现，避免复刻官方预填充逻辑。任何异�
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from typing import Any
 
 import torch
+
+from . import performance
 from transformers.cache_utils import StaticCache
 
 import qwen_tts.core.models.modeling_qwen3_tts as _qwen
@@ -164,15 +167,18 @@ def _apply_repetition_penalty(
 ) -> torch.Tensor:
     """与 HF RepetitionPenaltyLogitsProcessor 对齐：对已生成 token 的 logits 施加惩罚。
 
-    history: (B, T) 的已生成 code0 token；同一 token 只惩罚一次。
+    history: (B, T) 的已生成 code0 token 或 (B, V) 的布尔掩码；同一 token 只惩罚一次。
     """
     if history is None or penalty <= 1.000001:
         return x
     original_shape = x.shape
     if x.dim() == 3:
         x = x.reshape(x.shape[0], -1, x.shape[-1])[:, -1]
-    mask = torch.zeros_like(x, dtype=torch.bool)
-    mask.scatter_(1, history, True)
+    if history.dtype == torch.bool:
+        mask = history
+    else:
+        mask = torch.zeros_like(x, dtype=torch.bool)
+        mask.scatter_(1, history, True)
     out = torch.where(mask, torch.where(x > 0, x / penalty, x * penalty), x)
     if len(original_shape) == 3:
         out = out.reshape(original_shape[0], 1, original_shape[-1])
@@ -209,6 +215,30 @@ def _sample(logits: torch.Tensor, do_sample: bool, top_k: float | None, top_p: f
 
 # ---------------------------------------------------------------- talker 单帧图
 
+class _TalkerCache(StaticCache):
+    """写入完整静态缓存。仅捕获短图时限制返回给注意力层的可见长度。"""
+    prefix = None
+    positions = None
+
+    def update(self, *args, **kwargs):
+        if self.positions is not None:
+            keys, values, index = args[:3]
+            layer = self.layers[index]
+            k, v = layer.keys, layer.values
+            offsets = self.positions.view(-1, 1, 1, 1).expand_as(keys)
+            k.scatter_(2, offsets, keys)
+            v.scatter_(2, offsets, values)
+        else:
+            k, v = super().update(*args, **kwargs)
+        if self.prefix is None:
+            return k, v
+        return k[..., :self.prefix, :], v[..., :self.prefix, :]
+
+
+_PREFIX = 256
+_EXTRA_GRAPH_RESERVE = 192 * 1024**2
+
+
 class _TalkerGraph:
     """28 层 talker 的"单帧"前向（含 codec_head），整图一次 launch。"""
 
@@ -218,7 +248,9 @@ class _TalkerGraph:
         cfg = self.model.config
         self.device = next(self.model.parameters()).device
         self.batch, self.max_len = batch, max_len
-        self.cache = StaticCache(config=cfg, max_batch_size=batch, max_cache_len=max_len,
+        self.lane_graphs = {}
+        self.short_graph = None
+        self.cache = _TalkerCache(config=cfg, max_batch_size=batch, max_cache_len=max_len,
                                  device=self.device, dtype=dtype)
         self.cache.early_initialization(batch, cfg.num_key_value_heads, cfg.head_dim, dtype, self.device)
         self.mask = torch.zeros(batch, 1, 1, max_len, dtype=torch.bool, device=self.device)
@@ -270,20 +302,49 @@ class _TalkerGraph:
 
     def capture(self) -> None:
         try:
-            self._capture()
+            self.graph = self._capture()
         except BaseException:
             # 捕获失败后不能把半成品图留给下一次 replay；调用方会停用图路径
             self.graph = None
             _MASK_HOLDER["mask"] = None
             raise
 
-    def _capture(self) -> None:
+    def capture_lanes(self):
+        self.positions = torch.zeros(self.batch, dtype=torch.long, device=self.device)
+        self.cache.positions = self.positions
+        try:
+            for size in (_PREFIX, self.max_len):
+                self.cache.prefix = size
+                self.lane_graphs[size] = self._capture(size)
+        finally:
+            self.cache.positions = self.cache.prefix = None
+            _MASK_HOLDER["mask"] = None
+
+    def lane_step(self, frame, t, starts, short):
+        self.emb.copy_(frame)
+        self.positions.copy_(t - starts)
+        self.pos.copy_((self.rope_deltas + self.positions[:, None]).unsqueeze(0))
+        self.mask[:, 0, 0].scatter_(1, self.positions[:, None], True)
+        self.lane_graphs[_PREFIX if short and t < _PREFIX else self.max_len].replay()
+        return self.out_logits, self.out_hidden
+
+    def capture_prefix(self):
+        # 在 prefill 之前捕获，不会覆盖本批已写入的历史。
+        self.cache.prefix = _PREFIX
+        try:
+            self.short_graph = self._capture(_PREFIX)
+        finally:
+            self.cache.prefix = None
+            _MASK_HOLDER["mask"] = None
+
+    def _capture(self, size=None):
+        size = size or self.max_len
         _install_mask_patch()
-        _MASK_HOLDER["mask"] = self.mask
+        _MASK_HOLDER["mask"] = self.mask[..., :size]
         # 捕获时的写入落在一个"草稿位"（最后一位），随后 prefill 会重写真实位置
-        self.cpos.fill_(self.max_len - 1)
+        self.cpos.fill_(size - 1)
         self.mask.zero_()
-        self.mask[:, 0, 0, self.max_len - 1] = True
+        self.mask[:, 0, 0, size - 1] = True
         self.emb.zero_()
         self.pos.zero_()
         stream = torch.cuda.Stream()
@@ -296,17 +357,18 @@ class _TalkerGraph:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             self._run()
-        self.graph = graph
         self.mask.zero_()
+        return graph
 
-    def step(self, inputs_embeds: torch.Tensor, t: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def step(self, inputs_embeds: torch.Tensor, t: int, short=False) -> tuple[torch.Tensor, torch.Tensor]:
         self.emb.copy_(inputs_embeds)
         if self.rope_deltas is not None:
             self.pos.copy_((self.rope_deltas + t).unsqueeze(0).expand(3, -1, -1))
         self.cpos.fill_(t)
         self.mask[:, 0, 0, t].fill_(True)
-        assert self.graph is not None
-        self.graph.replay()
+        graph = self.short_graph if short and t < _PREFIX else self.graph
+        assert graph is not None
+        graph.replay()
         return self.out_logits, self.out_hidden
 
     def step_eager(self, inputs_embeds: torch.Tensor, t: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -372,6 +434,57 @@ class _SubtalkerGraph:
         self.out_hidden = torch.zeros(batch, 1, cfg.hidden_size, dtype=dtype, device=self.device)
         self.graph: torch.cuda.CUDAGraph | None = None
         self._compiled = None
+
+        self.frame_graph = None
+        self.frame_key = None
+        self.frame_failed = False
+
+    def _frame(self, key):
+        groups, *sampling = key
+        tables = self.predictor.get_input_embeddings()
+        h = self.prefill(torch.cat([self.frame_past, self.frame_first], dim=1))
+        codes = [self.frame_code]
+        embeddings = [self.frame_first]
+        for i in range(groups - 1):
+            token = _sample(self.predictor.lm_head[i](h[:, -1:]), *sampling)
+            codes.append(token)
+            emb = tables[i](token)
+            embeddings.append(emb)
+            if i < groups - 2:
+                # 直接捕获前向，不能在捕获期间嵌套 replay 单步图。
+                self.emb.copy_(emb)
+                self.cpos.fill_(i + 2)
+                self.mask[:, 0, 0, i + 2].fill_(True)
+                self._run()
+                h = self.out_hidden
+        return torch.cat(codes, dim=1), torch.cat(embeddings, dim=1).sum(dim=1, keepdim=True)
+
+    def capture_frame(self, template, key):
+        self.frame_past = torch.zeros_like(template)
+        self.frame_first = torch.zeros_like(template)
+        self.frame_code = torch.zeros((self.batch, 1), dtype=torch.long, device=self.device)
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream())
+        # 预热会采样，不能改变真实合成的随机数序列。
+        with torch.random.fork_rng(devices=[self.device]), torch.cuda.stream(stream):
+            for _ in range(2):
+                self._frame(key)
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                self.frame_outputs = self._frame(key)
+        torch.cuda.current_stream().wait_stream(stream)
+        self.frame_graph = graph
+        self.frame_key = key
+
+    def replay_frame(self, past, first, code):
+        self.frame_past.copy_(past)
+        self.frame_first.copy_(first)
+        self.frame_code.copy_(code)
+        self.frame_graph.replay()
+        codes, embedding = self.frame_outputs
+        # records 保留整段历史。下一次 replay 会覆盖图的输出缓冲区。
+        return codes.clone(), embedding
 
     def prefill(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
         """2 个 token（上一个 talker hidden + 当前 codec0 embedding）。"""
@@ -470,6 +583,54 @@ class _Result:
 
 # ---------------------------------------------------------------- 编排
 
+class _Refill:
+    """One pending batch. KV storage stays fixed; each assignment owns a time span."""
+    def __init__(self, tg, embeds, mask, limit):
+        self.width, self.length = mask.shape
+        self.limit = limit
+        self.starts = [(i, 0) for i in range(self.width)]
+        self.hidden = tg.prefill(embeds, mask)[:, -1:].clone()
+        self.logits = tg.talker.codec_head(self.hidden)
+        self.delta = tg.rope_deltas.clone()
+        self.mask = mask.bool()
+        self.sources = [(buf, buf[:, :, :self.length].clone())
+                        for layer in tg.cache.layers for buf in (layer.keys, layer.values)]
+        self.ages = torch.zeros(self.width, dtype=torch.long, device=mask.device)
+        self.next = 0
+
+    def advance(self, tg, frames, finished, logits, hidden, history):
+        expired = finished | (self.ages + self.limit <= frames)
+        if self.next == self.width:
+            return bool(expired.all())
+        rows = [i for i, done in enumerate(expired.tolist()) if done][:self.width - self.next]
+        if not rows:
+            return False
+        ids = torch.tensor(rows, device=finished.device)
+        src = slice(self.next, self.next + len(rows))
+        self.next += len(rows)
+        self.starts.extend((row, frames) for row in rows)
+        # 写回独立的提示区。各行 KV 写入位置与 RoPE 同步从新句开始。
+        for buf, prefix in self.sources:
+            buf[:, :, :self.length].index_copy_(0, ids, prefix[src])
+        tg.mask.index_fill_(0, ids, False)
+        tg.mask[:, 0, 0, :self.length].index_copy_(0, ids, self.mask[src])
+        tg.rope_deltas.index_copy_(0, ids, self.delta[src])
+        logits.index_copy_(0, ids, self.logits[src])
+        hidden.index_copy_(0, ids, self.hidden[src])
+        if history is not None:
+            history.index_fill_(0, ids, False)
+        finished.index_fill_(0, ids, False)
+        self.ages.index_fill_(0, ids, frames)
+        return False
+
+    def collect(self, values, padding):
+        # 每个片段在原槽位的首个 EOS 即终点；达到生成上限时不得越过该上限。
+        stack = torch.stack(values, dim=1)
+        return torch.nn.utils.rnn.pad_sequence(
+            [stack[row, start:start + self.limit] for row, start in self.starts],
+            batch_first=True, padding_value=padding)
+
+
 class GraphTalker:
     """用 CUDA Graph 接管 talker 的逐帧解码；接口与 `talker.generate(...)` 等价。"""
 
@@ -543,7 +704,11 @@ class GraphTalker:
         return best
 
     def total_graph_bytes(self) -> int:
-        return sum(self.graph_bytes(g.batch, g.max_len) for g in self._talker_graphs.values())
+        extra = sum(_EXTRA_GRAPH_RESERVE for sub in self._sub_graphs.values() if sub.frame_graph is not None)
+        extra += sum(len(g.lane_graphs) * _EXTRA_GRAPH_RESERVE for g in self._talker_graphs.values())
+        return extra + sum(self.graph_bytes(g.batch, g.max_len) +
+                   (_EXTRA_GRAPH_RESERVE if g.short_graph is not None else 0)
+                   for g in self._talker_graphs.values())
 
     def _forget(self, key: tuple[int, int]) -> None:
         self._talker_graphs.pop(key, None)
@@ -626,7 +791,7 @@ class GraphTalker:
     # -- 主流程 --------------------------------------------------------
     @torch.no_grad()
     def generate(self, inputs_embeds, attention_mask, trailing_text_hidden, tts_pad_embed, **kwargs):
-        batch = int(inputs_embeds.shape[0])
+        batch = getattr(self, "refill_width", None) or int(inputs_embeds.shape[0])
         max_new = int(kwargs.get("max_new_tokens") or 256)
         length = int(inputs_embeds.shape[1])
         talkers, subs = self._graphs(batch, length + min(max_new, 512) + 4)
@@ -654,12 +819,44 @@ class GraphTalker:
         use_sub = os.environ.get("NOVEL_TTS_GRAPH_SUB", "1") != "0"
         use_graph_talker = os.environ.get("NOVEL_TTS_GRAPH_TALKER", "1") != "0"
 
+        short = (performance.enabled("short_kv") and use_graph_talker
+                 and self.backend == "manual" and batch > 1 and length < _PREFIX < talkers.max_len)
+        if short and talkers.short_graph is None:
+            if (self.total_graph_bytes() + _EXTRA_GRAPH_RESERVE <= self.max_graph_bytes
+                    and torch.cuda.mem_get_info()[0] >= _EXTRA_GRAPH_RESERVE + 768 * 1024**2):
+                talkers.capture_prefix()
+            else:
+                short = False
+        frame_key = (n_groups, sub_do_sample, sub_top_k, sub_top_p, sub_temperature)
+        full_sub = (performance.enabled("full_sub") and use_sub and self.backend == "manual"
+                    and batch > 1 and n_groups == 16 and not subs.frame_failed)
+        if full_sub and subs.frame_graph is None:
+            if (self.total_graph_bytes() + _EXTRA_GRAPH_RESERVE <= self.max_graph_bytes
+                    and torch.cuda.mem_get_info()[0] >= _EXTRA_GRAPH_RESERVE + 768 * 1024**2):
+                _MASK_HOLDER["mask"] = None
+                try:
+                    subs.capture_frame(talkers.emb, frame_key)
+                except Exception:
+                    subs.frame_failed = True
+                    logging.getLogger(__name__).warning("SubTalker 整帧捕获失败，回退单步图", exc_info=True)
+        # 每个批大小只保留一张整帧图，采样参数不符时沿用单步路径。
+        full_sub = full_sub and subs.frame_graph is not None and subs.frame_key == frame_key
         profile = os.environ.get("NOVEL_TTS_GRAPH_PROFILE", "0") == "1"
         acc = {"t_prefill": 0.0, "t_sample0": 0.0, "t_subpre": 0.0, "t_sub": 0.0, "t_asm": 0.0, "t_talk": 0.0, "frames": 0}
         p = (lambda: time.perf_counter()) if profile else None
 
         if profile:
             torch.cuda.synchronize(); c_pre = p()
+        refill = None
+        if getattr(self, "refill_width", None):
+            if not talkers.lane_graphs:
+                if self.total_graph_bytes() + 2 * _EXTRA_GRAPH_RESERVE > self.max_graph_bytes:
+                    raise GraphBudgetExceeded("连续补位图超出预算")
+                talkers.capture_lanes()
+            refill = _Refill(talkers, inputs_embeds[batch:], attention_mask[batch:], max_new)
+            inputs_embeds, attention_mask = inputs_embeds[:batch], attention_mask[:batch]
+            trailing_text_hidden = trailing_text_hidden[:batch]
+            hidden_steps = []
         hidden = talkers.prefill(inputs_embeds, attention_mask)[:, -1:]   # (B,1,H)
         logits = self.talker.codec_head(hidden)
         if profile:
@@ -670,12 +867,28 @@ class GraphTalker:
         records: list[tuple] = [((hidden,), None)]      # 与 HF 一致：prefill 步骤 codec_ids=None
         self.last_codes = []
         code0_history: torch.Tensor | None = None
+        real_count = getattr(self, "real_count", None) or batch
         finished = torch.zeros(batch, dtype=torch.bool, device=dev)
+        active_rows = finished[:real_count]
+        incremental = performance.enabled("incremental_penalty")
+        penalize = do_sample and repetition_penalty > 1.000001
+        monitor = performance.enabled("graph_metrics")
+        adaptive = performance.enabled("adaptive_eos") and batch > 1
+        check_interval = 8
+        samples = []
+        loop_start = time.perf_counter()
         frames = 0
         try:
-            while frames < max_new:
+            while frames < (2 * max_new if refill else max_new):
+                if refill:
+                    hidden_steps.append(past_hidden.clone())
                 if profile:
                     torch.cuda.synchronize(); c0 = p()
+                events = None
+                if monitor and frames % 16 == 7:
+                    events = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+                    samples.append(events)
+                    events[0].record()
                 code0 = _sample(
                     logits, do_sample, top_k, top_p, temperature,
                     repetition_penalty=repetition_penalty,
@@ -683,10 +896,16 @@ class GraphTalker:
                 )   # (B,1)
                 if profile:
                     torch.cuda.synchronize(); c1 = p(); acc["t_sample0"] += c1 - c0
+                if events:
+                    events[1].record()
                 last_id_hidden = embed_in(code0)                              # (B,1,H)
 
                 # ---- subtalker：15 步 ----
-                if use_sub:
+                if full_sub:
+                    codec_ids, frame_embed = subs.replay_frame(past_hidden, last_id_hidden, code0)
+                    if profile:
+                        torch.cuda.synchronize(); c3 = p(); acc["t_sub"] += c3 - c1
+                elif use_sub:
                     h = subs.prefill(torch.cat([past_hidden, last_id_hidden], dim=1))
                     if profile:
                         torch.cuda.synchronize(); c2 = p(); acc["t_subpre"] += c2 - c1
@@ -722,7 +941,10 @@ class GraphTalker:
                         torch.cuda.synchronize(); c3 = p()
 
                 # ---- 组装这一帧的输入 embedding ----
-                frame_embed = torch.cat(hidden_list, dim=1).sum(dim=1, keepdim=True)
+                if events:
+                    events[2].record()
+                if not full_sub:
+                    frame_embed = torch.cat(hidden_list, dim=1).sum(dim=1, keepdim=True)
                 if frames < trailing_len:
                     # 用切片而不是标量索引：批>1 时保持 (B,1,H)，避免广播成 (B,B,H)
                     frame_embed = frame_embed + trailing_text_hidden[:, frames:frames + 1]
@@ -732,27 +954,47 @@ class GraphTalker:
                     torch.cuda.synchronize(); c4 = p(); acc["t_asm"] += c4 - c3
 
                 # ---- talker 一帧 ----
-                if not use_graph_talker:
+                if events:
+                    events[3].record()
+                if refill:
+                    logits, past_hidden = talkers.lane_step(frame_embed, t, refill.ages, short)
+                elif not use_graph_talker:
                     logits, past_hidden = talkers.step_eager(frame_embed, t)
                 elif self.backend == "inductor":
                     logits, past_hidden = talkers.step_compiled(frame_embed, t)
                 else:
-                    logits, past_hidden = talkers.step(frame_embed, t)
+                    logits, past_hidden = talkers.step(frame_embed, t, short)
                 t += 1
                 if profile:
                     torch.cuda.synchronize(); c5 = p(); acc["t_talk"] += c5 - c4
+                if events:
+                    events[4].record()
                 records.append(((past_hidden,), codec_ids))
                 self.last_codes.append(codec_ids.detach())
-                code0_history = (
-                    code0.detach()
-                    if code0_history is None
-                    else torch.cat([code0_history, code0.detach()], dim=1)
-                )
+                if penalize:
+                    if incremental:
+                        if code0_history is None:
+                            code0_history = torch.zeros((batch, logits.shape[-1]), dtype=torch.bool, device=dev)
+                        code0_history.scatter_(1, code0, True)
+                    else:
+                        code0_history = (code0.detach() if code0_history is None else
+                                         torch.cat([code0_history, code0.detach()], dim=1))
                 finished |= code0.view(-1) == eos_id
                 frames += 1
-                # 少同步：每 8 帧查一次是否全部结束
-                if frames % 8 == 0 and bool(finished.all()):
-                    break
+                # 接近批末再缩短检查间隔，每个检查点只回读一个标量。
+                if refill:
+                    if frames % 4 == 0 and refill.advance(
+                            talkers, frames, finished, logits, past_hidden, code0_history):
+                        break
+                elif frames % check_interval == 0:
+                    if adaptive:
+                        done = int(active_rows.sum().item())
+                        if done == real_count:
+                            break
+                        if done * 4 >= real_count * 3:
+                            check_interval = 2
+                    elif bool(active_rows.all()):
+                        break
         finally:
             _MASK_HOLDER["mask"] = None
 
@@ -768,6 +1010,30 @@ class GraphTalker:
                 v for k, v in acc.items() if k != "t_prefill"
             ) * 1000
 
+        if refill:
+            packed = refill.collect(self.last_codes, eos_id)
+            states = refill.collect([h.squeeze(1) for h in hidden_steps], 0)
+            records = [((states[:, :1],), None)]
+            records.extend(((states[:, i:i+1],), packed[:, i-1]) for i in range(1, packed.shape[1]))
+            records.append(((states[:, -1:],), packed[:, -1]))
+        if monitor and frames:
+            try:
+                # 批末一次回读，同时保证同一流上的计时事件已完成。
+                tokens = (packed if refill else torch.stack(self.last_codes, dim=1))[:, :, 0]
+                lengths = (tokens == eos_id).int().cumsum(1).eq(0).sum(1).tolist()
+                self.last_perf = dict(
+                    batch=batch, frames=frames, lengths=lengths,
+                    refilled=batch if refill else 0,
+                    full_sub=full_sub,
+                    prefix_frames=min(frames, _PREFIX - length) if short else 0,
+                    loop_sec=time.perf_counter() - loop_start,
+                    replayed=use_graph_talker and self.backend == "manual",
+                )
+                for i, key in enumerate(("sample", "sub", "assembly", "talk")):
+                    self.last_perf[key] = sum(e[i].elapsed_time(e[i + 1]) for e in samples)
+            except Exception:
+                self.last_perf = None
+                logging.getLogger(__name__).debug("CUDA Event 统计失败", exc_info=True)
         return _Result(tuple(records))
 
 
@@ -825,7 +1091,14 @@ def install(talker) -> GraphTalker | None:
         def fast_generate(inputs_embeds, attention_mask, trailing_text_hidden, tts_pad_embed, **kwargs):
             max_new = int(kwargs.get("max_new_tokens") or 256)
             try:
-                if not runner.can_run(inputs_embeds, max_new):
+                width = getattr(runner, "refill_width", None)
+                if width:
+                    length = int(inputs_embeds.shape[1])
+                    if (inputs_embeds.shape[0] != 2 * width or trailing_text_hidden.shape[1] != 1
+                            or length + 2 * max_new + 4 > runner._stable_bucket(width)
+                            or torch.cuda.mem_get_info()[0] < 2 * 1024**3):
+                        raise GraphBudgetExceeded("连续补位容量不足")
+                elif not runner.can_run(inputs_embeds, max_new):
                     return original(inputs_embeds=inputs_embeds, attention_mask=attention_mask,
                                     trailing_text_hidden=trailing_text_hidden,
                                     tts_pad_embed=tts_pad_embed, **kwargs)

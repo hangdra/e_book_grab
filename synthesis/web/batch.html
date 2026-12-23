@@ -75,6 +75,16 @@
       background:#faf6ee;font-size:13px;font-variant-numeric:tabular-nums}
     .rtf-row{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;
       background:#faf6ee}
+    #batchSweep{margin:12px 0;font-size:13px}
+    #batchSweep summary{cursor:pointer;font-weight:600}
+    #batchSweep table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+    #batchSweep td,#batchSweep th{text-align:right;padding:6px 4px;white-space:nowrap;border-bottom:1px solid var(--line)}
+    #batchSweep tr.recommended{background:#e2eee5;color:#22533f;font-weight:600}
+    #diagnostics h4{margin:14px 0 6px;font-size:14px}
+    #diagnostics .stat b{font-size:18px;font-variant-numeric:tabular-nums}
+    #diagnostics .switches{display:flex;flex-wrap:wrap;gap:12px;margin:10px 0;font-size:13px}
+    #diagnostics .switches input{width:auto;accent-color:#28785f}
+    #diagnostics .switches label{display:flex;align-items:center;gap:4px}
     .rtf-row .perf-value{font-size:24px}
     .chapter-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
     .chapter-head label{display:inline-flex;align-items:center;gap:6px;color:var(--text);font-size:13px}
@@ -132,7 +142,23 @@
     .pause-item input{font:inherit;background:#fff;border:1px solid var(--line);border-radius:8px;
       padding:6px 8px;width:100%;font-variant-numeric:tabular-nums}
     @media(max-width:680px){.row,.stats{grid-template-columns:1fr}.top{flex-direction:column}}
-  </style>
+      #splitDialog{width:min(780px,94vw);max-height:85vh;box-sizing:border-box;border:1px solid #8998a555;border-radius:16px;padding:20px;color:inherit;background:var(--panel,Canvas);overflow:auto}
+    #splitDialog::backdrop{background:#10233477}
+    #splitDialog input{width:78px;padding:8px}
+    #splitDialog h3{margin:0}
+    #splitForm{margin:16px 0}
+    #splitResults summary{cursor:pointer;font-weight:600;padding:10px 0}
+    #splitResults li{padding:5px 0;overflow-wrap:anywhere;white-space:pre-wrap}
+    #splitResults mark{background:#ffe3a4;color:#533600;padding:1px 3px;border-radius:4px}
+
+[data-local-books] {margin: 12px 0; padding: 12px; border: 1px solid var(--line,#ccc); border-radius: 10px;}
+[data-local-books] summary {cursor: pointer; font-weight: 600;}
+[data-local-books][open] summary {margin-bottom: 10px;}
+[data-local-books] > div {max-height: 260px; overflow: auto;}
+[data-local-books] p {font-size: 13px; margin: 8px 0;}
+.shared-row {display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 6px 0; overflow-wrap: anywhere;}
+.shared-row button {flex-shrink: 0;}
+</style>
 </head>
 <body>
 <div class="wrap">
@@ -180,6 +206,12 @@
           <button id="refreshLocalBookBtn">刷新列表</button>
           <span id="localState" class="muted"></span>
         </div>
+        <details data-local-books="tts" hidden>
+          <summary>本机共享书籍</summary>
+          <button type="button" class="btn btn-secondary btn-sm">刷新共享列表</button>
+          <p role="status">按需加入当前书库，保留来源版本。只在本机显示。</p>
+          <div></div>
+        </details>
         <div class="book-list" id="localBook"><div class="hint" style="padding:10px">正在读取已收录电子书…</div></div>
         <div class="hint">可同时勾选多本电子书；下方章节列表会按书分组，每本书都能单独全选/取消。已有语料会沿用，中断后再次开始只补缺失的块。</div>
       </div>
@@ -234,7 +266,7 @@
     <div id="batchLine" class="hint" style="margin-top:4px"></div>
     <div id="phaseLine" class="status muted" style="margin-top:6px">等待开始</div>
     <div class="stats" style="grid-template-columns:repeat(3,1fr)">
-      <div class="stat"><b id="chunkStat">0/—</b><span>合成批（全部所选书的片段统一按长度排序后切批，整批写入中间文件即完成）</span></div>
+      <div class="stat"><b id="chunkStat">0/—</b><span>合成批（全部所选书的片段统一按当前分批策略排序后切批，整批写入中间文件即完成）</span></div>
       <div class="stat"><b id="intermediateStat">0 字 / 0 句 / 0 块</b><span>中间态临时数据块（等待临时块切分最终合并落盘）</span></div>
       <div class="stat"><b id="qcFailStat">0</b><span>质检失败次数（本次任务首轮和每次重试中，质检不通过都计一次）</span></div>
     </div>
@@ -254,13 +286,91 @@
       <div class="perf-value" id="rtfValue">—</div>
       <div class="hint" id="rtfDetail">最近 5 条真实合成记录：加载中…</div>
     </div>
-    <div class="hint" id="batchHint" style="margin-top:6px">为了吃满 GPU，勾选的全部电子书会先切开段落、把所有句子放进同一个句池，统一按长度排序后再切批合成（不是一本书一本书串行做），因此每批里的句子长短更接近；进度按全部所选电子书汇总。片段音频即时写入该块的中间文件（任务停止后保留，下次继续复用，不占内存），每个块凑齐就立即组装写入磁盘，所以「已合成」可能跨书、跨章节跳增。Opus 编码与写盘在后台线程进行，不阻塞下一批合成。显存空闲低于预警线时页面顶部会给出提醒，低于安全线会拒绝新任务，避免显存打满卡死。</div>
+    <details class="rtf-row" id="diagnostics" open>
+      <summary style="cursor:pointer;font-weight:600">Qwen 合成性能</summary>
+      <h4 id="gpuTitle">GPU 性能监控</h4>
+      <div class="stats">
+        <div class="stat"><b id="gpuUtil">—</b><span>GPU 利用率</span></div>
+        <div class="stat"><b id="gpuMem">—</b><span>显存占用 / 总量</span></div>
+        <div class="stat"><b id="gpuPower">—</b><span>功耗</span></div>
+        <div class="stat"><b id="gpuTemp">—</b><span>温度</span></div>
+      </div>
+      <details id="batchSweep">
+        <summary id="batchChoice">批大小寻优</summary>
+        <div class="hint" id="sweepNote"></div>
+        <div style="overflow-x:auto">
+          <table id="sweepTable" hidden>
+            <thead><tr><th>批大小</th><th>总耗时</th><th>倍率</th><th>有效帧</th><th>峰值预留</th><th>质检异常</th></tr></thead>
+            <tbody id="sweepRows"></tbody>
+          </table>
+        </div>
+        <div class="hint">离线运行 scripts/tune_tts_batch.py 生成报告。启动时加 --batch-size auto 使用推荐值，也可指定数字。运行中不切换图大小。</div>
+      </details>
+      <h4>合成性能</h4>
+      <div id="endToEnd" class="hint">任务端到端 RTF —</div>
+      <div class="hint" id="perfStatus">等待批次数据…</div>
+      <div id="perfBody" hidden>
+        <div class="stats">
+          <div class="stat"><b id="lastRatio"></b><span>最近一批 RTF · 实时倍率</span></div>
+          <div class="stat"><b id="meanRatio"></b><span>窗口平均 RTF · 按音频时长加权</span></div>
+          <div class="stat"><b id="batchShape"></b><span>最近一批 · 实际条数 / 计算批大小</span></div>
+          <div class="stat"><b id="effective"></b><span>Graph 平均有效批大小</span></div>
+        </div>
+        <div id="graphStats" hidden>
+          <p id="frameLabel"></p>
+          <progress id="frameBar" max="1" style="width:100%;accent-color:#28785f"></progress>
+          <div class="hint">有效帧不含补位、结束标记及其后的等待帧。</div>
+          <div class="hint" id="subGraphUsage"></div>
+          <div class="hint" id="codecUsage"></div>
+          <div class="hint" id="refillUsage"></div>
+          <h4>推理耗时分布 · 估算</h4>
+          <div id="stageBars"></div>
+          <div class="hint">解码循环每 16 帧抽样一次，子模型含内部采样。其他含预填充及调用开销，写盘不计入推理。</div>
+        </div>
+      </div>
+      <h4>稳定性</h4>
+      <div class="stats">
+        <div class="stat"><b id="graphHit">—</b><span>Talker CUDA Graph 命中率 · 最近批次</span></div>
+        <div class="stat"><b id="degrade">—</b><span>显存预算降级次数</span></div>
+        <div class="stat"><b id="retryRate">—</b><span>语料重试率</span></div>
+        <div class="stat"><b id="badRate">—</b><span>最终异常语料率</span></div>
+      </div>
+      <div id="qualityScope" class="hint"></div>
+      <h4>优化开关</h4>
+      <div class="switches">
+        <label><input type="checkbox" disabled data-perf="duration_sort">预计时长分批</label>
+        <label><input type="checkbox" disabled data-perf="incremental_penalty">增量重复惩罚</label>
+        <label><input type="checkbox" disabled data-perf="adaptive_eos">批末加密结束检查</label>
+        <label><input type="checkbox" disabled data-perf="short_kv">短序列 KV 优化</label>
+        <label><input type="checkbox" disabled data-perf="full_sub">SubTalker 整帧图</label>
+        <label><input type="checkbox" disabled data-perf="codec_sort">按帧数重排解码（实验，可能改变波形）</label>
+        <label><input type="checkbox" disabled data-perf="codec_trim">跳过纯补位解码组</label>
+        <label><input type="checkbox" disabled data-perf="real_eos">仅等待真实句子结束（实验，可能改变波形）</label>
+        <label><input type="checkbox" disabled data-perf="continuous">连续补位（实验，改变采样顺序）</label>
+        <label><input type="checkbox" disabled data-perf="graph_metrics">GPU 分阶段计时与帧统计</label>
+      </div>
+      <div class="hint">仅本机可调，作用于整个服务。连续补位需要增量重复惩罚，仅用于相邻两批预置音色短句，进度会一次更新两批。分批开关在下次排序时生效，其余开关在后续批次生效。切换会重置批次统计，重启恢复启动配置。</div>
+      <div class="hint" id="flagNote" role="status"></div>
+    </details>
+    <div class="hint" id="batchHint" style="margin-top:6px">为了吃满 GPU，勾选的全部电子书会先切开段落、把所有句子放进同一个句池，统一按当前分批策略排序后再切批合成（不是一本书一本书串行做），因此每批里的句子长短更接近；进度按全部所选电子书汇总。片段音频即时写入该块的中间文件（任务停止后保留，下次继续复用，不占内存），每个块凑齐就立即组装写入磁盘，所以「已合成」可能跨书、跨章节跳增。Opus 编码与写盘在后台线程进行，不阻塞下一批合成。显存空闲低于预警线时页面顶部会给出提醒，低于安全线会拒绝新任务，避免显存打满卡死。</div>
     <div class="book-progress" id="bookProgress"></div>
     <div class="actions" style="margin-top:14px">
+      <button id="predictBtn" aria-haspopup="dialog">语句预切分</button>
       <button class="primary" id="startBtn" disabled>开始合成</button>
       <button id="stopBtn" disabled>停止合成</button>
       <span id="startState" class="status"></span>
     </div>
+    <dialog id="splitDialog" aria-labelledby="splitTitle">
+      <div class="actions"><h3 id="splitTitle">语句预切分</h3><button id="splitClose" style="margin-left:auto">关闭</button></div>
+      <p class="hint" id="splitScope"></p>
+      <p class="hint">按可发音字数筛选，含上下限，不计标点和引号。每本按字数分组，每组随机抽取最多 100 条，按原文顺序展示，附同章前后各 5 个字符。</p>
+      <form class="actions" id="splitForm">
+        <label>最少字数 <input id="splitMin" type="number" min="0" value="1" required></label>
+        <label>最多字数 <input id="splitMax" type="number" min="0" value="1" required></label>
+        <button class="primary">确认预切分</button>
+      </form>
+      <div id="splitResults" aria-live="polite"></div>
+    </dialog>
     <div id="log"></div>
   </section>
 </div>
@@ -665,7 +775,7 @@
       '<span class="muted"> · ' + totalChapters + ' 章 · ' + fmtInt(totalChars) + ' 字</span>' +
       lines +
       (hint ? '<div class="hint">' + esc(hint) + '</div>' : '') +
-      '<div class="hint">消费端按每本书的 md5 / 章节 md5 发现语料后可直接下载；多本的句子会合并进同一个按长度排序的句池一起合成。</div>';
+      '<div class="hint">消费端按每本书的 md5 / 章节 md5 发现语料后可直接下载；多本的句子会合并进同一个按当前策略排序的句池一起合成。</div>';
   }
 
   function applyStatusRows(entry, data) {
@@ -1285,6 +1395,26 @@
     refreshAllStatus({ rebuild: true, quiet: true });
   }
 
+  window.onLocalBookAdded = async ({name, text}) => {
+    if (S.running || S.uploading) throw new Error('请等待当前任务结束。');
+    S.uploading = true;
+    updateStartButton();
+    try {
+      const data = await api('/api/v1/reader/import?filename=' + encodeURIComponent(name + '.txt') +
+        '&name=' + encodeURIComponent(name), {method:'POST', headers:{'content-type':'application/octet-stream'},
+        body:new Blob([text])});
+      addPickedBook(data);
+      S.batch = S.job = null;
+      await loadLocalBooks();
+      await refreshAllStatus({rebuild:true, quiet:false});
+    } finally {
+      S.uploading = false;
+      renderLocalBooks();
+      renderChapterList();
+      updateStartButton();
+    }
+  };
+
   async function uploadFile() {
     if (S.running || S.uploading) return;
     const file = $('#file').files && $('#file').files[0];
@@ -1606,14 +1736,65 @@
     }
   }
 
-  async function startJob() {
-    if (S.running || S.uploading) return;
-    if (!S.voiceId) { addLog('请先选择音色'); return; }
+  function selectedBooksForJob() {
     const items = [];
     pickedEntries().forEach(entry => {
       const chapters = selectedIndicesFor(entry.bookId);
       if (chapters.length) items.push({ book_id: entry.bookId, chapters: chapters });
     });
+    return items;
+  }
+
+  const splitDialog = $('#splitDialog');
+  const splitResults = $('#splitResults');
+  let previewId = 0;
+  $('#predictBtn').onclick = () => {
+    const items = selectedBooksForJob();
+    $('#splitScope').textContent = items.length ? '已选 ' + items.length + ' 本 · ' +
+      items.reduce((n, book) => n + book.chapters.length, 0) + ' 章，包含已合成章节。' : '请先选择书籍和章节。';
+    $('#splitForm button').disabled = !items.length;
+    splitResults.replaceChildren();
+    splitDialog.showModal();
+  };
+  $('#splitClose').onclick = () => splitDialog.close();
+  splitDialog.addEventListener('close', () => { previewId++; });
+  $('#splitForm').onsubmit = async event => {
+    event.preventDefault();
+    const minimum = $('#splitMin').valueAsNumber;
+    const maximum = $('#splitMax').valueAsNumber;
+    if (minimum > maximum) { splitResults.textContent = '最少字数不能超过最多字数。'; return; }
+    const books = selectedBooksForJob();
+    if (!books.length) { splitResults.textContent = '请先选择书籍和章节。'; return; }
+    const id = ++previewId;
+    $('#splitForm button').disabled = true;
+    splitResults.textContent = '正在按合成规则预切分…';
+    try {
+      const data = await api('/api/v1/reader/batch/predict', {
+        method: 'POST', headers: {'content-type':'application/json'},
+        body: JSON.stringify({books, minimum, maximum})
+      });
+      if (id !== previewId) return;
+      splitResults.innerHTML = data.results.map((book, i) =>
+        '<details' + (i === 0 ? ' open' : '') + '><summary>' + esc(book.name) + ' · ' +
+        book.count + ' 条切分句子 · ' + minimum + '～' + maximum + ' 字（含） / 共 ' +
+        book.total + ' 条</summary>' + book.groups.map(group =>
+          '<details' + (book.groups.length === 1 ? ' open' : '') + '><summary>' +
+          group.length + ' 字 · 共 ' + group.count + ' 条' +
+          (group.count > 100 ? ' · 随机展示 100 条' : '') + '</summary><ol>' + group.samples.map(s =>
+          '<li><span class="hint">' + esc(s.title || ('第 ' + (s.chapter + 1) + ' 章')) +
+          ' · ' + s.length + ' 字　</span>' + esc(s.before) + '<mark>' + esc(s.text) +
+          '</mark>' + esc(s.after) + '</li>').join('') + '</ol></details>').join('') + '</details>').join('');
+    } catch (err) {
+      if (id === previewId) splitResults.textContent = err.message;
+    } finally {
+      if (id === previewId) $('#splitForm button').disabled = false;
+    }
+  };
+
+  async function startJob() {
+    if (S.running || S.uploading) return;
+    if (!S.voiceId) { addLog('请先选择音色'); return; }
+    const items = selectedBooksForJob();
     if (!items.length) { addLog('请至少选择一章'); return; }
     S.running = true;
     S.log = [];
@@ -1856,7 +2037,143 @@
     await resumeActiveJob();
   }
   bootstrap();
+
+  let changingFlag = false;
+  const switches = $$('[data-perf]');
+  for (const box of switches) box.addEventListener('change', async () => {
+    changingFlag = true;
+    switches.forEach(el => el.disabled = true);
+    try {
+      await api('/api/v1/system/performance', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({key:box.dataset.perf, value:box.checked})
+      });
+      $('#flagNote').textContent = '已更新，等待后续批次。';
+      $('#perfBody').hidden = true;
+    } catch (err) {
+      box.checked = !box.checked;
+      $('#flagNote').textContent = err.message;
+    } finally {
+      changingFlag = false;
+      switches.forEach(el => el.disabled = false);
+    }
+  });
+
+  function renderBatchSweep(data) {
+    const report = data.tuning;
+    const best = report && report.recommended;
+    $('#batchChoice').textContent = '批大小寻优 · 当前 ' + (data.batch_size || '—') +
+      (best ? ' · 推荐 ' + best : '');
+    $('#sweepTable').hidden = !report;
+    if (!report) {
+      $('#sweepNote').textContent = '暂无匹配当前显卡的有效报告。';
+      return;
+    }
+    const rows = $('#sweepRows');
+    if (rows.dataset.stamp === String(report.measured_at)) return;
+    rows.dataset.stamp = String(report.measured_at);
+    rows.replaceChildren();
+    $('#sweepNote').textContent = new Date(report.measured_at * 1000).toLocaleString() +
+      ' · CustomVoice 96 句 × 2 轮，预热不计时。仅考虑质检通过、无回退且估算显存余量 ≥ 1 GiB 的档位。总耗时相差 3% 以内优先小批。峰值为 PyTorch 预留显存。';
+    for (const r of report.rows) {
+      const row = rows.insertRow();
+      if (r.size === best) row.className = 'recommended';
+      row.insertCell().textContent = r.size;
+      if (r.seconds == null) {
+        const cell = row.insertCell();
+        cell.colSpan = 5;
+        cell.textContent = '未通过测试';
+        continue;
+      }
+      for (const value of [r.seconds.toFixed(2) + ' s', (1/r.rtf).toFixed(1) + '×',
+              (100*r.efficiency).toFixed(1) + '%', (r.peak_mib/1024).toFixed(2) + ' GiB', r.bad + ' 条']) {
+        row.insertCell().textContent = value;
+      }
+    }
+  }
+
+  async function refreshDiagnostics() {
+    try {
+      if (document.hidden || !$('#diagnostics').open || changingFlag) return;
+      const d = await api('/api/v1/system/performance');
+      if (changingFlag) return;
+      const pct = n => (100 * n).toFixed(1) + '%';
+      renderBatchSweep(d);
+      const gpu = d.gpu || {};
+      $('#gpuTitle').textContent = 'GPU 性能监控 · ' + (gpu.name || '暂无设备数据');
+      $('#gpuUtil').textContent = gpu.util == null ? '—' : gpu.util + '%';
+      $('#gpuMem').textContent = gpu.used == null || !gpu.total ? '—' :
+        (gpu.used/1024).toFixed(1) + ' / ' + (gpu.total/1024).toFixed(1) + ' GiB';
+      $('#gpuPower').textContent = gpu.watts == null ? '—' : Math.round(gpu.watts) + ' W';
+      $('#gpuTemp').textContent = gpu.temp == null ? '—' : gpu.temp + ' ℃';
+      const job = progressSource() || {};
+      $('#endToEnd').textContent = '任务端到端 RTF · 已执行时间 ÷ 新合成音频时长  ' +
+        (job.elapsed_sec > 0 && job.rtf_audio_ms > 0 ? (job.elapsed_sec*1000/job.rtf_audio_ms).toFixed(4) : '—');
+      if (job.rtf_audio_ms > 0 && job.rtf_synth_ms > 0) {
+        $('#endToEnd').textContent += ' · 已通过片段推理 RTF（含其重试） ' +
+          (job.rtf_synth_ms/job.rtf_audio_ms).toFixed(4);
+      }
+      const c = d.counts;
+      $('#graphHit').textContent = d.batches && d.flags.graph_metrics ? pct(d.graph_hits/d.batches) : '—';
+      $('#degrade').textContent = c.downgrades;
+      $('#retryRate').textContent = c.parts ? pct(c.retried/c.parts) : '—';
+      $('#badRate').textContent = c.parts ? pct(c.abnormal/c.parts) : '—';
+      $('#qualityScope').textContent = '服务启动以来 · 初检 ' + c.parts + ' 条，重试 ' +
+        c.retried + ' 条，最终异常 ' + c.abnormal + ' 条。多轮重试只计一次。';
+      $('#qualityScope').textContent += ' 当前待重试 ' + c.pending + ' 条 · 累计复用 ' + c.reused +
+        ' 条 · 断点扫描 ' + Number(c.scan_sec).toFixed(1) + ' 秒 · 初检失败估算耗时 ' +
+        Number(c.failed_sec).toFixed(1) + ' 秒。';
+      for (const box of switches) {
+        box.checked = d.flags[box.dataset.perf];
+        box.disabled = !d.editable;
+      }
+      $('#perfBody').hidden = !d.batches;
+      if (!d.batches) {
+        $('#perfStatus').textContent = '等待本服务完成首个 Qwen 批次…';
+        return;
+      }
+      const ratio = n => n > 0 ? n.toFixed(3) + ' · ' + (1/n).toFixed(1) + '×' : '—';
+      $('#perfStatus').textContent = '本服务最近 ' + d.batches + ' 批（含重试） · Graph 统计 ' +
+        d.graph_batches + ' 批 · ' + (d.duration_sort ? '预计时长' : '字数') +
+        '排序 · 更新于 ' + new Date(d.updated * 1000).toLocaleTimeString();
+      $('#perfStatus').textContent += ' · 单条 ' + d.singles + ' 次 / ' + d.single_sec.toFixed(1) +
+        ' 秒 · Graph 满批率 ' + (d.graph_batches ? pct(d.full_batches/d.graph_batches) : '—');
+      $('#lastRatio').textContent = ratio(d.rtf);
+      $('#meanRatio').textContent = ratio(d.mean_rtf);
+      $('#batchShape').textContent = d.count + ' / ' + (d.batch || '—');
+      $('#effective').textContent = d.effective_batch == null ? '—' : d.effective_batch.toFixed(1);
+      $('#graphStats').hidden = d.efficiency == null;
+      if (d.efficiency == null) return;
+      $('#frameLabel').textContent = '有效帧 ' + pct(d.efficiency) + ' · 无效帧 ' + pct(1-d.efficiency) + (d.prefix_share == null ? '' : ' · 短图帧占比 ' + pct(d.prefix_share));
+      $('#frameBar').value = d.efficiency;
+      $('#refillUsage').textContent = '连续补位 · 窗口内接入 ' + (d.refilled || 0) + ' 条新语料';
+      $('#codecUsage').textContent = '最近 ' + d.graph_batches + ' 个 Graph 批次 · 音频解码累计 ' +
+        Number(d.decode_sec || 0).toFixed(2) + ' 秒，跳过补位音频 ' + (d.codec_skipped || 0) + ' 条';
+      $('#subGraphUsage').textContent = 'SubTalker 整帧图 · 最近 ' + d.batches +
+        ' 批中使用 ' + (d.full_sub_batches || 0) + ' 批';
+      const bars = $('#stageBars');
+      bars.replaceChildren();
+      for (const [k,label] of Object.entries({sub:'SubTalker',talk:'Talker',sample:'主码采样',assembly:'帧组装',decode:'音频解码',other:'其他'})) {
+        if (d.stages[k] == null) continue;
+        const row = document.createElement('div');
+        row.style.cssText = 'display:grid;grid-template-columns:90px 1fr 58px;align-items:center;gap:8px;margin:6px 0;font-size:13px';
+        const bar = document.createElement('progress');
+        bar.style.cssText = 'width:100%;accent-color:#976134';
+        bar.value = d.stages[k];
+        row.append(label, bar, pct(d.stages[k]));
+        bars.append(row);
+      }
+      if (!bars.childElementCount) bars.textContent = '暂无 GPU 耗时样本';
+    } catch {
+      $('#perfStatus').textContent = '性能数据暂不可用';
+      $('#perfBody').hidden = true;
+    } finally {
+      setTimeout(refreshDiagnostics, 4000);
+    }
+  }
+  refreshDiagnostics();
 })();
 </script>
+<script src="/static/local-books.js" defer></script>
 </body>
 </html>

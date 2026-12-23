@@ -5,7 +5,7 @@ from __future__ import annotations
 import platform
 import sys
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request
 
 from .. import __version__
 from ..config import settings
@@ -16,6 +16,39 @@ from ..services import voices as voice_service
 from ..studio import pool
 
 router = APIRouter(tags=["system"])
+
+
+def _local(request: Request):
+    hosts = {"127.0.0.1", "::1", "localhost"}
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
+    return bool(request.client and request.client.host in hosts and (not forwarded or forwarded in hosts))
+
+
+@router.post("/api/v1/system/performance")
+def set_performance(request: Request, body: dict):
+    from urllib.parse import urlsplit
+    from ..engines.performance import configure, snapshot
+
+    origin = request.headers.get("origin")
+    if not _local(request) or (origin and urlsplit(origin).hostname not in {"127.0.0.1", "::1", "localhost"}):
+        raise HTTPException(403, "仅允许本机调整合成开关")
+    try:
+        configure(body.get("key"), body.get("value"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return snapshot()["flags"]
+
+
+@router.get("/api/v1/system/performance")
+def performance(request: Request):
+    from ..engines.performance import gpu_sample, snapshot
+
+    from ..batch_tuning import latest
+
+    gpu = gpu_sample() or {}
+    return {**snapshot(), "gpu": gpu, "editable": _local(request),
+            "batch_size": settings.batch_size,
+            "tuning": latest(gpu.get("name"), gpu.get("total"))}
 
 
 @router.get("/healthz")

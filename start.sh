@@ -154,7 +154,7 @@ if [[ ! -x "$VENV_PY" ]] || ! "$VENV_PY" -c 'import sys' >/dev/null 2>&1; then
   fi
 fi
 
-if ! "$VENV_PY" -c "import requests, bs4" >/dev/null 2>&1; then
+if ! "$VENV_PY" -c "import requests, bs4, regex" >/dev/null 2>&1; then
   echo "正在安装依赖，首次运行可能需要一两分钟..."
   if ! "$VENV_PY" -m pip install --disable-pip-version-check --retries 5 --timeout 30 -r "$ROOT/requirements.txt"; then
     echo "依赖安装失败。请检查网络后重试，或手动执行："

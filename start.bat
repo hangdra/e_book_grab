@@ -31,6 +31,7 @@ set "DETACH=0"
 set "OPEN_BROWSER=1"
 set "NEW_VENV=0"
 set "BATCH_SIZE=32"
+if not defined NOVEL_TTS_TUNING_DIR set "NOVEL_TTS_TUNING_DIR=!TEMP!"
 set "GRAPH_FRAMES=40000"
 set "CHILD=0"
 if defined EBOOK_START_DETACHED set "CHILD=1"
@@ -125,20 +126,21 @@ goto parse
 
 :opt_batch_size
 if "%~2"=="" goto missing_batch_size
-call :parse_uint "%~2" 1 32
-if errorlevel 1 goto bad_batch_size
-set "BATCH_SIZE=!NUM!"
-set "FAST_MODE=1"
-set "TTS_MODE=1"
+set "VAL=%~2"
 shift
-shift
-goto parse
+goto parse_batch_size
 
 :opt_batch_size_eq
 set "VAL=!ARG:~13!"
-call :parse_uint "!VAL!" 1 32
-if errorlevel 1 goto bad_batch_size
-set "BATCH_SIZE=!NUM!"
+
+:parse_batch_size
+if /i "!VAL!"=="auto" (
+    set "BATCH_SIZE=auto"
+) else (
+    call :parse_uint "!VAL!" 1 48
+    if errorlevel 1 goto bad_batch_size
+    set "BATCH_SIZE=!NUM!"
+)
 set "FAST_MODE=1"
 set "TTS_MODE=1"
 shift
@@ -253,7 +255,7 @@ if errorlevel 1 (
 
 if !CHECK_ONLY!==1 goto after_web_deps
 echo !MSG_CHECK_DEPS!
-"%VENV_PY%" -c "import requests, bs4, httpx, h2, charset_normalizer" >nul 2>nul
+"%VENV_PY%" -c "import requests, bs4, httpx, h2, charset_normalizer, regex" >nul 2>nul
 if errorlevel 1 (
     echo !MSG_INSTALL_DEPS!
     "%VENV_PY%" -m pip install --disable-pip-version-check --retries 5 --timeout 30 -r "%ROOT%\requirements.txt"

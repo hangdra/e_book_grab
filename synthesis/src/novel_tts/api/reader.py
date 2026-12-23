@@ -193,6 +193,42 @@ def active_job() -> dict:
     return {"job": library.active_job(), "batch": library.batch_state()}
 
 
+class PredictionRequest(BaseModel):
+    books: list[BatchBookItem] = Field(min_length=1)
+    minimum: int = Field(ge=0, strict=True)
+    maximum: int = Field(ge=0, strict=True)
+    engine: str | None = None
+
+
+@router.post("/batch/predict")
+def predict_sentences(req: PredictionRequest) -> dict:
+    from ..frontend.speech import predict
+    from ..engines import default_engine_name
+
+    engine = req.engine or default_engine_name()
+    results = []
+    try:
+        for item in library._merge_batch_requests([b.model_dump() for b in req.books]):
+            key = item["book_id"]
+            meta = library._read_book(key)
+            if not meta:
+                raise FileNotFoundError(f"未登记的书 {key}")
+            chapters = meta["chapters"]
+            selected = item["chapters"] or sorted(map(int, chapters))
+            if any(str(i) not in chapters for i in selected):
+                raise ValueError("章节列表已变化，请刷新后重新选择")
+            rows = ((i, chapters[str(i)].get("title"), chapters[str(i)].get("sentences", []))
+                    for i in selected)
+            results.append(dict(book_id=key, name=meta.get("name") or key, **predict(
+                rows, req.minimum, req.maximum, split_markup=markup_config.enabled(engine),
+                split_dialogue=markup_config.quote_aware(engine))))
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    return {"results": results}
+
+
 @router.post("/batch/job")
 def start_batch_job(req: BatchJobRequest) -> dict:
     """开始多本电子书的批量合成（按 books 顺序逐本执行）。"""

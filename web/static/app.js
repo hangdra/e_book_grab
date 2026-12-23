@@ -1161,6 +1161,8 @@
     "keywords",
     "chapter",
     "preprocess",
+    "predict",
+    "replace",
   ]);
 
   function applyChapterSettings(data, { force = false } = {}) {
@@ -1805,6 +1807,118 @@
     settings.tab = tab;
     renderSettingsModal();
     if (tab === "preprocess") renderPreprocessBookList();
+    if (tab === "predict" || tab === "replace") setupTextTool(tab);
+  }
+
+  window.onLocalBookAdded = () => refreshDashboard();
+
+  async function setupTextTool(tab) {
+    const panel = document.querySelector('[data-settings-panel="' + tab + '"]');
+    const books = $(".tool-books", panel);
+    const form = $("form", panel);
+    const output = $(".tool-output", panel);
+    if (panel.dataset.busy) return;
+    const selected = () => $$("input[data-book]:checked", books).map(box => box.value);
+    const choices = [...state.books];
+    if (tab === "predict" && window.localBookOptions) {
+      choices.push(...await window.localBookOptions().catch(() => []));
+    }
+    const keep = new Set(selected());
+    books.innerHTML = '<label><input type="checkbox" data-all>全选 · ' + choices.length + ' 本</label>' +
+      choices.map(book => '<label><input type="checkbox" data-book value="' +
+        escapeHtml(book.id) + '"' + (keep.has(book.id) ? ' checked' : '') + '>' +
+        escapeHtml(book.title) + '</label>').join("");
+    const all = $("[data-all]", books);
+    function sync() {
+      const n = selected().length;
+      all.checked = n > 0 && n === choices.length;
+      all.indeterminate = n > 0 && !all.checked;
+    }
+    sync();
+    books.onchange = event => {
+      if (event.target === all) $$("[data-book]", books).forEach(box => box.checked = all.checked);
+      sync();
+      output.replaceChildren();
+    };
+    form.oninput = () => output.replaceChildren();
+    function busy(value) {
+      if (value) panel.dataset.busy = "1";
+      else delete panel.dataset.busy;
+      $$("input,select,button", panel).forEach(el => el.disabled = value);
+    }
+    const post = (action, data) => requestJson("/api/text/" + action, {
+      method: "POST", body: JSON.stringify(data)
+    });
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (panel.dataset.busy) return;
+      const data = Object.fromEntries(new FormData(form));
+      data.book_ids = selected();
+      if (!data.book_ids.length) { output.textContent = "请至少选择一本书。"; return; }
+      const predict = tab === "predict";
+      if (predict) {
+        data.minimum = Number(data.minimum);
+        data.maximum = Number(data.maximum);
+        if (data.minimum > data.maximum) { output.textContent = "最少字数不能超过最多字数。"; return; }
+      }
+      busy(true);
+      output.textContent = predict ? "正在逐章预切分…" : "正在查找正文…";
+      try {
+        const {results} = await post(predict ? "predict" : "find", data);
+        output.replaceChildren();
+        for (const row of results) {
+          const entry = document.createElement("article");
+          const description = predict ? row.count + " 条切分句子 · " + data.minimum + "～" +
+            data.maximum + " 字（含） / 共 " + row.total + " 条" :
+            row.count + " 处匹配 · " + row.changed + " 章会修改";
+          entry.innerHTML = '<div class="tool-heading"><strong>' + escapeHtml(row.name) +
+            ' · ' + description + '</strong></div>';
+          const groups = predict ? row.groups : [row];
+          for (const group of groups) {
+            if (!group.samples.length) continue;
+            const details = document.createElement("details");
+            details.open = !predict || (groups.length === 1 && results.length === 1);
+            const label = predict ? group.length + " 字 · 共 " + group.count + " 条" +
+              (group.count > 100 ? " · 随机展示 100 条" : "") : "查看前 " + group.samples.length + " 条";
+            details.innerHTML = "<summary>" + label + "</summary><ol>" +
+              group.samples.map(s => "<li><small>" + escapeHtml(s.title || "正文") +
+                (predict ? " · " + s.length + " 字" : "") + "</small>" +
+                escapeHtml(s.before) + "<mark>" + escapeHtml(s.text) + "</mark>" +
+                escapeHtml(s.after) + (predict ? "" : " → " + escapeHtml(s.value || "（删除）")) +
+                "</li>").join("") + "</ol>";
+            entry.append(details);
+          }
+          output.append(entry);
+          if (predict || !row.changed) continue;
+          const button = document.createElement("button");
+          button.className = "btn btn-secondary btn-sm";
+          button.textContent = "替换";
+          $(".tool-heading", entry).append(button);
+          const status = document.createElement("p");
+          entry.append(status);
+          button.onclick = async () => {
+            if (!window.confirm("确认修改《" + row.name + "》的 " + row.changed + " 章正文？\n匹配 " +
+              row.count + " 处，替换为 " + (data.replacement || "（删除）") +
+              "。将先备份，旧译文将失效。")) return;
+            busy(true);
+            status.textContent = "正在备份并替换…";
+            try {
+              const res = await post("replace", {...data, book_ids: [row.book_id],
+                revision: row.revision, confirm: true});
+              const info = res.results[0];
+              entry.textContent = "《" + row.name + "》已修改 " + info.changed + " 章。备份位于 " +
+                info.backup_dir + "。" + (info.simplified_invalidated ? "请重新转换简体。" : "") +
+                "要更新合成书库，请重新推送定稿。";
+              $('[data-settings-panel="predict"] .tool-output', els.settingsModal).replaceChildren();
+              refreshDashboard();
+            } catch (err) {
+              status.textContent = err.message;
+            } finally { busy(false); }
+          };
+        }
+      } catch (err) { output.textContent = err.message; }
+      finally { busy(false); }
+    };
   }
 
   function openSettingsModal(tab = "translation") {

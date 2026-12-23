@@ -862,7 +862,16 @@ def _looks_like_dialogue(
     return bool(suffix and _speech_verb_match_ok(after, suffix))
 
 
-def split_dialogue_parts(text: str) -> list[MarkupPart]:
+def _embedded_character(text: str, span: DialogueSpan) -> bool:
+    # 网文常用角引号打断词语，例如“神『色』平静地说”。保留冒号后的对白。
+    return (span.end == span.start + 1 and span.start >= 2
+            and text[span.start - 1] in "『「"
+            and text[span.start - 2].isalnum()
+            and text[span.start] not in "啊嗯哦嘿哼喂咦哎呀唉哈哇"
+            and not _SPEECH_VERB_END_RE.search(text[:span.start - 1]))
+
+
+def split_dialogue_parts(text: str, *, legacy: bool = False) -> list[MarkupPart]:
     """按“完整对白 / 旁白”边界切分一段文本，不拆开引号。
 
     只有在 :func:`_looks_like_dialogue` 判定为对白时，双引号及其内部文字才
@@ -875,7 +884,7 @@ def split_dialogue_parts(text: str) -> list[MarkupPart]:
     dialogue_spans = [
         span
         for span in _quote_spans(raw)
-        if _looks_like_dialogue(
+        if (legacy or not _embedded_character(raw, span)) and _looks_like_dialogue(
             raw,
             span,
             strip_inline_markup(raw[span.start : span.end]).strip(),

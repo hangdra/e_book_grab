@@ -2838,6 +2838,15 @@ def _previous_audio(window):
     with _INDEX_LOCK:
         books = list(_load_index()["books"].items())
 
+    # 没有同作品的早期版本时，无须逐片段查找。
+    editions = {}
+    for old_id, entry in books:
+        if entry.get("work_id"):
+            editions.setdefault(entry["work_id"], set()).add(_book_dir_key(old_id))
+    if not any(editions.get(_work_id(ctx["meta"]), set()) - {_book_dir_key(ctx["book_id"])}
+               for ctx in {id(row[0]): row[0] for row in window}.values()):
+        return None
+
     @lru_cache(maxsize=64)
     def sources(book_id, work_id, variant, chapter, title):
         found = {}

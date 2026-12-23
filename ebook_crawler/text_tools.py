@@ -1,0 +1,114 @@
+"""在清洗工作区按章节扫描正文，应用前重新核对快照。"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+from .errors import ApiError
+
+
+def predict_book(service, rows, payload):
+    from synthesis.src.novel_tts.frontend.speech import predict
+    from synthesis.src.novel_tts.services import book_import, markup_config
+
+    folder = Path(os.getenv("EBOOK_TTS_DATA_DIR") or service.data_dir / "synthesis")
+    try:
+        cfg = json.loads((folder / "readaloud/inline-markup.json").read_text("utf8"))
+    except (ValueError, OSError):
+        cfg = {}
+    engines, _, quotes, _ = markup_config._normalize(cfg, strict=False)
+    engine = os.getenv("NOVEL_TTS_ENGINE", "qwen3tts").lower()
+    chapters = ((row["idx"], row["title"], book_import.chapter_sentences({"text": row["content"]}))
+                for row in rows)
+    try:
+        return predict(chapters, payload.get("minimum"), payload.get("maximum"),
+                       split_markup=engines.get(engine, False), split_dialogue=quotes.get(engine, True))
+    except ValueError as exc:
+        raise ApiError(str(exc), 400) from exc
+
+
+def search_book(book_id, rows, payload):
+    import regex
+
+    pattern = payload.get("pattern")
+    replacement = payload.get("replacement", "")
+    mode = payload.get("mode", "literal")
+    if (not isinstance(pattern, str) or not pattern or not isinstance(replacement, str)
+            or mode not in ("literal", "regex")):
+        raise ApiError("请填写查找内容并选择文字或正则模式。", 400)
+    digest = hashlib.sha256(json.dumps([book_id, pattern, replacement, mode]).encode())
+    changes = []
+    samples = []
+    count = 0
+    deadline = time.monotonic() + 20
+    try:
+        compiled = regex.compile(pattern if mode == "regex" else regex.escape(pattern))
+        for row in rows:
+            text = row["content"]
+            digest.update(json.dumps([row["id"], row["idx"], text], ensure_ascii=False).encode())
+            pieces = []
+            pos = 0
+            size = 0
+            for match in compiled.finditer(text, timeout=2):
+                if time.monotonic() > deadline:
+                    raise TimeoutError
+                start, end = match.span()
+                if start == end:
+                    raise ApiError("不支持匹配空字符串，请收紧查找条件。", 400)
+                value = match.expand(replacement) if mode == "regex" else replacement
+                size += start - pos + len(value)
+                if size > max(2_000_000, len(text) * 10):
+                    raise ApiError("替换后章节过大，请检查替换内容。", 400)
+                pieces.extend((text[pos:start], value))
+                pos = end
+                count += 1
+                if len(samples) < 5:
+                    samples.append(dict(title=row["title"], before=text[max(0, start-5):start],
+                                        text=text[start:end][:100], after=text[end:end+5], value=value[:100]))
+            if pos:
+                pieces.append(text[pos:])
+                result = "".join(pieces)
+                if result != text:
+                    changes.append((row["idx"], result, len(re.sub(r"\s", "", result))))
+    except TimeoutError as exc:
+        raise ApiError("匹配超时，请简化表达式。", 400) from exc
+    except (regex.error, IndexError, ValueError, OverflowError, RecursionError) as exc:
+        raise ApiError(f"表达式或替换内容无效，{exc}", 400) from exc
+    return dict(count=count, samples=samples, revision=digest.hexdigest(), changed=len(changes)), changes
+
+
+def run(service, action, payload):
+    ids = payload.get("book_ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+        raise ApiError("请至少选择一本书。", 400)
+    if action == "replace" and (len(ids) != 1 or payload.get("confirm") is not True):
+        raise ApiError("请在查找后逐本确认替换。", 400)
+    results = []
+    for key in dict.fromkeys(ids):
+        book = service.db.get_book(key)
+        if not book:
+            raise ApiError("书籍不存在，请刷新书库。", 404)
+        rows = [row for row in service.db.get_all_chapters(key)
+                if row["kind"] == "chapter" and row.get("content")]
+        if action == "predict":
+            info = predict_book(service, rows, payload)
+        else:
+            info, changes = search_book(key, rows, payload)
+            if action == "replace":
+                if service.db.active_tasks_for_book(key):
+                    raise ApiError("该书正有任务运行，请稍后重新查找。", 409)
+                if info["revision"] != payload.get("revision"):
+                    raise ApiError("正文或替换条件已变化，请重新查找。", 409)
+                if any(not text.strip() for _, text, _ in changes):
+                    raise ApiError("替换将清空整章正文，请修改条件。", 400)
+                if changes:
+                    backup = service._backup_before_preprocess([book])
+                    if not backup:
+                        raise ApiError("无法创建备份，未替换。", 500)
+                    service.db.save_chapter_cleaning_results(key, changes)
+                    info["simplified_invalidated"] = service._invalidate_simplified(key)
+                    info["backup_dir"] = backup.relative_to(service.data_dir).as_posix()
+        results.append(dict(book_id=key, name=book["title"], **info))
+    return {"results": results}

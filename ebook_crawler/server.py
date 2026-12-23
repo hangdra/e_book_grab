@@ -219,6 +219,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                     status = 206
                 self._send_bytes(data, status=status, content_type="audio/wav", headers=headers)
                 return
+            if path == "/api/local-books":
+                if not self._is_local_client():
+                    raise ApiError("仅限本机共享。", 403)
+                from .local_books import catalog
+                self._send_json(200, {"books": [{"id": key, "title": name}
+                                                for key, name, _ in catalog(self.server)]})
+                return
             if path == "/api/dashboard":
                 self._send_json(200, self.server.service.dashboard())
                 return
@@ -353,6 +360,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                                          payload.get("format", "original"))
                 self._send_json(200, result)
                 return
+            if path == "/api/local-books/open":
+                payload = self._read_json()
+                if not self._is_local_client():
+                    raise ApiError("仅限本机共享。", 403)
+                from .local_books import open_book
+                self._send_json(200, open_book(self.server, payload))
+                return
             if path == "/api/library/upload":
                 payload = self._read_json(max_bytes=80 * 1024 * 1024)
                 result = self.server.service.import_txt_book(
@@ -440,6 +454,20 @@ class AdminHandler(BaseHTTPRequestHandler):
             if path == "/api/preprocess-settings":
                 payload = self._read_json()
                 result = self.server.service.set_preprocess_settings(payload)
+                self._send_json(200, result)
+                return
+            if path in ("/api/text/predict", "/api/text/find", "/api/text/replace"):
+                payload = self._read_json()
+                ids = payload.get("book_ids")
+                if path == "/api/text/predict" and isinstance(ids, list) and any(
+                    isinstance(key, str) and ":" in key for key in ids
+                ):
+                    if not self._is_local_client():
+                        raise ApiError("仅限本机共享。", 403)
+                    from .local_books import predict_shared
+                    result = predict_shared(self.server, payload)
+                else:
+                    result = self.server.service.text_tools(path.rsplit("/", 1)[1], payload)
                 self._send_json(200, result)
                 return
             if path == "/api/preprocess/clean":

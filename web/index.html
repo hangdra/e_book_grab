@@ -137,7 +137,7 @@
       <nav aria-label="书屋入口">
         <a href="/reader"><small>01　阅读</small><strong>书籍阅读</strong><span>继续阅读、听书，逐句修订</span></a>
         <a href="/manage"><small>02　收藏</small><strong>书籍管理</strong><span>整理阅读库，管理音色与语料</span></a>
-        <a href="#library"><small>03　整理</small><strong>爬虫与清洗</strong><span>下载、校对、转简体，推送定稿</span></a>
+        <a href="#library" title="抓取与清洗"><small>03　整理</small><strong>爬虫与清洗</strong><span>下载、校对、转简体，推送定稿</span></a>
         <a href="#synthesis" aria-haspopup="dialog" aria-controls="synthDesk"><small>04　声音</small><strong>语料合成</strong><span>批量配音、试听语料，制作音色</span></a>
       </nav>
     </div>
@@ -441,6 +441,12 @@
           </div>
         </div>
 
+        <details data-local-books="clean" hidden>
+          <summary>本机共享书籍</summary>
+          <button type="button" class="btn btn-secondary btn-sm">刷新共享列表</button>
+          <p role="status">按需加入当前书库，保留来源版本。只在本机显示。</p>
+          <div></div>
+        </details>
         <div class="book-list" id="bookList"></div>
 
         <div class="empty-state" id="emptyState" hidden>
@@ -830,8 +836,38 @@
             </svg>
             <span>预处理脚本</span>
           </button>
+          <button type="button" class="settings-nav-item" data-settings-tab="predict" aria-pressed="false">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-filter"></use></svg>分句预测
+          </button>
+          <button type="button" class="settings-nav-item" data-settings-tab="replace" aria-pressed="false">
+            <svg class="icon" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-search"></use></svg>替换标签
+          </button>
         </nav>
         <div class="settings-panels">
+          <section class="settings-panel text-tool" data-settings-panel="predict" aria-label="分句预测" hidden>
+            <div class="settings-panel-head"><h3>分句预测</h3>
+              <p class="settings-panel-desc">按合成规则预切分原文。仅计算可发音的字母、数字和汉字，不计标点。每本按字数分组，每组随机抽取最多 100 条，按原文顺序展示，标出前后各 5 个字符。</p></div>
+            <div class="tool-books"></div>
+            <form class="tool-fields">
+              <label>最少字数<input name="minimum" type="number" min="0" value="1" required></label>
+              <label>最多字数<input name="maximum" type="number" min="0" value="1" required></label>
+              <button class="btn btn-primary" type="submit">开始预切分</button>
+            </form>
+            <div class="tool-output" aria-live="polite"></div>
+          </section>
+          <section class="settings-panel text-tool" data-settings-panel="replace" aria-label="替换标签" hidden>
+            <div class="settings-panel-head"><h3>替换标签</h3>
+              <p class="settings-panel-desc">仅修改原文章节正文。先查找，再逐本确认。自动备份，旧译文将失效，已推送版本保持不变。</p></div>
+            <div class="tool-books"></div>
+            <form class="tool-fields">
+              <label>匹配方式<select name="mode"><option value="literal">文字</option><option value="regex">正则表达式</option></select></label>
+              <label>查找内容<input name="pattern" placeholder="『色』" required></label>
+              <label>替换为<input name="replacement" placeholder="留空即删除匹配内容"></label>
+              <button class="btn btn-primary" type="submit">查找</button>
+            </form>
+            <div class="settings-panel-desc">去掉单字外的引号并保留原字，选正则，查找 <code>『([^\r\n])』</code>，替换为 <code>\1</code>。</div>
+            <div class="tool-output" aria-live="polite"></div>
+          </section>
           <section class="settings-panel" data-settings-panel="translation" aria-label="默认翻译设置">
             <div class="settings-panel-head">
               <h3 id="translationSettingsTitle">默认翻译</h3>
@@ -1299,5 +1335,6 @@
   <script src="/static/pause-settings.js" defer></script>
   <script src="/static/narration.js" defer></script>
   <script src="/static/app.js" defer></script>
+<script src="/static/local-books.js" defer></script>
 </body>
 </html>
