@@ -107,35 +107,53 @@ cwd_of() {
   fi
 }
 
-# macOS 的 comm 可能截断路径。只接受 Python 直接运行的入口，排除
-# 命令参数中偶然出现 app.py 的编辑器、测试命令和其他项目。
+# 在 macOS 上用内核短名筛选 Python，再单独读取完整的解释器与入口参数。
+# 0：本项目；1：明确不匹配；2：进程消失或身份信息不足。
 is_project_server() {
-  local pid="$1" cmd args exe
+  local pid="$1" cmd args exe name cwd argline app_dir
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null)" || return 1
-  cmd="$(strip_lead_ws "$cmd")"
-  exe="$(ps -ww -p "$pid" -o comm= 2>/dev/null)" || return 1
+  exe="$(ps -ww -p "$pid" -o comm= 2>/dev/null)" || return 2
   exe="$(strip_lead_ws "$exe")"
-  [[ "${exe##*/}" =~ ^[Pp]ython([0-9.]+)?$ ]] || return 1
-  if [[ "$cmd" == "$exe "* ]]; then
+  name="${exe##*/}"
+  if [[ "$OSTYPE" == darwin* ]]; then
+    name="$(ps -ww -p "$pid" -o ucomm= 2>/dev/null)" || return 2
+    name="$(strip_lead_ws "$name")"
+    name="${name%"${name##*[![:space:]]}"}"  # BSD ps 补齐列宽
+  fi
+  [[ -n "$name" ]] || return 2
+  [[ "$name" =~ ^[Pp]ython([0-9.]+)?$ ]] || return 1
+  cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null)" || return 2
+  cmd="$(strip_lead_ws "$cmd")"
+  [[ -n "$cmd" ]] || return 2
+  if [[ -n "$exe" && "$cmd" == "$exe "* ]]; then
     args="${cmd#"$exe "}"
   elif [[ -r "/proc/$pid/cmdline" ]]; then
-    # Linux comm 通常只返回解释器的文件名。
-    IFS= read -r -d '' exe < "/proc/$pid/cmdline" || return 1
+    IFS= read -r -d '' exe < "/proc/$pid/cmdline" || return 2
+    [[ "$cmd" == "$exe "* ]] || return 2
     args="${cmd#"$exe "}"
   else
     local python_re='^([^[:space:]]*/)?[Pp]ython([0-9.]+)?[[:space:]]+'
-    [[ "$cmd" =~ $python_re ]] || return 1
+    [[ "$cmd" =~ $python_re ]] || return 2
     args="${cmd:${#BASH_REMATCH[0]}}"
   fi
   while [[ "$args" =~ ^-[BuEOIs]+[[:space:]]+ ]]; do
     args="${args:${#BASH_REMATCH[0]}}"
   done
-  case "$args " in
-    "$ROOT/app.py "*) return 0 ;;
-    "app.py "*|"./app.py "*) [[ "$(cwd_of "$pid")" == "$ROOT" ]] ;;
-    "-m novel_tts serve --host "*" --port "*" --no-open --no-supervisor --no-firewall ")
-      [[ "$(cwd_of "$pid")" == "$ROOT/synthesis" ]] ;;
+  argline="$args "
+  case "$argline" in
+    /*"/app.py "*)
+      # Bash 3 的 pwd -P 可保留 code/Code 的输入拼写。按目录设备和 inode
+      # 核对 Python 的脚本入口，既接受同一目录，也不匹配另一份同名项目。
+      app_dir="${argline%%/app.py *}"
+      [[ "${app_dir:-/}" -ef "$ROOT" ]] ;;
+    "app.py "*|"./app.py "*)
+      cwd="$(cwd_of "$pid")"
+      [[ -n "$cwd" ]] || return 2
+      [[ "$cwd" -ef "$ROOT" ]] ;;
+    "-m novel_tts serve --host "*' --port '*" --no-open --no-supervisor --no-firewall ")
+      cwd="$(cwd_of "$pid")"
+      [[ -n "$cwd" ]] || return 2
+      [[ "$cwd" -ef "$ROOT/synthesis" ]] ;;
     *) return 1 ;;
   esac
 }
@@ -149,17 +167,31 @@ add_pid() {
   fi
 }
 
-# 1) PID 文件
+# 记录可能是旧的。能确定是别的进程就忽略；活着但看不清身份则不能放行启动。
+collect_marker() {
+  local pid="$1" source="$2" rc
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+  if is_project_server "$pid"; then
+    add_pid "$pid"
+  else
+    rc=$?
+    if (( rc == 1 )); then
+      echo "${source}中的 PID ${pid} 属于其他进程，已忽略旧记录，不会向该进程发送信号。"
+    elif kill -0 "$pid" 2>/dev/null || ps -p "$pid" -o pid= >/dev/null 2>&1; then
+      echo "无法核实${source}中存活 PID ${pid} 的身份，未执行停止。" >&2
+      return 1
+    fi
+  fi
+}
+
+# 1、2) PID 文件和运行状态文件（同一个 PID 只检查一次）。
+FILE_PID=""
 if [[ -f "$PID_FILE" ]]; then
   FILE_PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-  if [[ -n "$FILE_PID" ]] && is_project_server "$FILE_PID"; then
-    add_pid "$FILE_PID"
-  fi
+  collect_marker "$FILE_PID" "PID 文件"
 fi
-
-# 2) 运行状态文件
-if [[ -n "$STATE_PID" ]] && is_project_server "$STATE_PID"; then
-  add_pid "$STATE_PID"
+if [[ "$STATE_PID" != "$FILE_PID" ]]; then
+  collect_marker "$STATE_PID" "运行状态文件"
 fi
 
 # 3) 当前端口（以及状态文件里记录的端口）上的监听进程
@@ -191,13 +223,6 @@ TARGETS="${PIDS# }"
 TARGETS="${TARGETS% }"
 
 if [[ -z "$TARGETS" ]]; then
-  if [[ -f "$PID_FILE" ]]; then
-    FILE_PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-    if [[ "$FILE_PID" =~ ^[1-9][0-9]*$ ]] && kill -0 "$FILE_PID" 2>/dev/null; then
-      echo "PID 文件里的进程 ${FILE_PID} 不是本项目服务，未执行停止。"
-      exit 1
-    fi
-  fi
   echo "没有发现正在运行的电子书采集台服务。"
   exit 0
 fi
