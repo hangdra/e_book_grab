@@ -9,18 +9,27 @@ from time import perf_counter
 _lock = Lock()
 _trace = ContextVar("engine_trace", default=None)
 _current = None
-_recent = deque(maxlen=8)
+_recent = deque(maxlen=8)  # only real engine returns
+_codec_recent = deque(maxlen=8)  # completed decode deliveries, not API returns
+_codec_totals = {"group_sizes": {}}
+_codec_completed = 0
 _totals = {}
 _completed = 0
+_unreturned = None
 _previous_finish = None
 _active = False
 
 
 def reset():
-    global _current, _completed, _previous_finish, _active
+    global _current, _completed, _previous_finish, _active, _unreturned, _codec_completed
     with _lock:
         _current = None
+        _unreturned = None
         _recent.clear()
+        _codec_recent.clear()
+        _codec_totals.clear()
+        _codec_totals["group_sizes"] = {}
+        _codec_completed = 0
         _totals.clear()
         _completed = 0
         _previous_finish = None
@@ -28,8 +37,14 @@ def reset():
 
 
 def finish():
-    global _active
+    global _active, _current, _unreturned
     with _lock:
+        # A task normally finishes after its engine returns. If the observer
+        # stops early, freeze the actually observed closed stages and current
+        # dwell without manufacturing a returned engine call.
+        if _current is not None:
+            _unreturned = _live_snapshot(_current, perf_counter(), "observation_frozen")
+            _current = None
         _active = False
 
 
@@ -122,30 +137,73 @@ def counter(name, increment=1):
                 t["counters"][name]=t["counters"].get(name,0)+increment
 
 
+def _add_codec(dst, group_sizes, metrics):
+    for size,n in group_sizes.items():
+        k=str(size)
+        dst["group_sizes"][k]=dst["group_sizes"].get(k,0)+n
+    for k,v in metrics.items():
+        dst[k]=max(dst.get(k,0),v) if k in ("max_batch","frame_budget") else dst.get(k,0)+v
+
+
+def _codec_copy(value):
+    return dict(value,group_sizes=dict(value.get("group_sizes") or {}))
+
+
 def codec(group_sizes, **metrics):
+    global _codec_completed
     t=_trace.get()
     if t is not None:
         with _lock:
             if t is not _current:
                 return
-            c=t["codec"]
-            for size,n in group_sizes.items():
-                k=str(size)
-                c["group_sizes"][k]=c["group_sizes"].get(k,0)+n
-            for k,v in metrics.items():
-                c[k]=max(c.get(k,0),v) if k in ("max_batch","frame_budget") else c.get(k,0)+v
+            # The caller already obtained actual decoder measurements after
+            # the completed delivery. Copy/aggregate host scalars only; never
+            # synchronize CUDA or retain tensor/PCM/event objects here.
+            _add_codec(t["codec"], group_sizes, metrics)
+            _add_codec(_codec_totals, group_sizes, metrics)
+            _codec_completed += 1
+            sample=dict(group_sizes={str(s):n for s,n in group_sizes.items()},**metrics)
+            _codec_recent.append(dict(id=_codec_completed,call_id=t["id"],
+                at_ms=max(0.0,(perf_counter()-t["started"])*1000),codec=sample))
+
+
+def _live_snapshot(t, now, state="running"):
+    return dict(id=t["id"],rows=t["rows"],phase=t["phase"],
+                phase_ms=max(0.0,(now-t["phase_at"])*1000),
+                elapsed_ms=max(0.0,(now-t["started"])*1000),gap_ms=t["gap_ms"],
+                state=state,stages={k:dict(v) for k,v in t["stages"].items()},
+                codec=_codec_copy(t["codec"]),counters=dict(t["counters"]))
+
+
+def _copy_record(t):
+    return dict(t,stages={k:dict(v) for k,v in t["stages"].items()},
+                codec=_codec_copy(t["codec"]),counters=dict(t["counters"]))
+
+
+def _add_stage_totals(totals, stages):
+    for name,row in stages.items():
+        dst=totals.setdefault(name,dict(calls=0,elapsed_ms=0.0))
+        dst["calls"]+=row["calls"]
+        dst["elapsed_ms"]+=row["elapsed_ms"]
 
 
 def snapshot():
     with _lock:
         t=_current
-        current=None
-        if t is not None:
-            now=perf_counter()
-            current=dict(id=t["id"],rows=t["rows"],phase=t["phase"],
-                         phase_ms=max(0.0,(now-t["phase_at"])*1000),
-                         elapsed_ms=max(0.0,(now-t["started"])*1000),gap_ms=t["gap_ms"])
-        return dict(available=bool(current or _recent),source="host_exclusive_wall",
-                    current=current,last=_recent[-1] if _recent else None,
-                    recent=list(_recent),completed=_completed,
-                    totals={k:dict(v) for k,v in _totals.items()})
+        current=_live_snapshot(t,perf_counter()) if t is not None else None
+        unreturned=_copy_record(_unreturned) if _unreturned is not None else None
+        totals={k:dict(v) for k,v in _totals.items()}
+        # Closed intervals in the live call already happened. Include them in
+        # the read snapshot, not in persistent _totals; final return merges
+        # the entire call exactly once. Open phase dwell is separate.
+        for row in (current,unreturned):
+            if row is not None:_add_stage_totals(totals,row["stages"])
+        recent=[_copy_record(row) for row in _recent]
+        codec_recent=[dict(row,codec=_codec_copy(row["codec"])) for row in _codec_recent]
+        return dict(available=bool(current or recent or unreturned),source="host_exclusive_wall",
+                    stage_totals_scope="completed_intervals_including_current",codec_scope="completed_decode_deliveries",
+                    current=current,unreturned=unreturned,last=recent[-1] if recent else None,
+                    recent=recent,completed=_completed,totals=totals,
+                    codec_recent=codec_recent,codec_completed=_codec_completed,
+                    codec_last=codec_recent[-1] if codec_recent else None,
+                    codec_totals=_codec_copy(_codec_totals))

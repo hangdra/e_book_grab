@@ -167,6 +167,38 @@ test('exclusive host engine detail distinguishes recent, lifetime, current and e
   const noCodec=fn({...d,last:{id:1,rows:1,status:'ok',elapsed_ms:10,stages:{}}},true,true);assert.match(noCodec.codec,/解码分组 —/);
 });
 
+
+test('active first engine call exposes closed intervals and real decode deliveries, without faking returned calls or double-counting',()=>{
+  const fn=context.engineDetailPresentation;
+  const codec={group_sizes:{2:1},groups:1,items:2,max_batch:2,frame_budget:1000,valid_frames:90,padded_frames:100,d2h_copies:1,d2h_bytes:4096,model_host_ms:12,cuda_samples:1,cuda_expected:2};
+  const stages={autoregression:{calls:3,elapsed_ms:600},codec_decode:{calls:2,elapsed_ms:40}};
+  const events=Array.from({length:8},(_,i)=>({id:3+i,call_id:1,at_ms:200+i*100,codec}));
+  const d={available:true,source:'host_exclusive_wall',stage_totals_scope:'completed_intervals_including_current',codec_scope:'completed_decode_deliveries',
+    current:{id:1,rows:512,phase:'autoregression',phase_ms:80,elapsed_ms:800,stages,codec:{items:20},counters:{actual_cuda_cache_releases:1}},
+    completed:0,last:null,recent:[],totals:stages,codec_completed:10,codec_recent:events,codec_last:events.at(-1),
+    codec_totals:{...codec,items:20,groups:10,group_sizes:{2:10},d2h_copies:10,d2h_bytes:40960,valid_frames:900,padded_frames:1000}};
+  const x=fn(d,true,true);
+  assert.match(x.status,/已结束引擎调用 0 次 · 已完成解码交付 10 次/);
+  assert.match(x.stageSource,/运行中 #1.*不重复相加/);
+  assert.match(x.stageSource,/缓存释放 1 次/);
+  const ar=x.stages.find(r=>r.key==='autoregression');
+  assert.deepEqual(Array.from(ar.values.slice(1)),['3','600.0 ms','3','600.0 ms']);
+  assert.match(x.recent[0].values[0],/暂无已结束窗口/);
+  assert.equal(x.codecRecent.length,8);assert.equal(x.codecRecent[0].values[0],'#3');assert.equal(x.codecRecent.at(-1).values[0],'#10');
+  assert.match(x.codecScope,/最新解码交付 #10 · 调用 #1/);
+  assert.match(x.codec,/条目 2/);assert.match(x.codecTotals,/20 条解码输入 \/ 10 组/);
+  const empty=fn({...d,current:{...d.current,stages:{}},last:{stages:{autoregression:{calls:99,elapsed_ms:999}}}},true,true);
+  assert.equal(empty.stages.find(r=>r.key==='autoregression').values[1],'—');
+  assert.equal(empty.stages.find(r=>r.key==='autoregression').values[3],'3');
+  const frozen=fn({...d,current:null,unreturned:{...d.current,state:'observation_frozen'}},false,true);
+  assert.match(frozen.stageSource,/未返回 · 冻结观测 #1/);assert.match(frozen.phase,/冻结/);
+  assert.match(frozen.recent[0].values[0],/暂无已结束窗口/);
+  assert.equal(frozen.now,null);
+  const old=fn({...d,current:{id:4,phase:'codec_decode'},last:{id:3,stages:{autoregression:{calls:2,elapsed_ms:300}},codec},
+     codec_recent:undefined,codec_last:undefined,codec_completed:undefined,stage_totals_scope:undefined},true,true);
+  assert.equal(old.decodeEvents,false);assert.match(old.codecScope,/最近已返回调用.*旧版/);assert.match(old.stageSource,/旧版任务累计仅含已返回/);
+});
+
 const retryStart=html.indexOf('  const validRetryCount=');
 const retryEnd=html.indexOf('  function schedulePoll()',retryStart);
 assert.ok(retryStart>=0 && retryEnd>retryStart);

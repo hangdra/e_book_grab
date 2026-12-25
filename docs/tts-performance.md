@@ -232,7 +232,33 @@ flowchart TD
 ```
 
 - **总览分母不同**：大百分比按任务已合格字数 / 目标字数；旁列保留句数、字数两种计量。端到端 RTF 用任务已执行秒数 × 1000 / `rtf_audio_ms`；推理 RTF 优先用本任务 `rtf`，无可用任务记录时明确注明「最近记录」。两者都是比值，越小越快，不是播放倍率。无有效音频分母不显示伪零。预计总时间、每千字耗时与重试明细可展开。
-- **一次看一个问题**：性能诊断的六个页签共享现有快照，点击或方向键切换都不发请求；收起整个诊断或页面不可见时继续沿用原有性能请求门控（4 秒定时检查）。编辑优化开关仍由原服务权限控制；质检清单维持原来的窗口与操作规则。鼠标悬停整行高亮并显示列名与值，数字/表头右对齐；窄屏仅滚动对应表格，首列固定。
+- **操作日志位置（2026-12-25）**：在开始合成/停止合成/语句预切分/完成后关机复选框所在操作行正下方放置唯一操作日志折叠卡，位于速度和断点明细之前。保留原 `#log`、最多80行缓存、190px内部滚动、跟随底部/用户停留与选区保护；日志区可键盘聚焦，默认折叠。实际 DOM [batch.html L340 operationLog](../synthesis/web/batch.html#L340)、[L904 addLog](../synthesis/web/batch.html#L904)；隔离真实 Chromium 检查紧邻按钮组、无重复ID及长日志局部滚动，截图已核查。
+- **完成后自动关机复选框（2026-12-25）**：`#shutdownAfterBatch` 位于停止合成按钮后，操作日志紧邻整个操作行下方；桌面同行、窄屏独立整行，原生键盘/触摸可用，倒计时以橙色强调。仅服务端 `GET /api/v1/reader/batch/shutdown` 明确 `editable=true`、返回身份与当前已确认的运行中 `batch.id` 完全一致时可首次勾选；不为单书即时合成、远程访问、未知/旧 API 或停止收尾开放。自然成功且全部语料持久保存后，服务端进入60秒可取消倒计时，允许取消原任务设置，即使主合成已结束或页面重载；手动停止、异常或最终质检失败不会关机。新任务不继承；无本地存储恢复或默认勾选。
+
+  ```mermaid
+  flowchart TD
+    S["读取服务端身份与状态"] --> P{"本机、当前运行任务匹配？"}
+    P -->|"是"| C["允许勾选 / 取消"]
+    P -->|"否"| G{"已有服务端倒计时且可取消？"}
+    G -->|"否"| L["只读并解释原因"]
+    G -->|"是"| C
+    C --> M["POST 精确 task_id + armed；锁复选框且保持上次确认值"]
+    M --> A{"响应身份 / 状态 / 本地任务代际都匹配？"}
+    A -->|"是"| Y["显示已设置或已取消，追加操作日志"]
+    A -->|"否"| N["不报告成功；明确未确认，读取真实状态"]
+    Y --> R["再次 GET；实时状态为准"]
+    N --> R
+    R --> S
+  ```
+
+  前端实现 [batch.html L333 shutdownOption](../synthesis/web/batch.html#L333)、[L3474 shutdownSnapshot / L3484 shutdownCanChange](../synthesis/web/batch.html#L3474)、[L3491 renderShutdown / L3524 acceptShutdownSnapshot](../synthesis/web/batch.html#L3491)、[L3540 observeShutdownJobs](../synthesis/web/batch.html#L3540)、[L3557 readShutdown / L3579 changeShutdown](../synthesis/web/batch.html#L3557)、[batch-progress.css L32–45](../synthesis/web/batch-progress.css#L32)。开始/停止任务同步设置本地锁，丢弃过时的 GET/POST 响应；服务端仍为最终权威。提交中不乐观勾选，成功后才在行内和日志给出“已设置合成完成后关机”/“已取消自动关机”。请求失败不自动重发 POST；读回状态且标明未确认。其他标签页改动时清除过期确认提示；读取断连会锁定并隐藏旧成功回执。独立控制面轮询：任务运行/已设置约4秒、空闲约10秒、旧接口约15秒，单在途 GET；倒计时每秒仅本地显示由服务端返回的剩余时间计算，不增加推理、SQL/覆盖率读取或GPU同步；GET/POST 超时5/8秒。最终关机只由服务端行为决定，前端计时不触发关机。
+
+  验证：[test_batch_shutdown_ui.py](../tests/test_batch_shutdown_ui.py) `BatchShutdownBrowserTest.test_browser` 真实 Windows Chromium 随机端口模拟服务（20.793秒），通过桌面1280×960及390×844窄屏截图、键盘原生勾选、保存期间防重复、成功日志、拒绝与错误任务响应、停止竞态、其他标签变化与临时读取失败、自然完成后重载/倒计时取消、新任务及重启不继承、远程/旧接口/单书锁。原看板、底端切换28次零跳动、目录及操作日志4项联合隔离回归通过（77.417秒，首25章68.8ms，六书包含错误重试1061.2ms，慢覆盖10秒不阻塞目录）。所有关机变更请求仅命中模拟数据，未执行真实系统关机或正式合成操作。
+- **一次看一个问题**：性能诊断的六个页签共享现有快照，点击或方向键切换都不发请求；收起整个诊断或页面不可见时继续沿用原有性能请求门控（4 秒定时检查）。编辑优化开关仍由原服务权限控制；质检清单维持原来的窗口与操作规则。鼠标悬停整行高亮并显示列名与值，数字/表头右对齐；窄屏每张长表可独立横向滚动，首列固定。
+- **标签稳定浏览（2026-12-25，现行）**：原来各页签按内容自然增高，切换长、短页签会改变整页高度，浏览器在页面底端被迫重新定位。现在诊断六项统一高度：桌面 `clamp(168px,100svh - 320px,620px)`（6等宽标签），窄屏 ≤680px 为 `clamp(168px,100svh - 360px,550px)`（3列两行，均兼容 `vh`）；预算包含顶部粘性复制工具栏及页底安全空间，避免标签被挡。面板本身上下滚动，长表格仍在各自容器内横向滚动、首列固定，稳定滚动条槽位。首次进入页签从顶部开始；切出记录该页签的 `scrollTop`，再返回恢复其位置（内容变短时由浏览器按可滚范围限制）。同页重复点击不重置位置，方向键/Home/End 使用 `preventScroll`，不会主动调用整页滚动；快照不重建面板或请求新接口。实现 [batch-progress.css L64–80](../synthesis/web/batch-progress.css#L64)、[移动版 L127–132](../synthesis/web/batch-progress.css#L127)、[batch-progress.js L8 activate](../synthesis/web/batch-progress.js#L8)，[batch-optimization.js L75 hide / L94 position / L117 show](../synthesis/web/batch-optimization.js#L75) 随可见滚动边界定位浮层，滚出锚点时关闭，Escape 明确关闭后不会因指针未移动而立即重新打开。
+- **质检清单归组（2026-12-25）**：上方慢速合格候选/尾部择优与质检不合格清单是同一个 `#qcReviewCard` 外框内的先后两块，而非“质量与复用”指标页签的一部分。后端缺少慢速统计时只隐藏 `#softRetryPanel` 指标区，历史清单仍可展开。原有失败清单每窗最多 100 条（低于500条显示上限）、跨窗选中最多200条，保留高度限额与分页/滑条、试听、标合格以及原有重试、删除、预约再生授权路径。分书进度保留在共享卡片下方；“质量与复用”页签只展示指标并提示上方清单。定位 [batch.html L346 qcReviewCard](../synthesis/web/batch.html#L346)、[renderSoftRetry L2788](../synthesis/web/batch.html#L2788)、[batch-progress.css L239](../synthesis/web/batch-progress.css#L239)。
+- **质检试听按实际分句片段（2026-12-25，现行）**：`qualityPartPresentation` 仅依据服务端实际配置与句片 key 唯一核实的 `part_text_verified=true`、`part_text`、零基 `part_index`、正数 `part_count`、`preview_scope` 决定显示，不从章节序号、音频时长或全文字符串猜测。`part_count>1` 且有效片段索引 + `preview_scope=part` 时，主文本显示实际问题片段、标题标注“片段 1/2”等，完整原句独立可展开；试听按钮与播放器说明音频仅覆盖该片段。已验证单片 `part_count=1`、索引0、`preview_scope=sentence` 维持原句和普通试听按钮，播放器说明已核实整句；缺字段、未知或不一致证据一律标“范围未知”，全文仅为原文上下文，不能声称整句试听。审批只确认本条记录的现有音频，重试/删除整句/引用/再生仍用原身份和值守权限，未改删除目标。入口 [batch.html L2530 qualityPartPresentation](../synthesis/web/batch.html#L2530)、[L2548 renderQualityPreviewInfo](../synthesis/web/batch.html#L2548)、[L2560 renderFailureRecordsVisual](../synthesis/web/batch.html#L2560)；后端 [quality_issues.py L138 _verified_part](../synthesis/src/novel_tts/services/quality_issues.py#L138)、L156 _display_part、L189 _display_hard、L202 display_approved_part、L362 _hard_pending、L380 _slow_pending、L408 list_issues 与 [quality_regen.py L31 page](../synthesis/src/novel_tts/services/quality_regen.py#L31)。实际只读核对：第77章第224句为片段1/2，当前音频约4.56秒仅覆盖11字片段，另一片段尚无音频；第90章第14句为单片。后端20项隔离回归全过，57条列表冷0.146s/热0.054s；浏览器独立快照验证多片段主文/原句展开、单片整句、旧字段与未知现有音频的明确范围、原音试听/人工认可/再生/选择不回归。不作整句重新合成，未改变实际用户数据。
+- **浏览器验收（2026-12-25）**：Win Chromium 从临时目录和随机端口的真实 `/tts/batch` 路由读取同一前端、API 为独立模拟快照。修改前在 1280×960/390×844 的页面最底，从 CPU / I/O 切至吞吐速度，窗口纵向位移分别为 -2605px / -4093px；修改后 1280×960、1366×680、390×844、360×640 四视口合计28次依次切换的 `window.scrollY`、文档高度、标签顶部及面板高度变化均为 **0px**。实测鼠标滚轮只滚面板、切回恢复内滚位置、方向键切换、窄屏表格横滚与首列固定、4秒性能更新期间不跳动；550条模拟质检记录逐窗仅渲染100条，后一窗从第101条开始，旧版无指标仍可查看历史。检查桌面/窄屏与归组合并截图；完整既有浏览器回归验证选择复制、优化问号真实悬停/Enter/Escape 及独立面板内裁剪锚点后关闭、原质检试听操作。本轮20项JS、两项真实Chromium和一项句级窗口回归全过（Python三项合计59.057秒，2026-12-25含新权限锁/片段试听场景）。验证入口 [tests/test_batch_diagnostic_scroll.py](../tests/test_batch_diagnostic_scroll.py) `BatchDiagnosticScrollTest.test_browser`。正式8111只读 GET 新 HTML、CSS、导航 JS、优化说明 JS 四文件均 200、`no-store`、与磁盘字节一致，纯前端改版刷新即生效；未中断正式任务或修改数据，不是 GPU 性能试验。
 - **实现定位（2026-12-24）**：[总览与页签 HTML](../synthesis/web/batch.html#L297)，同文件 `renderJob`（约 L2123）、`diagnosticRow`（约 L2788）、`refreshDiagnostics`（约 L3024）；[局部样式](../synthesis/web/batch-progress.css)、[activate 与键盘导航](../synthesis/web/batch-progress.js#L5)。`novel_tts/api/app.py:tts_batch_page` 每次返回静态文件，无需重启模型或工作线程。
 - **队列不能混为一谈**：CPU / I/O 页签先显示整块写入队列；独立的句级压缩/SQL 有界流程分别报告保留片段、编码提交任务、原 PCM 三项当前用量 / 容量与百分比。服务端 `engines/performance.py:checkpoint_queue_state` 明确包含已经完成却尚未被上游回收的 future；因此句级保留量满了不代表 SQL 积压。另显示逻辑产出减持久提交的片数、已提交减回收的片数；累计产出、提交、峰值、等待时间放在历史明细中。
 - **压力显示分支**：当前已知项 ≥75%（接近）或 ≥95%（高水位）为橙，并逐项列出真正触发的分子分母；新版服务当前生产者阶段为 `checkpoint_wait`（容量准入）且持续 ≥4 秒才显示红色实际背压提示（不代表写入失败）。超预算单资产受控例外及真实提交异常仍单独警示。停止任务、历史峰值、历史累计等待不触发当前红色背压。无容量数据不显示伪百分比；没有活跃任务时明确标为上次观测。回归中复现整块 0/32、句级 64/64、任务 62/64、PCM 9.56/32 MiB，显示两项橙而不是整块告警。只调整展示，未修改队列容量、worker、GPU 或持久化逻辑。
@@ -247,8 +273,19 @@ flowchart TD
 - **新增 UI 验收**：12 个 JS 回归和 4 个 Python 回归（含真实 Chromium /tts/batch 路由）全部通过。使用隔离模拟快照验证共享池首次无样本、有效缓存、旧服务 404、单页并发去重/失败退避与无全量查询回退；异步 QC 场景分别验证 2 窗保留、独立线程与主生产者阶段、PCM 实际/预留所有权、真实交叠、三类等待及旧服务缺字段。浏览器还验证无横向溢出及日期/状态/表格交互，不代表 GPU 性能压测。
 
 - **优化开关对照台账**：[batch-optimization-evidence.js](../synthesis/web/batch-optimization-evidence.js) 为本轮静态可复查 A/B 记录，每项区分作用阶段与完整任务；时间差 = 关闭秒数 − 开启秒数，完整任务比例以关闭时完整任务墙时为分母。实测、抽样外推估算、带假设的条件上界与缺独立对照（—）分别展示；无收益证据不按开关命中率反推。停用时显示「开启时预期节省」，不是当前收益；不同项目交叠不可相加。真实测定详见末尾对应 A/B 专节，单轮差值和首尾基线波动不能当可保证的稳态加速。[batch-optimization.js](../synthesis/web/batch-optimization.js) 的 `comparison` 只消费静态证据，问号提供机制、触发、边界/回退、关闭/开启时间、样本与代码定位，悬停、键盘焦点/Enter/Escape、触屏点击均可打开（浮层限定视窗）。原服务开关 POST 与本机权限不变；过时 GET 不覆盖已确认的新状态，失败还原，只读/未知状态不能被其它开关写入后误启用。
+- **优化开关的只读状态（2026-12-25，现行）**：启动入口先锁开关再请求创建任务 → 活跃任务（含另一个客户端任务）依据已知 `jobs/active` 或服务端许可保持只读 → 请求停止立即锁住 → 即使任务页面已显示停止/结束，也需新的 `GET /api/v1/system/performance` 证实 `editable=true` 且页面任务状态为空闲，才解锁有真实布尔配置的开关。初始加载/读取失败/未知状态按只读处理；旧API许可字段缺失不放开，旧API虽 editable=true 但仍报告流水线活跃/引擎租约也保守锁定。`editable_reason` 用作明确服务端禁改提示。保存期间所有开关与本页开始按钮有互斥保护；快照按 `flagRevision`、`flagReadSeq` 和本地任务生命周期作废陈旧响应，单次POST后成功/409/其它拒绝均重新GET权威配置，失败恢复最后已确认值，不主动清空统计或假报保存成功；仅安全控制的disabled状态即时更新，既有复制保护、样式、效果台账、问号说明仍可用。定时性能查询仍4秒，只有状态迁移/明确保存动作追加一次确认，不做逐帧查询。实现 [batch.html L632 flagAccess](../synthesis/web/batch.html#L632)、[L3460 flagLockPresentation](../synthesis/web/batch.html#L3460)、[L3470 renderFlagControls](../synthesis/web/batch.html#L3470)、[L3508 observedActiveJobs](../synthesis/web/batch.html#L3508)、[L3540 applyFlagSnapshot](../synthesis/web/batch.html#L3540)、[L4341 readPerformanceOnce](../synthesis/web/batch.html#L4341)、[L3145 startJob](../synthesis/web/batch.html#L3145) / [L3213 stopJob](../synthesis/web/batch.html#L3213)，服务端原子护栏详见本专题“服务优化开关：仅空闲可修改”一节。真实 Chromium 隔离入口验证延迟初始状态、快速两次操作只提交1次、409拒绝回读且性能统计未清、启动前旧GET晚到仍只读、运行/请求停止/实际收尾均禁用、空闲确认后恢复、旧字段缺失与旧服务活跃时只读、问号可点击；未触碰生产任务。
 - **不打断文本复制**：[batch-stable-dom.js](../synthesis/web/batch-stable-dom.js) 的 `setText` 在文本有实际变化时改既有 Text 节点；`tableRows`/`patchKeyed` 按阶段、图档、书、章节、失败记录 ID 更新而不重建整个表/卡，未变化的行、复选框、展开详情与焦点保持。轮询若碰到选区里的文字，缓存该叶节点最新值，选区结束再补更；选区横跨待增删/重排行时仅暂延该容器的结构调整，未选项继续刷新。滚动切换失败窗口在复制期间不自行触发；过期行按钮不可操作。显存提示、章节提示、日志和诊断 chips 同样使用差量更新。明确点击滤镜/换页等操作仍允许切换内容；此改动不改变服务端任务。
-- **第 4 节本地已有数据**：请求 `/api/v1/reader/books/<id>/status?voice=<variant>&include_checkpoints=true&profile=<当前配置>`；普通运行态章状态最多每 10 秒取一次（任务总进度轮询不变），切换音色/配置或任务结束即时读取。先核对 `coverage_variant_id`、`coverage_profile` 与当前选择；`coverage_known=true` 才采用 `coverage_chars`（已发布块和同配置持久片段按原文字符分摊）、`coverage_sentences`（完整原句）、`checkpoint_chars/parts`。Ready 仍表示已发布整块；覆盖到 100% 且未 ready 标为「待组装发布」，只有 ready 标「跳过合成」。旧接口只显示已发布口径并注明未含断点；新接口无法确认覆盖标「断点未核对」而非虚假 0%，待合成量未知则明确显示。后台真实证据和索引/缓存设计见句级覆盖专项。
+- **第 4 节目录与本地已有数据分离（2026-12-25）**：先读实际内容ID的 `GET /api/v1/reader/books/<id>/chapters` 纯元数据目录，旧后端404/405或不提供目录字段时回退 `/status?include_checkpoints=false`，仅采用章序、标题、字/句数和MD5；不把该回退的发布数据当作全部本地语料。最多3个轻目录请求并发，各本一返回即渲染（不等其他书、更不等覆盖查询）。完成预选目录才允许启动，固定正文和MD5的目录缓存最多24项；默认全选，同时保留任务续跑的明确章选择、全选/取消全选对稍后加载目录的意图。切换音色/语料配置不重读目录，不清章勾选；未登记规范书仍走实际正文登记。目录10秒请求超时或错误有“重试目录”，不混入覆盖失败。
+
+  | 覆盖/选择分支 | 页面结果与调度 |
+  |---|---|
+  | 已有目录，覆盖冷缓存未返回 | 章列表、字数和选择即时可操作；显示“已有语料加载中…”和待完成量未知，不能虚报0%；已完成所有选择目录即可开始合成，不等覆盖。 |
+  | 当前正文/音色/生成类型的覆盖请求 | 原 `/status?voice=<variant>&include_checkpoints=true&profile=<配置>` 全量精确口径；每页全局最多1个重查询，当前合成书、视口可见/已选/展开书优先。同书同配置请求合并；正常每本自上次完成后至少10秒，异常30秒退避且允许主动“重试覆盖”。后台逐书更新，任务进度1.5秒轮询不 await 覆盖；不可见页面不启动新的覆盖。 |
+  | 同范围更新中、覆盖请求失败 | 先前已核实的同范围真实值保留并标“更新中”/“上次核对”；无上一样本显示未知/失败，目录和选择仍可用。60秒异常超时后再准入重查询至少15秒。 |
+  | 移除书本/正文版本改变/切换音色 | 取消轻目录请求或核对身份；活跃的重查询不因切换而并行启动另一重查询，等待返回后丢弃过期范围，排队新范围；校验 book_id/MD5、每章索引与字句数、覆盖 variant/profile，结果只更新当前行的语料字段，旧目录字段优先但不会把历史覆盖覆写新覆盖。 |
+  | 已核实完整块、持久句级片段或候选 | 原有 `coverage_chars/sentences`、`checkpoint_*`、`ready` 语义均保留；已有100%持久但未发布标“待组装发布”或“待尾部择优”，仅ready标跳过合成；旧/不匹配覆盖不假冒全量。 |
+
+  实现 [batch.html L1268 applyDirectoryRows](../synthesis/web/batch.html#L1268)、[L1279 applyStatusRows](../synthesis/web/batch.html#L1279)、[L1330 chapterBadge](../synthesis/web/batch.html#L1330)、[L1354 chapterPendingSummary](../synthesis/web/batch.html#L1354)、[L1631 readChapterDirectory](../synthesis/web/batch.html#L1631)、[L1644 pumpDirectories](../synthesis/web/batch.html#L1644)、[L1707 queueCoverage](../synthesis/web/batch.html#L1707)、[L1726 pumpCoverage](../synthesis/web/batch.html#L1726)、[L1766 refreshAllStatus](../synthesis/web/batch.html#L1766)，[reader.py L606 book_chapter_catalog](../synthesis/src/novel_tts/api/reader.py#L606) / [library.py L6229 chapter_catalog](../synthesis/src/novel_tts/services/library.py#L6229) 不进行变体/音频/覆盖审计，真实后端隔离CPU HTTP测试18项通过，3本3000章9万句冷目录并发约79–82ms。后端详见本专题“章节目录先显示，语料状态独立加载”一节。正式运行中仅只读测一次旧后端无断点目录状态，25章11.8KB约3ms（缓存已热，不请求完整覆盖）；未干预真实GPU。真实 Chromium [test_batch_chapter_directory.py](../tests/test_batch_chapter_directory.py)：6本目录、首本25章在68.9ms显示，全6本含一次目录失败与重试在1054.2ms完成，故意10秒覆盖仍未结束；实际目录并发峰3、重覆盖峰1。切音色旧结果丢弃、选择DOM保留、覆盖失败重试、同正文目录缓存与旧接口回退通过；原全套浏览器覆盖实时14.6%→20%更新及旧六页签稳定均通过。测时为隔离模拟数据与旧轻接口只读实测，不冒充正式冷覆盖性能。
 - **本轮 UI 验收**：15 个 JS 回归、4 个 Python 回归（含真实 Chromium 路由）全部通过。使用隔离快照模拟章节 14.6% → 20% 并核对同一个章 badge 节点、100% 未发布待组装；真实浏览器跨两行选择，后台轮询未选值更新而选区与 Text 节点保留；Ctrl+C 事件在隔离页面截获，文本逐字一致（未写系统剪贴板），取消选择后补最新值；真实增删重排行保持其余节点。另验收开关成功/拒绝回退、九条证据台账、桌面 hover / 键盘 Enter/Escape、390px 移动点按浮层边界；未用于 GPU 性能压测。
 
 
@@ -257,7 +294,17 @@ flowchart TD
 - **复制保护实测**：真实 Chromium 隔离 /tts/batch 路由，鼠标按下后尚未形成选区，经过一次真实性能轮询：所有测量区域几何及未选文字不动、接口仍实际返回；随后连续鼠标移动形成跨行选区，鼠标释放后再跨轮询、真实 Ctrl+C 事件拦截文本逐字一致。取消选区一次补最新两轮数据，手动模式跨页签不刷新，恢复应用最后值；模拟 pointercancel 后无残留锁。另核对128逻辑/32实际槽及尾窗5逻辑/32槽的分别显示。原 keyed 行和节点复用仍保留；测试使用临时模拟快照，不写系统剪贴板。
 
 
-- **引擎内部细粒度定位**：性能快照 `pipeline.engine_detail`（`source=host_exclusive_wall`）只对正式任务且统计开启的引擎调用记录互斥宿主分阶段时间。顶部当前判断及GPU页显示实际采样到的内部阶段/停留；推理页显示当前或最近引擎窗口输入条数、宿主累计墙时、上一引擎退出至本次进入间隔，及最近已返回窗口/任务累计的阶段次数和墙时。最多8个已结束调用的列表保留正常/异常结果；最近codec分组形状、逻辑条目、有效/补齐帧、预算、D2H有效载荷字节/次数、模型宿主和 tokenizer 墙时、CUDA Event实际样本数/预期数分别展示。只有真实采样字段才显示数值，旧后端、关闭/无样本、单句路径无codec细节时明确 —。宿主阶段次数不是GPU kernel数；阶段墙时含先前提交/GPU等待，不能与CUDA Event耗时或其它重叠流水线指标相加；两窗口间隔不等于GPU实际闲置。实现 `engines/engine_observation.py:snapshot/profile/stage`、`engines/performance.py:_pipeline_snapshot_locked`、`batch.html:engineDetailPresentation/renderEngineDetail`，原性能轮询频率不变。
+- **引擎内部细粒度定位（2026-12-25，实时已闭合阶段）**：性能快照 `pipeline.engine_detail`（`source=host_exclusive_wall`）只记录正式任务开启统计后真实互斥宿主阶段。顶部显示当前未闭合阶段/停留时间、观测调用 ID/输入数/耗时；新版引擎在长运行调用中即可反馈已闭合阶段和实际完成的解码交付，不用等待整个引擎调用返回。阶段表的本窗与任务累计是两个口径，不相加。
+
+  | 快照条件 | 阶段表本窗列 / 返回与解码列表 |
+  |---|---|
+  | `current.stages` 存在（可为空） | 只用正在运行调用的已闭合区间，缺值显式 —，空不回填上一次；`current.phase_ms` 只展示当前停留；累计直接用后端 `totals`（已含当前已闭合区间） |
+  | 无 current、有 `unreturned.stages` | 未返回冻结观测，保留已闭合子阶段，不计已结束调用 |
+  | 旧后端没有实时 map | 最近已真实返回的 `last.stages` 和旧版 `totals`；未返回首窗则明确旧数据不足 |
+  | `recent/completed` | 只计正常/异常真实结束调用，最近8个；运行/冻结不列为返回 |
+  | `codec_recent/codec_completed/codec_last/codec_totals` | 单独展示最近8次实际已完成解码交付，累计事件数、对应调用ID及相对该调用开始的时点、组数/条目/最大批、有效/补齐帧、padding、D2H次数与字节、宿主墙时、CUDA Event实际样本数/预期数；最新事件与任务汇总分别显示。最大批和帧预算取已观测最大值，其余计数、字节、计时累计；旧版无交付字段，仅保留最近调用的解码统计，不将调用次数当作交付次数。 |
+
+  实现 [batch.html L4030 engineDetailPresentation](../synthesis/web/batch.html#L4030)、[L4114 renderEngineDetail](../synthesis/web/batch.html#L4114)、[L476 已完成解码交付表](../synthesis/web/batch.html#L476)，服务端 `engines/engine_observation.py:snapshot/profile/stage/codec`、`engines/performance.py:_pipeline_snapshot_locked`。宿主阶段次数不是GPU kernel数；阶段墙时含先前提交/GPU等待，不能与CUDA Event耗时或其它重叠流水线指标相加；两窗口间隔不等于GPU实际闲置。原4秒快照频率不变，无新增轮询。实际 Chromium 模拟首个512条调用运行中保持真实返回0次，解码交付3→10次、最近8个事件为#3–#10、自回归已闭合阶段本窗及任务累计同为3→10次、600→2000ms，证明前端未对累计双计、未虚报返回；行 DOM 节点复用且实时更新外页/内窗位置不变。Node 回归 [tests/test_batch_dashboard.js](../tests/test_batch_dashboard.js) 另覆盖空 current map、旧版、未返回冻结和计数口径。实际后端事件测试见本专题后续对应节；浏览器为隔离快照，不将其当真机 GPU 性能结果。
 - **细粒度新UI验收**：16 JS 回归 + 4 Python 回归（含真实 Chromium /tts/batch）通过。隔离样本演示当前 Codec 解码415ms、最近/累计表、43ms前序间隔、分组直方图、CUDA Event 2/5=40%覆盖、无数据/旧服务不填0；复制保护仍跨真实轮询保持几何和文本，并验证操作按钮点击前恢复最新状态（隔离页拦截模拟停止，不触动生产）。此处仅验证展示与交互，真机阶段采样证据另见后端专项。
 
 
@@ -1016,6 +1063,46 @@ flowchart TD
 
 界面 [batch-optimization-evidence.js](../synthesis/web/batch-optimization-evidence.js) 保存一次低频、独立可追溯的证据，不在合成时动态开启/关闭模型或采额外 GPU 数据；显示层按开关 ID 绑定。两项时间分别是本地流程 OFF−ON，以及实际任务从开始到合格资产、清单发布与终态的完整时间差；后者比例以 OFF 全程为分母。开关互有依赖，**不能相加，也不把未实测值填作0**。
 
+#### 服务优化开关：仅空闲可修改（2026-12-25）
+
+**现行实现/已验证（CPU 隔离 HTTP，待正式实例自然完成后加载）：** 运行中不能修改进程级性能开关；单个跨窗口连续补位引擎可能保持同一会话数万句，开关读取点不统一，旧的“点击后等待后续批次”容易错误混合新标签与旧执行。正式服务必须从任务准备、运行、取消请求、QC/压缩/持久化收尾到完全结束保持一致，而不是只看某次 GPU 忙闲。不会为了修改开关强制打断任务、释放已捕获图或重置合成进度。
+
+```mermaid
+flowchart TD
+    A["GET /system/performance"] --> L{"本机及 Origin 权限？"}
+    L -- "否" --> X["editable=false：仅允许本机"]
+    L -- "是" --> G{"有任务槽预约或生命周期活动作用域？"}
+    G -- "是" --> Y["editable=false + 运行/收尾原因"]
+    G -- "否" --> Z["editable=true"]
+    P["POST {key,value}"] --> Q{"本机、合法键和 bool？"}
+    Q -- "权限否/参数错" --> E["403/400，不修改"]
+    Q -- "是" --> R["同一配置/任务准入短锁"]
+    R --> S{"与实际开关值相同？"}
+    S -- "是" --> N["200 实际 flags；不清统计"]
+    S -- "否" --> T{"有任务槽或活动作用域？"}
+    T -- "是" --> K["409，原因；开关/统计均不改变"]
+    T -- "否" --> U["修改进程 override，重开最近指标窗口"]
+    B["批/单书预约任务槽；即时朗读/预览/模型调用进作用域"] --> R2["使用同一准入短锁登记，随后执行"]
+    R2 --> D["运行/停止后的写盘收尾"]
+    D --> F["最后释放任务槽并退出活动作用域"]
+```
+
+| 场景 | 后端依据与实际行为 |
+|---|---|
+| 任务尚未启动工作线程，正在登记书/配置/准备 | 持有统一语料生成任务槽（包括合成及共享语料维护），即已锁定 |
+| 批合成、单书合成及正在停止的任务 | 从槽预约到后台线程写入完成、最终任务记录保存；即使 GPU 不忙、当前引擎调用已返回、前端进度为停止中也不提前解锁 |
+| 不占 reader 槽的即时朗读、普通 TTS、音色预览/工作室、预热/直接支持引擎调用 | 生命周期 `active_scopes>0` 锁定；嵌套或并行作用域全部退出后解锁 |
+| 空闲、仅模型还驻留或等待闲置回收 | 无上述预约/作用域可修改，不为改开关强制清显存 |
+| 与现值相同的本机合法 POST | 200 返回服务实际 `flags`，不产生修改、不会清近期统计；权限错误依然403 |
+| 并发开始任务和修改 | 共用短临界区；修改先提交则新任务读取新值，任务先预约/登记则修改409。无按帧锁，不在该锁内 CUDA 或模型卸载；本机 GET 只提供当前快照，不是修改授权 |
+| 真正空闲时修改 | 保留原 `performance.configure` 的进程内覆盖规则；清最近32个性能样本窗口以便下一轮对照，不清已有任务累计或语料。没有落盘，服务重启恢复启动环境配置 |
+
+**接口和实现：** `GET /api/v1/system/performance` 保留原 `flags`、`editable`、生命周期和统计字段，新增 `editable_reason: string | null`（仅允许修改时为 null）；`POST` 合法成功继续返回原 flags map，冲突失败409 detail，非本机或不许可的 Origin 仍403，非法参数400。后端 [api/system.py:_performance_local/_performance_lock_reason/set_performance/performance L27–102](../synthesis/src/novel_tts/api/system.py#L27-L102) 以真实任务槽和作用域为权威而非页面状态。 [engines/lifecycle.py:configuration_guard/task L60–90](../synthesis/src/novel_tts/engines/lifecycle.py#L60-L90) 的配置准入锁与现有生命周期计数共同登记；生命周期本身的回收锁不在配置入口取得。 [services/library.py:try_acquire_generation_slot/generation_slot_reserved/release_generation_slot L1343–1362](../synthesis/src/novel_tts/services/library.py#L1343-L1362) 是统一预约/释放，`start_job` L2013 与 `start_batch_job` L2968 都在启动线程前经此预约，人工再生成、语料维护沿用同一入口。`_run_batch` 与 `_run_single_job_thread` 在停止/收尾后释放预约并退出外层生命周期； [engines/qwen3tts.py:synthesize_batch L1304–1306](../synthesis/src/novel_tts/engines/qwen3tts.py#L1304-L1306) 的直接批量入口也具备独立作用域，嵌套调用不会提前卸载。锁定只在配置检查、任务开始/结束时执行，不新增推理热路锁、采样或 GPU 同步。
+
+**验证：** Windows 项目 Python/系统 TEMP 目录、Mock TTS、`CUDA_VISIBLE_DEVICES=-1`、FastAPI TestClient（不连接正式服务），`python -m unittest tests.test_performance_flag_lock tests.test_gpu_lifecycle tests.test_synthesis_performance tests.test_engine_observation -v` 共35项，34通过、1项原有 CUDA 条件跳过，8.059秒。6项新用例覆盖合法空闲修改/非本机权限/非法值、十项运行中拒绝和同值幂等（近期指标不清）、单独及嵌套引擎作用域、reader 与即时任务准入的两种确定性竞态。实际 reader POST 开启 mock 批任务（两句、真实持久化），通过测试屏障暂停实际后台 `_save_chunk`，POST 停止后已设置 stop_event 且生产者为 `drain`，配置仍拒绝409；解除屏障完成写入、释放槽并退出作用域后自动恢复可修改。未在真实 GPU 或当前正式任务发送任何配置 POST；运行中正式实例只读曾见跨窗口 #2 含67496句且仍在执行，旧接口 editable=true，需待新后端加载再核实。真实引擎无需重新 A/B，因为本次不改模型、采样、码本或推理路径，只封闭任务期间的配置入口。 扩展组合回归在相同隔离环境加入 `tests.test_reader_failures tests.test_quality_review tests.test_cross_window_service tests.test_rolling_refill_engine`，共75项，74通过、1项同一CUDA条件跳过，31.783秒，验证既有断点、人工认可/尾部再生、跨窗口补位及未返回引擎实时观测未回归。
+
+#### 历史局部与全流程对照（同一固定任务的独立运行）
+
 ```mermaid
 flowchart TD
  A["同一合成任务、固定输入及其余配置"] --> B开关有风险/依赖？
@@ -1063,6 +1150,36 @@ flowchart TD
 测试工具 [scripts/benchmark_long_rtf.py](../scripts/benchmark_long_rtf.py) 保留默认576句/4变体；新增实验参数 `--fixture-count 96 --variants 2 --flag continuous=0 --flag short_kv=0` 等，需要生产独占授权、全新系统 TEMP、`--confirm-offline` 和原有保护。原始六臂 report.json、qc.json 与 comparison.json 保存在本次临时测试目录 `ebook-toggle-ab-55bc7f0e-e6de-4455-8530-e16d73e31d18`；不将测试音频或目录当成生产库。静态见证字段独立于开关当前值，页面不按用户点击触发性能实验。
 
 ## 章节选择的本地已有进度：完整块 + 持久句级断点（2026-12-25）
+
+### 章节目录先显示，语料状态独立加载（2026-12-25）
+
+**现行实现 / CPU HTTP 已验证，待正式后端加载：** 旧 `/status?include_checkpoints=false` 虽不读句级覆盖，仍调用所有音色版本的 `list_variants/variant_stats`，冷缓存会验证已发布块，不能用作纯目录即时入口。第4节选择章节的正文目录与本地语料进度不是同一件事，应先呈现已登记的准确目录，后台仍用原音色/生成类型的完整状态请求更新覆盖，不为提速改成假0%。
+
+```mermaid
+flowchart TD
+    A["已登记书籍：实际内容ID"] --> B["GET /books/{id}/chapters"]
+    B --> C["注册索引 → 固定 book.json 正文快照"]
+    C --> D{"存在且身份头有效？"}
+    D -- "否" --> E["404/400，不返回其他书目录"]
+    D -- "是" --> F["按章节编号排序，仅已存标题/字数/句数/MD5"]
+    F --> G["立即可显示目录、勾选及所选总字数；语料状态未知"]
+    A --> H["独立后台 status?voice=…&include_checkpoints=true&profile=…"]
+    H --> I["已发布块 + 匹配的持久化句级覆盖"]
+    I --> J["同正文ID/音色/profile 匹配后补充已完成与待合成"]
+```
+
+| 接口/分支 | 数据与约束 |
+|---|---|
+| `GET /api/v1/reader/books/{book_id}/chapters` | 返回 `directory_only:true, book_id, tts_book_id, name, book_md5, md5, work_id, canonical_ref, canonical_revision, total, total_chapters, chapters:[{index,title,chars,sentences,md5}]`。字段与原状态的目录部分一致，不返回 ready/done/chunks 或语料覆盖假值。|
+| 当前规范 SQL 已登记 | 一次注册索引定位、读取/复用现有固定 TTS 书籍快照（SQL 派生、非另一个正文权威）；只验证已存MD5和分句合同导出的内容ID，原文字数/章节MD5是已有元数据，句数取既有列表长度。冷缓存解析该书现有JSON，暖缓存不重复解析；不从全文重新分句、重新算书/章节MD5。|
+| 旧相容记录 | 使用实际登记章节，不触发旧身份迁移或修改文件；存量MD5缺失则如实为空。非法ID/身份头400、缺失/不可读登记404，与原状态接口对应。|
+| 尚未登记的新书 | 仍需统一正文登记形成实际 TTS 分句布局；不拿爬虫原始章序或字数伪造分卷/规范化后的目录。旧后端没有新路由时可兼容使用原 `status?include_checkpoints=false`。|
+| 后台语料状态 | 仍由原 `status?include_checkpoints=true` 检查精确音色、profile、正文版本及发布/断点状态，选中文字总量与实际待合成量分别表示；无覆盖数据不是0%。|
+
+**代码定位：** [api/reader.py:book_chapter_catalog L607–617](../synthesis/src/novel_tts/api/reader.py#L607-L617) 独立只读路由；[services/library.py:chapter_catalog L6229–6265](../synthesis/src/novel_tts/services/library.py#L6229-L6265) 读取现有 `_read_book` 注册快照，复用 [`_validate_canonical_snapshot_header` L620](../synthesis/src/novel_tts/services/library.py#L620) 的固定内容ID合同验证（同原 `_ensure_identity` 规范分支，但无迁移、文本重算和文件写入）。 [api/reader.py:book_status L619](../synthesis/src/novel_tts/api/reader.py#L619) 及 `library.status` L6268 保持完整语料状态；代理 `reader_app/tts_proxy.py:is_tts_api_path` 在 L26 已按 `/api/v1/` 前缀转发，不新增权限。两种请求没有语料数据库写入或 GPU 同步；纯目录不触碰任何音色、manifest、资产、checkpoint 或数据库连接。
+
+**隔离实测：** `tests.test_chapter_catalog` 四项实际 FastAPI TestClient 用例，Windows 系统TEMP、低优先级CPU、Mock配置、CUDA不可见，4/4通过、0.734s。真实规范正文登记的目录与旧status的每章 index/title/chars/sentences/md5 和书/版本身份逐项一致；旧记录不补MD5、不改原字节，错误/缺失书及非法规范身份头安全拒绝。冷缓存并发请求3本各1000章×30句，共3000章90000句，每本 HTTP 75.33–77.86ms，3本并发总78.92ms，每本115245字节；第二轮并发81.99ms。测试强制任何语料/变体/manifest/断点、SQLite连接、音频读取、全文hash/分句重算、写入即抛异常；实际只读1次注册索引和3份原书JSON。扩展 `python -m unittest tests.test_chapter_catalog tests.test_tts_canonical_snapshot tests.test_chapter_checkpoint_coverage -v` 共18/18通过、1.356s。此为隔离目录API墙时，非真实生产GPU吞吐测试；无新增 GPU 路径、无语料查询、无生产数据写入。此次不重启正在运行的服务。
+
 
 旧批量页第4节从 `GET /api/v1/reader/books/{book_id}/status?voice=...` 的 `done_chars` 显示比例。该值只按已完成并发布的10句音轨块 summary 统计，而连续补位按长度跨块生成，很多块虽已累计数个经过质检、压缩并 SQL 提交的原句片段，尚未凑齐整块，旧章统计可持续为0。该值不能代替任务的已持久字数。
 
@@ -1130,16 +1247,46 @@ flowchart TD
 
 | pipeline.engine_detail 字段 | 口径 |
 |---|---|
-| current | id、逻辑行数 rows、当前 phase/phase_ms、整体 elapsed_ms、gap_ms（上一次引擎函数结束→当前启动，不是GPU核闲置） |
+| current | id、逻辑行数 rows、当前未闭合 phase/phase_ms、整体 elapsed_ms、gap_ms；另含当前调用已闭合 stages、已经实际获得的codec/counters。gap为上一引擎函数结束→当前启动，不是GPU核闲置。 |
 | last、recent、completed | 最后一个已结束引擎API调用（含异常status）、最近最多8条、任务完成调用数。每窗阶段互斥；calls计区间次数、elapsed_ms计宿主墙钟，包括原有GPU等待/提交；不是CUDA核时间 |
-| totals | 当前任务各阶段累计的独占宿主区间时间，不加到异步QC/编码墙时间上；两种指标相互重叠 |
+| totals | 当前任务各阶段已闭合的独占宿主区间时间（已返回调用 + 当前尚未返回调用的已闭合区间），不把开放阶段提前计为结束，不加到异步QC/编码墙时间上；两种指标相互重叠 |
 | codec | group_sizes实际物理解码批条数分布、groups/items/frame_budget/max_batch、valid_frames/padded_frames、D2H逻辑次数/字节；model_host_ms为模型调用的宿主墙时间，tokenizer_wall_ms为外层解码时间，差值包含预处理、传回、计划等宿主段及既有同步；cuda_ms与cuda_samples/expected只复用现存Event，禁止将其等同独占GPU算子时间或纯D2H |
 | counters.actual_cuda_cache_releases | 真正执行既有cuda缓存清理的次数，可能含清理前已有同步；不增加清理触发条件 |
+| codec_recent、codec_last、codec_completed | 独立于引擎API返回历史的最近8个真实完成codec交付、最新交付和任务内实际交付数。每条 id 为任务内递增事件序号，call_id 指明所属引擎调用，at_ms 为该调用开始至实际数据记入处的相对宿主毫秒，codec 为该次已有实际分组/条目/帧/传输/Event数据。错误-only无解码交付不生成事件。 |
+| codec_totals | 任务内实际交付跨调用求和：组大小直方图、groups/items、有效/补齐帧、D2H次数/字节、model_host_ms/tokenizer_wall_ms、CUDA样本/预期及已有Event时间；max_batch、frame_budget表示已观测最大值（不是合计）。 |
+| unreturned | 极罕见任务统计在外部提前冻结时保留未返回调用的最后已闭合区间/真实codec及冻结时的当前phase停留；state=observation_frozen，current=null，不增加completed、不伪装已返回。正常结束为空。 |
+
 
 其他路径单句标 single_request，Base 声音提示准备单列 voice_prompt_prepare；官方回退的 vendor_prepare 可包含官方生成，不能当成纯prompt构建。普通 Graph vendor_extract 是Graph返回后的代码收集/整理，可能含等待已提交的GPU命令。依次看这些实际指标及完成窗前后，不靠GPU利用率直接认定哪段卡住。
 
 **代码验证：** [test_engine_observation.py](../tests/test_engine_observation.py) 的3项假时钟/CPU模拟与现有Graph观测、长混补位及性能回归共39/39通过；覆盖嵌套互斥区间求和、错误复位、关闭/独立请求排除、历史上限、真实方法恢复及分组统计。不执行真实生产推理、未部署新观察字段；后续正式启动才能采其真实时间，不能把代码验证当作实际速度提升。
 
+
+
+#### 连续跨窗口长调用：运行中显示真实内部阶段及解码交付（2026-12-25）
+
+```mermaid
+flowchart TD
+    A["正式任务 engine_profile：调用开始"] --> B["现有 mark/stage 记录互斥宿主区间"]
+    B --> C{"阶段真正闭合？"}
+    C -- 否 --> D["current.phase/phase_ms 实际当前停留；不增加已结束次数"]
+    C -- 是 --> E["当前调用 stages 记录实际次数/墙时"]
+    E --> F["轮询读取 current + 已结束调用累计 = totals 临时快照"]
+    B --> G["rolling _flush 完成实际解码、CPU结果整理"]
+    G --> H["_record 原有 engine_codec 调用：写入实际分组/条目/传输数据"]
+    H --> I["最近8交付事件 + 实际codec累计；不等待引擎返回"]
+    I --> F
+    F --> J{"引擎真正返回？"}
+    J -- 否 --> B
+    J -- 是 --> K["合并当前区间到已结束累计一次；recent/completed 增一"]
+    J -- "任务观察提前冻结" --> L["保存未返回快照，completed/recent 不增加"]
+```
+
+**根因与实际证据**：原 engine_observation.profile 的 finally 才把当前 stages/codec/counters 合并到已结束汇总及最近8次调用，snapshot 只暴露当前 phase/elapsed；跨窗口一次调用会处理整段有限但很大的队列。正式服务只读观察 active=true、当前调用 #2 输入 **67,496** 条，已运行30.853秒，仍处于 autoregression，completed=1/recent仅1条；原接口没有 codec_last。旧表只能等本次大调用完全退出，无法展示内部已发生的真实解码交付。新的 current.stages/codec/counters 从现有trace复制实际已闭合内容；totals 读时合并，而不写入持久已结束累加器，调用真正返回时才合并该调用一次。开放区间只在当前停留字段展示。独立 codec_recent 容量8 与引擎 recent 容量8 各自统计，绝不让一次解码交付假扮引擎调用返回。
+
+**实现定位与成本**：engines/engine_observation.py L23 reset、L39 finish、L64 profile、L152 codec、L190 snapshot；engines/qwen3tts_stream.py L486 _record、L538 _flush 已原有实际解码交付记录点，engines/qwen3tts.py L1261 synthesize_batch_stream 延续现有 profile，performance.py L519 _pipeline_snapshot_locked，api/system.py L43 GET /api/v1/system/performance。不修改模型、Slot、KV、Graph、解码和CUDA event策略，不增加同步、GPU↔CPU复制或额外轮询；仅在已有实际codec调用聚合标量/直方图、追加有界队列。原轮询取短锁并复制有限数据，现有phase事件频率原封不动。纯CPU隔离微测4000次标量调用：旧codec聚合约1.33µs/次、新约3.95µs/次，增加约2.62µs/真实解码交付（非每帧）；500次快照约4.55µs/次，示例JSON 4959字节、最近事件严格8条。该微测并非实际GPU影响或吞吐增幅的结论。
+
+**验证**：tests/test_engine_observation.py（单调假时钟）和 tests/test_rolling_refill_engine.py 共14项5.818s通过。实际 _Roller 64句 CPU mock 滚动循环沿用真实 _record 与 profile，在每个实际解码交付调用真正 HTTP /api/v1/system/performance（硬件采样禁用、神经模型mock），引擎尚未返回时 completed=0/recent=[]，已有AR闭合区间及真实交付事件/行数/有效帧累计逐次精确匹配实际mock结果，D2H真实为0，recent始终最多8条；结束仅计1次真实返回，totals==last.stages、codec_totals==last.codec，无重复。假时钟另覆盖连续十次事件有界、当前开放区间绝不计入闭合、两调用累计精确一次、消费快照不能篡改状态、异常提前冻结后数据不增长及reset、开关关闭/独立请求。测试未占用GPU、未修改实际生产语料，也未重启正式服务；后端字段随下一次授权部署生效。 扩展组合回归共73项、23.091秒，72项通过、1项明确CUDA条件性跳过（本次不占用户GPU），覆盖性能指标、Graph分档、长/小尾混合补位、跨窗调度及异步QC保护；以上与14项有重叠，不相加。
 
 ### 正式全书语速软择优统一推迟至真正任务尾部（2026-12-25）
 
@@ -1368,8 +1515,8 @@ flowchart TD
 
 | 清单类型 | 实际凭证 / 标签 | 状态与操作 |
 |---|---|---|
-| `hard_pending` | `retry_failures` 已实际失败的精确身份（非未尝试计划） / 硬质检不合格 | 待尾部重试；已有失败日志可试听。真实完整PCM及精确身份校验通过、任务停止时可人工确认，否则禁用 |
-| `slow_pending` | `pending_slow.state=pending` + 已持久 `pending_parts` / 语速不合格 | 已通过基础质检，等待尾部择优；可试听当下已提交有效候选；任务停止后可人工保留，不可手工重试/删句 |
+| `hard_pending` | `retry_failures` 已实际失败的精确身份（非未尝试计划） / 硬质检不合格 | 待尾部重试；已有失败日志可试听。真实完整PCM及精确身份校验通过可人工确认，否则禁用；正常批量运行中也可审批 |
+| `slow_pending` | `pending_slow.state=pending` + 已持久 `pending_parts` / 语速不合格 | 已通过基础质检，等待尾部择优；可试听当下已提交有效候选；正常批量运行中也可人工保留，不可按旧失败操作重试/删句 |
 | `terminal` | 原 `failures` / 最终质检失败 | 未解决/已解决/本机同步待重试，原64位记录ID及操作协议不变；可用日志音频按需试听，具有准确音频出处的终态才可人工确认 |
 
 - `services/quality_issues.py:list_issues`（L244）以只读 WAL 元数据分页，待择优软→待处理硬→终态的稳定顺序（优先展示真实可试听慢候选，类型筛选仍可单独查看硬失败）；同一失败数据库快照完成终态/待重试计数和查询。通过只读 ATTACH 与精确 scope、group/config hash、句片索引、part key 对账，若已提交有效 checkpoint 却因骤停残留旧硬失败记录，不重复展示。`_scope_rules`（L41）本次/上次范围是该批选定书、音色版本、章节中尚未解决的候选（包括恢复的旧断点，不伪造另一个 task_id）；历史范围可单书筛选。`_location`（L98）只加载当前页相关书章，块内容 hash 匹配才显示原句/位置；旧版本不匹配提示不可定位，不拿新书句子替代。
@@ -1409,7 +1556,9 @@ flowchart TD
 
 **验证**：44项组合业务/QC/长队列回归通过；18项包含实际 `_run_batch` 同文失败别名、HTTP/真实隔离Chromium、SQL语料查询、异步QC通过；最后21项针对性回归5.818s通过，包括实际0.440对0.400记录/历史对照、优化后替换/定稿FK清理、队列阻塞时非阻塞准入、巨量别名拒绝、物理文件只写一次而独立链后续不串音、终态晚写仍可试听，与源PCM一致性。真实浏览器实际渲染候选语速/阈值/差值及无PCM提示，点击时才请求音频。未改用户真实生产数据，下一次明确授权重启后启用。
 
-### 人工质检认可与合格句语速对照
+### 人工质检认可与合格句语速对照（初版历史实现）
+
+> 下方初版验证保留用于追踪差异。当前正在运行的正常批次可以手工确认，新的实际流程见下一节；初版“需暂停任务”的限制已取消。
 
 ```mermaid
 flowchart TD
@@ -1445,3 +1594,162 @@ flowchart TD
 **源码定位（2026-12-25）**：services/quality_review.py L23 _diag_exact、L99 _part_plan 使用原分句哈希复核、L189/211 验证失败原配置和现有PCM、L241 _retire_hard、L261 approve、L379/442/519 参考抽样/预览；asset_pool.py L132 审计表与索引、L817 checkpoint_compose 排除全局复用；synth.py L2912 原失败尝试记录准确配置、key/slot/文本，failure_store.py L90 终态转移保留身份；quality_issues.py L173 保护旧终态、L323 元数据分页。HTTP api/reader.py L367 POST /batch/quality-issues/{issue_id}/approve、L378 GET /batch/quality-issues/{issue_id}/reference、L389 GET /batch/quality-references/{token}/audio；synthesis/web/batch.html L2167/L2196 同面板对照与明确确认。模型推理、质检阈值、随机种子及正常尾部策略不变。
 
 **实测与边界**：正式任务只读观察当时117条慢候选均有真实音频，100条硬待重试仅1条有实际失败音频，5条旧终态均有旧日志WAV但缺精确片段配置，保留试听、不直接批准。隔离56项相关CPU回归26.535秒全部通过，其中 tests/test_quality_review.py 7项覆盖真实 streaming 入口首轮3片（1硬失败、1慢候选、1正常），人工认可两片后原配置续跑零引擎调用、发布3句，人工片不入全局键、从实际已发布语料抽样与音频接口；事务故障回滚、跨书别名隔离、分库中断重放、无EOS/旧attempt/静音/历史证据不足拒绝、任务互斥。最终针对性16项22.829秒全过，包含真实隔离 Chromium 验证0.440与0.250秒/字差+0.190、换样、显式试听与确认POST及原分页。以上测试集合有重叠，不相加；系统临时目录、随机高端口、CPU mock，未改生产数据、未暂停或重启正式服务，未调用GPU。
+
+### 运行中人工合格、保留历史与任务尾部定向重新生成（现行）
+
+```mermaid
+flowchart TD
+ A["运行中的批量页 · 质检不合格清单"] --> B{"用户标记合格并确认当前音频"}
+ B --> C{"真实音频 + 原句/书版本/配置/处置状态匹配？"}
+ C -- 否 --> D["拒绝，无音频/未EOS/过期均不伪造"]
+ C -- 是 --> E["验证原候选或实际最后失败PCM；不等待GPU"]
+ E --> F["短事务 CAS：同一出现位置定稿、写入人工审计，清理实际失败账本"]
+ F --> G["已标记合格历史仍展示，可试听，不再自动重试"]
+ F --> H["通知当前合成所有者，交接点只计一次进度"]
+ H --> I{"自动重试已在GPU中？"}
+ I -- 是 --> J["丢弃该出现位置过期结果；未认可别名仍正常完成"]
+ I -- 否 --> K["从后续自动重试队列过滤"]
+ G --> L["用户勾选独立预约定向重新生成"]
+ L --> M["持久队列 · 正常首轮和自动尾重试/已有写入先完成"]
+ M --> N{"停止？"}
+ N -- 是 --> O["队列保留，原音保留，后续续跑"]
+ N -- 否 --> P["仅按原配置重生成用户所选句片"]
+ P --> Q{"新PCM实际通过硬/软质检且原引用CAS仍一致？"}
+ Q -- 否 --> R["保留原认可音频，显示真实失败/待恢复"]
+ Q -- 是 --> S{"当前句在SQL断点或已发布？"}
+ S -- 断点 --> T["新资产及该出现位置、审计当前指针同事务替换"]
+ S -- 已发布 --> U["新配方、独立新引用和待发布计划同事务钉住"]
+ U --> V["原子换manifest、更新时间轴/summary；成功后才退原引用"]
+ V --> W["认可历史保留，状态已重生成，可再次试听"]
+ T --> W
+```
+
+| 当前决策 | 触发和精确机制 |
+|---|---|
+| 不停GPU审批 | 仅正常全书批任务注册 review_coord.active；正常无人工操作时不增加逐帧/逐句数据库查询。API线程独立做合法音频验证/必要压缩，只有实际批准事务和失败账本交接使用短协调锁；无GPU推理在锁内。其他维护或非协调合成仍共用生成锁拒绝冲突。候选令牌绑定资产、seed、预算/实际尝试、语速；读取期间二次CAS，硬失败实际最新诊断链/ledger指纹重验。 |
+| 已在飞的自动重试 | API事务一完成即成为已合格；合成状态所有者在QC交接/选择前同步通知，不由HTTP线程改内存进度。跨窗口之前的真实待重试标记与待择优集合清理；已经进入GPU的旧结果不能覆盖批准资产，允许其他尚未认可的同文别名独立完成。硬失败返回时过滤已批准出现位置，不二次产生失败；编码批次若lead已被人工接受，不将其手工资产传给其他别名，新原始结果仍独立写其他位置。单次实际批准或已有断点只计一次出现位置，整块齐全才发布。 |
+| 保留历史 | active_review 默认未解决/待自动处理加人工记录；manual_approved 单独筛选。批准行 ID 为 approved-加审计token，状态、批准时间和原原因保留，按钮显示已标记合格且禁用，当前真实音频单独试听。原终态的手工解决不再重复显示两行。再生后参考当前资产真实采样时长，不拿历史指标冒充当前音频。元数据分页不读BLOB；历史资产已删除时明确无音频。 |
+| 定向再生预约 | 对人工认可行独立勾选、ID及当前资产/队列版本令牌；一次1–200条。SQL quality_regenerations 队列状态 queued/running/prepared/succeeded/failed。重复预约幂等；不与终态删句/旧重试混选。运行中只排队，首轮、自动硬/软尾部全部及正常写入完成后才开始；空闲由独立后台线程持生成锁开始，明确停止批任务时不继续入GPU，未执行任务仍可续跑。 |
+| 重新生成条件 | 逐条核对当前书+章revision、原句、片段变体、身份、模型版本/原采样参数/音色/语速的配置签名；按原配置仅改实际生成seed，兼容同seed/模型/配置组批（每包≤32条），没有历史复用替代新合成。新音必须通过基本及语速质检；失败/不匹配不替换。新seed失败后保存seed，暂停/恢复从下一个实际seed继续。未得到新音或不满足安全条件仍保留原人工认可音频，可再次预约。 |
+| 替换与可靠恢复 | SQL句片原资产CAS后新asset引用+审计当前资产+再生结果同事务。已发布精确句片配方，只更换目标asset/count，其他句的资产ID与原音不变；按样本数重算时间轴，保持其余句原增益（如新音过响仅限制新音峰值）；用新generation持久钉所有配方引用，同时保存待发布计划，旧generation仍受保护。原子更换manifest、更新受影响章节summary/variant后才原子更新认可指针、再生状态并退旧引用。若JSON发布故障，prepared计划可恢复且零新增模型调用，旧引用未被误删。用户书已改版或原引用不再一致则拒绝覆盖。此功能不改正文和book_md5，不增人工通过的全局复用键，不删任何未确认历史音频。 |
+
+**代码定位（2026-12-25）**：review_coord.py L13/33/42 任务间通知和唯一状态所有者；quality_review.py L261 approve/L347 _commit_approval 运行批次精确CAS；synth.py L2580 _sync_manual_local/L2609 manually_skipped，L2939/2962 自动失败过滤，asset_pool.py L763 advance_slow 在飞候选保留人工结果；library.py L2813 注册正常批任务、L2857 正常写入/自动尾部结束后启动定向再生。quality_issues.py L323/L454 历史分页及真实已有音频，quality_regen.py L31/81 历史与音频，L93 exact target，L147预约，L180原模型配置，L209/238样本时间轴和替换，L291待发布重放，L338真实尾队 worker、L426任务结束边界补接队列；asset_pool.py L139持久队列状态表、L132人工审计；api/reader.py L372 POST /batch/quality-issues/regenerate、L385 approve；synthesis/web/batch.html L1957/1964权限、L1995独立选择、L2242/2249审批后旧GET防回退及保持历史、L2258/2279审核与预约、L2303轻量轮询。旧普通已解决/待同步动作仍兼容；用户请求的人工保留及再生是分开的业务记录。
+
+**实际证据**：改造前正式8111只读状态 running/first_pass，300条软候选抽样100条均有实际音频但旧审批全禁用，106条硬待重试（前100条6个有原音）、5条旧终态，未读正文或播放。隔离CPU-only综合60项回归29.413s全通过，包括真实 library._run_batch 跨窗口（后续正常句推理在飞，HTTP审批后预约；正常4句各一次，审批原句不再自动重试；最后只执行1句用户预约再生，进度4/4，任务done），实际硬+软在飞尾部审批、两书共享候选只批准A但B继续正常择优、原音历史与真实试听，以及失败重生成保留旧资产、成功仅选中句变更、另外两句资产完全一致、故障注入manifest换后summary失败时旧引用仍钉住，重放0引擎调用完成发布。前端代理2项真实隔离Chromium/JS验收19.886s通过：真实批页面运行时可批准、409竞态刷新、已标记历史/原音/混选及预约，旧GET返回不恢复过期候选；这组浏览器测试为隔离fixture API，实际后端由上述TestClient/SQL真实业务回归单独验证。系统临时目录、随机测试端口、mock模型；未暂停正式任务、未重启、未改真实语料或调用用户GPU。此功能不保证全部历史无音频/老配置缺失的记录可以人工认可，不取消现有无EOS、原文版本、存储完整性等硬安全保护。
+
+最终针对性回归（含随后补足的候选GET与点击之间CAS、待再生真正停止/恢复）22项、25.826秒全部通过：候选令牌旧版本不批准且不写审计；暂停时队列仍queued、原认可资产不动，实际失败seed43后停止，下一次只从seed44续跑，成功仅更新原待发布句资产，不伪造整块完成。包含最终版的真实Chromium及JS窗口测试。与上面60项有重叠，不相加。对于现有老终态中已经不在本次批任务任何待处理块的手工认可，先真实持久相应句片并取消该记录的待处理资格；整块若仍未齐全，后续恢复该书任务时消费断点，不假装已发布。
+
+
+## 生产任务约65.6秒GPU低谷：章节覆盖率统计去周期性全量重算（2026-12-25）
+
+### 实际现象、证据边界
+
+用户发现真实长任务中每约1分05秒 Windows“3D”利用率掉至5%。在原任务继续运行且**不修改任务、不开额外GPU合成、不暂停、不重启、不使用CUDA profiler或附加同步**的条件下，本机13:18:52至13:23:03同步采集249个NVIDIA 1秒样本、242个WDDM GPU Engine 1秒样本、350个原性能API样本、209个实际计算子进程CPU及IO样本。Windows 3D口径为同一物理3D节点所有进程利用率合计的最大值，不与NVIDIA驱动的 GPU active 指标混同。WDDM样本时间使用`typeperf`计数器实际时间而非进程读取输出的滞后时间；API阶段以返回时刻校准响应耗时。以下均为同一跨窗连续GPU会话（逻辑67496句计划）中的重复低谷，不是128句窗口结束。
+
+| 真实低谷起点（本地） | 与上一谷间隔 | NVIDIA连续利用率样本 | WDDM 3D低点 | GPU主机阶段冻结 |
+|---|---:|---|---|---|
+| 13:19:29.346 | — | 9%、4%、4%、3% | 5.17%、4.32%、3.34% | engine_lock 标签连续至少3.64s |
+| 13:20:34.954 | 65.608s | 5%、5%、0% | 4.71%、4.76%、4.36% | engine_lock→autoregression，后者2.54s |
+| 13:21:40.601 | 65.646s | 5%、0%、5%、5% | 7.00%、3.39%、4.84% | engine_lock 标签3.32s |
+| 13:22:46.155 | 65.554s | 5%、1%、5% | 4.68%、2.81%、4.81% | engine_lock 标签3.51s |
+
+四分钟WDDM平均86.56%、NVIDIA平均85.26%；全部12个真实WDDM<20%样本集中在四组周期谷。其间真实句级完成增加1181，QC容量等待累计4057.416ms、持久提交容量等待7258.244ms**均未增加**；谷内实际计算进程约95–112% CPU（约一个逻辑核心），第四谷连续三次100%，同时GPU和接入/合格交付计数冻结。第二谷用户态CPU每秒约0.94–0.98 CPU秒、系统态约0.02秒、进程读写I/O两秒均为0、磁盘IO接近0。谷内API原18.55ms中位延迟增至824–1499ms；显存allocated/reserved稳定，driver free约4.6–4.8GiB，无Graph重新捕获、无解码阶段长时间驻留，温度43–47°C及P0→P3转换跟随GPU缺少工作，不像热/功耗节流。旧`engine_lock`是外层未细分的阶段标签，**不能据此指认互斥锁等待**。
+
+源码排查最强吻合对象为`web/batch.html`实际路径`synthesis/web/batch.html:1562,1572,1583–1584,2832`，每10秒刷新多本书`/status?include_checkpoints=true`；`services/library.py:6226,6247–6251`进入`chapter_coverage.augment`。旧`chapter_coverage.pending_counts`每60秒强制全量复核已持久断点（仅按in-memory revision、块引用数/待择优数不能识别同数量替换），重新对全部行做Python分句、原文/生成键SHA、完整性匹配，长任务待引用累积超过`_expected_parts` LRU 65536后尤重，周期约60s加请求节拍，与上述65.6s精确重复相符。同时当前计算路径默认禁用自动GC，显存回收代码没有每60秒定时循环，QC/SQL容量无增量。结论：**已证明真实长周期是主机端供料停顿，章节覆盖全量刷新是强关联且可由源码解释的高置信候选，不是假称已获取Python栈**。现有Chrome无可用tab bridge/请求Resource Timing，未切换页面或主动发全量覆盖GET；未获得实际每路由堆栈或请求耗时；后续同口径250秒真机复测已完成（见本节末尾），四组周期谷及API秒级迟滞均未复现。`services/corpus_inventory.py:44`的管理页独立盘点也有60秒复核，但当前batch状态路径不调用它，本次不扩大修改范围。
+
+### 当前实现与判定逻辑（隔离验证与部署后同口径实机复测均已完成）
+
+```mermaid
+flowchart TD
+  A[原10秒书籍覆盖请求; 原书/config/profile] --> B[SQLite只读单快照; 用scope及owner/generation索引]
+  B --> C[按原位置有序聚合有效引用的精确JSON元数据token]
+  C --> D{与该块上次内容完全相同?}
+  D -- 是 --> E[复用已验证的原文匹配; 不重分句或重新hash]
+  D -- 否 --> F[仅解开真实变化的块; 校验原句/part/key/reuse/slot/有效资产]
+  E --> G{发布范围或有效块有变化?}
+  F --> G
+  G -- 是 --> H[仅重算受影响章节及发布交集; 移除旧引用]
+  G -- 否 --> I[直接复用已验证章节统计]
+  H --> J[当次精确覆盖率]
+  I --> J
+```
+
+- `services/asset_pool.py:923` `checkpoint_coverage_exact_snapshot` 新增仅覆盖率使用的精确元数据读取；同一个只读SQLite事务内，基于scope、config、rate、format、bitrate过滤，并由owner/generation/sentence/part索引确定排序。对有效`pending_parts`行检查asset、pack、边界、样本/格式/码率，再用SQLite原生有序`json_array`+`group_concat`聚合稳定字符串。包含句/片段、两个文本key、slot、真实样本数、待择优状态和实际asset身份，JSON转义使控制字符、NULL及分隔符不歧义；**不是count相等就认为内容未变**。原始token完整字符串比较，无基于短哈希/计数的近似猜测。不选取/解码音频BLOB，无每行Python UDF；读连接先关闭再解析真正变化的块，WAL写入不等待Python匹配。SQLite索引结构不变，无schema变更/触发器迁移；旧`checkpoint_coverage_snapshot(...,audio_metadata=True)`库存读取保持独立。
+- `services/chapter_coverage.py:144–235` `pending_counts`取消每60秒强制Python全量复核：每次真实GET读取原生token，未变块沿用上次已验证matches；同数量外部SQLite修改、换asset、错误key/样本、软状态、删除或改generation均被实际内容/存在性发现。按正文md5、updated_at、chunk_size、实际config/profile、最大文本限制区分缓存；重启自然冷计算。`_legacy_chunks`（:124）只枚举仍存在的历史.part头，不读PCM，旧引号版本变化即使SQLite未变也重匹配该块；`_match_chunk`（:56）保持原文双key和owner/generation真实性校验。
+- 原书已发布范围改变、块交接/删除、同一Python范围对象内容改变均在真实范围值比较中识别，只重算受影响章节聚合；已发布与未释放断点不双计。活动/空闲都使用同一逻辑，不降低覆盖率准确性、不停止刷新。`:21–39`维持12个scope LRU，同时设置256MiB保守缓存权重上限，包含实际token字符串、匹配 tuple 与按项额外开销估算；异常超大单scope仍精确计算、但不保留无限缓存，旧范围/数据不可用按原未知规则报告。缓存之外的瞬时SQLite元数据内存和原`_expected_parts` LRU不等于此权重。
+
+### 隔离实测与风险验收
+
+`tests/test_chapter_checkpoint_coverage.py`覆盖真实相同计数的外部替换、实际asset更换、错误/非文本key、非法asset样本、pending→final，错generation/删除，合并已发布范围、旧.part头切换，正常/活动状态、并发冷缓存、重启及缓存限制。共享池、断点、慢候选、库存和看板既有回归共 **39/39** CPU测试通过（8.986s）；未访问生产DB或CUDA。
+
+复测 `scripts/benchmark_chapter_coverage.py --refs 150000 --books 6 --rounds 3` 将完全模拟的15万引用（每书25000）、1.5万块、5万各异资产放入全新系统TEMP低优先级测试数据库（124.47MiB；占位音频BLOB仅供数据库元数据验证，不当作真实语料）。六书合计：旧强制完整元数据746.3ms（**尚未包含旧全部Python文本匹配**）；旧常规count头200.2ms；新token冷610.1ms；热无变化三轮524.6/399.3/411.2ms，平均445.0ms，Python逐句匹配0；同计数外改仅6块60引用需重算，395.8ms。新精确原生查询每10秒多约0.245s墙时（首测不同缓存状态差0.2–0.45s），是保真识别外部修改的代价，非免费。`EXPLAIN QUERY PLAN`命中scope、pending位置主键、asset/pack/slow主键，非无索引全表扫描。31.743MiB原始token（此规模全部scope加保守匹配权重估约86MiB）会跨SQLite→Python，单轮瞬时还可持有新的token字符串，一般受12 scope/256MiB已留存权重上限控制。六路并发GET以真实cache串行锁模拟，408.5ms；独立WAL writer24次，提交P50 0.607ms、最大4.212ms、0错误；热查询CPU心跳间隔最大19.2/16.7/16.2ms（普通线程时序代理、并非GIL分析器）。上述隔离测试只证明原生增量路径的数据正确、开销和写入隔离；真实生产GPU低谷的部署后观测结果见下方同口径复测。
+
+### 部署后同口径生产实机复测（2026-12-25 13:37–13:41）
+
+用户主动暂停旧任务、授权重启并自行继续合成；新服务上线后，在启动预填、历史断点检索、模型加载与Graph捕获结束、实际连续补位进入稳定阶段后，取13:37:19.615–13:41:29.615连续250秒。同前一采样区间匹配时长与口径，按`typeperf`实际计数时间对齐；各248个NVIDIA、242个WDDM样本，API前350、后356个稳定段样本。无额外GPU任务、CUDA同步、全量覆盖请求、任务暂停或参数修改。
+
+| 实机稳定段可比指标 | 修改前13:18–13:23 | 修改后13:37–13:41 |
+|---|---:|---:|
+| Windows WDDM 3D平均利用率 | 86.56% | **93.35%** |
+| Windows WDDM 3D最低利用率 | 2.81% | **79.72%** |
+| 3D低于20% / 50%样本（各242点） | 12 / 17 | **0 / 0** |
+| NVIDIA GPU平均 / 最低 | 85.23% / 0% | 92.93% / 61% |
+| NVIDIA GPU低于20% / 50%样本（各248点） | 18 / 23 | 0 / 0 |
+| API响应中位 / 最大 | 18.55ms / 1499.91ms | 17.02ms / **75.54ms** |
+| API响应≥500ms样本 | 13 | **0** |
+| 引擎外层engine_lock单次最大采样驻留 | 3643.47ms | **3.14ms** |
+| 稳定段新完成的实际句级结果 | 1181 | 1410 |
+| QC / 持久提交容量等待增量 | 0 / 0ms | 0 / 0ms |
+| NVIDIA最少driver free | 4591MiB | 3802MiB（保留≥2442MiB安全底线） |
+
+新阶段同一真实52910句计划连续补位会话，已有157563次历史断点复用，稳定段QC新完成1410句、没有产生 generation cap，实际计算进程3D利用率均值89.54%、最低75.78%；采样末端QC交付/完成1426=1426、未交付0、未持久提交0、已经持久化尚未消费15。当前实时引擎统计可明确观察AR墙时186.46s、codec解码55.83s、prepare2.12s、ready prefill1.83s，外层阶段累计1.96s，无2.5–3.6秒单次长供料停顿。原四组65.6秒周期性低谷和秒级API长尾在本轮真实稳定250秒（跨约3.8个原周期）**均未复现**。
+
+限制：这是用户同书任务停止后续跑的连续生产观测，剩余句长/seed分桶、缓存和文本分布有变化，同时发布了其他已验证的看板/质量路径改动，不能把平均3D提高6.79个百分点、新完成句数差或窗口RTF变化全部归因于单个覆盖率改动；周期性低谷及API秒级迟滞未复现是直接实机证据，未声称获得原始Python栈或所有未来任务绝不会掉负载。用户任务复测结束仍正常运行。若后续重新出现同类周期谷，新增最小范围的status/coverage原生查询、Python匹配、章节聚合、请求序列ID及慢回调互斥计时，再定位确切函数；不得为了制造满载而关质检、丢统计或取消内存硬保护。
+
+原始纯统计采样位于系统TEMP `tts-gpu-live-20261225-131852` 和 `tts-gpu-after-coverage-20261225-133652`，均无书籍正文/音频。
+
+
+## 批量合成自然完成后正常关机（2026-12-25）
+
+**现行实现 / 隔离真实HTTP与虚拟计时器已验证：** 第5节合成进度只在用户主动勾选「合成任务完成后关机」并且后端确认时启用。默认不勾选，不落盘，不跨批次、不跨服务重启；Windows 专用，其他系统禁用。只有该任务真实自然成功结束、普通/重试/QC/压缩/持久化/发布及尾部处理全部成功并退出相关任务范围，才开启应用层60秒可取消倒计时。用户停止、异常、终态有未通过质检的句子或仍存在未完成的人工再生时不关机。
+
+```mermaid
+flowchart TD
+    A["勾选或反选：POST 精确当前批任务ID"] --> B{"本机回环、同源及当前任务？"}
+    B -- "否" --> C["403/409：不改变任何关机计划"]
+    B -- "是，主动勾选且任务运行中" --> D["armed；回传实际状态/确认提示"]
+    B -- "是，反选" --> E["cancelled；应用内取消"]
+    D --> F{"真正的批量工作线程已返回且作用域退出？"}
+    F -- "尚未" --> D
+    F -- "人工停/失败/不同ID或持久记录未知" --> E
+    F -- "自然成功完成" --> G{"逐书任务记录、尾部再生与任务槽/模型作用域均确认？"}
+    G -- "否" --> E
+    G -- "是" --> H["countdown：60秒，本地进程单调计时"]
+    H --> I{"反选、服务退出、新合成/朗读/维护？"}
+    I -- "是" --> E
+    I -- "否，时间未到" --> H
+    I -- "否，时间到" --> J{"与任务准入同锁，最终检查仍空闲且计时代际有效？"}
+    J -- "否" --> E
+    J -- "是" --> K["一次正常Windows关机请求，不强制程序"]
+    K --> L{"系统命令返回成功？"}
+    L -- "否或结果未知" --> M["failed：提示，不自动再试"]
+    L -- "是" --> N["requested：已请求关机，非证明机器已断电"]
+```
+
+| 分支/状态 | 实际规则 |
+|---|---|
+| `idle` / `armed` | 只有当前内存中拥有批量任务槽、未请求停止、所有已知子任务未停止/失败的运行中批次可勾选。后端返回精确 task_id+armed+state+reason，重复勾选不新建计划；用户反选收到 `cancelled,armed=false` 的同任务确认。 |
+| `countdown` | 原始 `_run_batch` 已返回（包括其模型生命周期退出），不是按99.9%或页面状态估算。原任务必须 `status=done`、所有书done、无 stop_event/stop_requested/shared_error/待硬重试/待软择优；逐书已完成块数及本次task_id、status经持久记录回读核验，批终态ID/finished_at也需匹配；共享语料池必须可检查，人工定向再生 queued/running/prepared 或本次期间 failed 则否决。通过后60秒应用层倒计时仍armed、可取消。 |
+| `cancelled` | 批停止、单书停止、任务异常、`completed_with_failures`（即使其余语料已保存）、未确认终态保存、尾部失败或待发布、任务开始/结束竞态与服务退出均采取安全分支，不执行系统命令；新工作包括新批/单书、维护槽预约及独立朗读/预览/预热生命周期入口。仅当前仍可正常运行且未停的任务可再次主动勾选。 |
+| `requested` / `failed` | 计时真正到期后再在共享准入锁内检查空闲并领取单次执行权；不会因为同一回调重复、旧计时器届时触发、刷新页面或失败而再次执行。系统命令失败/超时结果未知，提示手工检查，不自动重试；请求已发出后组件不尝试撤销系统中其他人的关机任务。 |
+
+**关机接口/安全：** `GET /api/v1/reader/batch/shutdown` 只返回进程内 `{editable,task_id,armed,state,remaining_seconds,reason}`，非本机只返回禁用状态。POST 同路径严格 JSON `{task_id:string,armed:boolean}`（拒绝额外字段）；本机直接或正式回环代理（真实转发IP整链都需为回环）、可信 Host、与实际外层页面完全一致的 Origin（协议、主机和端口）、浏览器 `Sec-Fetch-Site: same-origin` 均需满足，缺少安全头/非JSON/跨站/远端403，不匹配批ID或不合法当前态409，参数无效422。浏览器同源fetch正常自动带安全头；不开放局域网远程关机。服务确认和每次取消写普通日志（仅任务ID/原因，不记录敏感IP），保证显示不是点击即假成功。历史公共ID仍是 `batch-数字`，同毫秒/时钟回拨也在BATCH锁中递增避碰；同时以实际内存批对象和计时器epoch核对，启动新任务默认未武装，旧页面和取消的旧timer不能重绑新计划。
+
+**并发、退出和命令边界：** 批锁→书任务锁贯穿资格判断与确认提交，单书stop不能夹在检查/写入之间；计时到期、生成槽预约及生命周期入口则用同一配置准入锁，完成后新任务与最终命令只能先后发生。锁内没有新增推理热路逐帧操作；只在任务准入/退出与用户交互时处理。计划只保存在进程内，FastAPI lifespan退出明确取消，强制终止进程也会终止daemon计时器，不遗留OS计时任务。60秒使用monotonic，不调用Windows延迟关机参数（Windows /t 大于0会隐式强制程序）。到期后由固定Windows系统目录定位 `shutdown.exe /s /t 0`，`shell=False`，不加 /f、不接受外界命令参数、不使用 `shutdown /a`；系统自身仍可因未保存程序等阻止正常关机。测试模式真实命令函数额外拒绝执行。
+
+**代码定位（2026-12-25）**：
+- [api/reader.py L325–400](../synthesis/src/novel_tts/api/reader.py#L325-L400) `BatchShutdownRequest/_shutdown_local/get_batch_shutdown/set_batch_shutdown` 严格权限和真实确认。
+- [services/batch_shutdown.py L28](../synthesis/src/novel_tts/services/batch_shutdown.py#L28) `_request_windows_shutdown` 唯一固定命令；[L52–229](../synthesis/src/novel_tts/services/batch_shutdown.py#L52-L229) `ShutdownPlan`、`configure`、`start_countdown`、`_fire`、`new_work/service_exit` 单次计划状态机。
+- [services/library.py:_new_batch_id L2178](../synthesis/src/novel_tts/services/library.py#L2178) 公共ID保留数字格式，[_shutdown_batch_eligibility/configure_batch_shutdown/_shutdown_final_reason/_shutdown_tail_reason/_run_batch_worker L2992–3111](../synthesis/src/novel_tts/services/library.py#L2992-L3111) 真实任务与收尾、持久终态检查；`start_batch_job` L3113 传入真实线程，`stop_batch_job` L3289、`stop_job` L1655 自动反选。统一预约 `try_acquire_generation_slot` L1346 与 [engines/lifecycle.py:task L71](../synthesis/src/novel_tts/engines/lifecycle.py#L71) 进入工作时取消倒计时；[api/app.py:lifespan L24–40](../synthesis/src/novel_tts/api/app.py#L24-L40) 服务退出取消。
+
+**隔离验收：** Windows 低优先级CPU、独立系统TEMP、Mock合成、真实FastAPI TestClient和真实批后台线程；绝不执行系统关机。虚拟monotonic时钟/可强制触发旧回调的fake timer/注入runner验证60秒、提前触发延期、单次命令、失败不重试、新工作及服务退出、重复请求、同源/跨站/远程/伪造转发头、多任务ID和时钟回拨。真实mock批次经实际QC、压缩、持久化、写块，受控门控验证停止合成/单书停止/写盘阶段/单书停止与arm竞态、正常尾部延迟、最终QC失败/后台写盘异常/批或子任务终态文件未保存/人工再生失败及未发布时不关机。固定OS命令参数测试完全patch subprocess，显式禁用测试环境的真实关机。最终下面组合 **66/66通过，11.981s**：`python -m unittest tests.test_batch_shutdown tests.test_performance_flag_lock tests.test_gpu_lifecycle tests.test_reader_failures tests.test_quality_review tests.test_chapter_catalog tests.test_tts_canonical_snapshot tests.test_engine_observation -v`。20项新关机安全测试，其余验证旧任务代际、停止恢复、性能锁、人工认可尾部再生、章节目录和实时统计。此处证据是模拟操作系统调用与真实Mock业务链路，通过后方可部署；未在生产执行关机、勾选关机或变更实时合成任务。

@@ -7,7 +7,7 @@ from datetime import datetime,timezone
 import numpy as np
 import soundfile as sf
 from ..platform import audio
-from . import failure_store,identity,pool_corpus,quality,quality_issues as issues,synth,markup_config
+from . import failure_store,identity,pool_corpus,quality,quality_issues as issues,synth,markup_config,review_coord
 
 _ALLOWED={"duration_too_long","duration_too_short","repetition_loop","edge_silence_too_long","broadband_noise"}
 _FIELDS=("owner","generation","scope","chapter","chunk","group_hash","config_key","rate","format","bitrate")
@@ -119,7 +119,7 @@ def _part_plan(lib,pos,meta,entry,config,key,part,slot=None,reuse_key=None):
                 if not isinstance(n,int) or not 0<=n<8:continue
                 k=synth.streaming_variant_key(base,n);r=synth.streaming_reuse_key(spoken,n)
                 if k==key and (reuse_key is None or reuse_key==r):
-                    matches[(n,r,p.text,len(unit.parts))]=dict(slot=n,reuse_key=r,text=p.text,parts=len(unit.parts))
+                    matches[(n,r,p.text,len(unit.parts),p.emotion)]=dict(slot=n,reuse_key=r,text=p.text,parts=len(unit.parts),emotion=p.emotion)
     if len(matches)!=1:raise ValueError("分句、变体或朗读内容无法唯一核对")
     return next(iter(matches.values()))
 
@@ -260,7 +260,10 @@ def _retire_hard(lib,audit):
 
 def approve(lib,issue_id,token):
     if not issues._HEX64.fullmatch(token):raise ValueError("请刷新并确认当前可试听版本")
-    if not lib.try_acquire_generation_slot():raise RuntimeError("当前正在合成或维护语料，请先停止任务再标记合格")
+    # Full-book batches support exact occurrence CAS while the GPU keeps
+    # running. Outside this coordinated path, retain the old maintenance lock.
+    acquired=lib.try_acquire_generation_slot()
+    if not acquired and not review_coord.active():raise RuntimeError("当前维护或非批量合成未进入人工质检协调点，请稍后")
     try:
         with lib._BOOK_REGISTRATION_LOCK:
             pool=pool_corpus.get_pool()
@@ -279,7 +282,10 @@ def approve(lib,issue_id,token):
                 if token!=soft_token(row):raise ValueError("候选音频已变化，请重新试听确认")
                 ident=row["sentence"],row["part"]
                 prior=pool.checkpoint_get(cp["owner"],cp["generation"],ident)
-                if prior is None:raise ValueError("候选已变化")
+                if (prior is None or not prior.get("soft_pending") or prior["asset_id"]!=row["candidate_asset"]
+                    or prior["seed"]!=row["candidate_seed"] or prior["soft_attempts"]!=row["attempts"]
+                    or prior["soft_budget"]!=row["budget"] or prior["soft_best_rate"]!=row["best_rate"]):
+                    raise ValueError("候选音频已变化，请重新试听确认")
                 if not .05*cp["rate"]<=prior["count"]<=90*cp["rate"]:raise ValueError("候选采样数超过人工安全范围")
                 plan=_part_plan(lib,pos,meta,entry,cp["config_key"],prior["key"],ident[1],prior["variant_slot"],prior["reuse_key"])
                 pcm=pool.checkpoint_read(cp["owner"],cp["generation"],prior)
@@ -315,29 +321,51 @@ def approve(lib,issue_id,token):
                 book_revision=pos["book_revision"],chapter_revision=pos["chapter_revision"],
                 chapter=pos["chapter"],sentence_index=pos["sentence_index"],part=ident[1],text=plan["text"],
                 samples=len(pcm),sample_rate=cp["rate"],config_key=cp["config_key"],approval="explicit_local_user",
+                checkpoint=cp,key=prior["key"] if soft else info["key"],reuse_key=plan["reuse_key"],slot=plan["slot"],
+                voice_id=pos["voice_id"],speed=pos["speed"],engine=pos["engine"],raw_text=pos["raw_text"],book_name=pos["book_name"],
                 seconds_per_char=len(pcm)/cp["rate"]/max(1,quality.spoken_units(plan["text"])))
-            with pool._tx() as db:
-                args=(cp["owner"],cp["generation"],*ident)
-                if soft:
-                    current=pool._soft_check(db,dict(checkpoint=cp,ident=ident,meta=prior))
-                    asset=current["asset_id"]
-                    db.execute("UPDATE pending_slow SET state='final',reuse_excluded=1 WHERE owner=? AND generation=? AND sentence=? AND part=?",args)
-                else:
-                    if db.execute("SELECT 1 FROM pending_parts WHERE owner=? AND generation=? AND sentence=? AND part=?",args).fetchone():
-                        raise ValueError("本句已有有效断点，不覆盖")
-                    asset=pool._commit_checkpoint(db,prepared)["asset_id"]
-                db.execute("INSERT INTO quality_approvals VALUES(?,?,?,?,?,?,?,?,?)",
-                    (issue_id,token,*args,asset,stamp,json.dumps(audit,ensure_ascii=False,allow_nan=False)))
-            pool._coverage_changed((cp["scope"],))
-            try:_retire_hard(lib,audit)
-            except sqlite3.Error:return dict(approved=True,cleanup_pending=True,
-                message="本句音频已手工合格并持久保存；失败索引暂待续跑自动核对")
-            return dict(approved=True,already_approved=False,message="本句已手工标记合格并持久保存；恢复任务时直接使用，不再重试。")
+            with review_coord.gate:
+                if not soft:
+                    # Hard-ledger attempt can change while verification and
+                    # codec run. Recheck actual source/attempt under the same
+                    # short coordination gate as defer_hard/terminal delivery.
+                    with ExitStack() as stack:
+                        fdb=issues._db(stack,lib._failure_file(),"failures")
+                        current=_hard_snapshot(lib,fdb,issue_id)
+                        if current["token"]!=token or current["expected"]!=info["expected"]:
+                            raise ValueError("实际失败版本已变化，请重新试听")
+                result=_commit_approval(pool,cp,ident,issue_id,token,audit,stamp,soft,prior if soft else None,prepared)
+                review_coord.publish(cp,ident,result, None if soft else info["ledger"])
+                try:_retire_hard(lib,audit)
+                except sqlite3.Error:return dict(approved=True,cleanup_pending=True,
+                    message="本句音频已手工合格并持久保存；失败索引暂待续跑自动核对")
+            return dict(approved=True,already_approved=False,message="本句已手工标记合格，取消后续自动重试。")
     finally:
-        lib.release_generation_slot()
+        if acquired:lib.release_generation_slot()
+
+
+def _commit_approval(pool,cp,ident,issue_id,token,audit,stamp,soft,prior,prepared):
+    with pool._tx() as db:
+        args=(cp["owner"],cp["generation"],*ident)
+        if soft:
+            current=pool._soft_check(db,dict(checkpoint=cp,ident=ident,meta=prior))
+            asset=current["asset_id"]
+            db.execute("UPDATE pending_slow SET state='final',reuse_excluded=1 WHERE owner=? AND generation=? AND sentence=? AND part=?",args)
+        else:
+            if db.execute("SELECT 1 FROM pending_parts WHERE owner=? AND generation=? AND sentence=? AND part=?",args).fetchone():
+                raise ValueError("本句已有有效断点，不覆盖")
+            asset=pool._commit_checkpoint(db,prepared)["asset_id"]
+        audit["original_asset"]=asset
+        db.execute("INSERT INTO quality_approvals VALUES(?,?,?,?,?,?,?,?,?)",
+            (issue_id,token,*args,asset,stamp,json.dumps(audit,ensure_ascii=False,allow_nan=False)))
+    pool._coverage_changed((cp["scope"],))
+    return asset
 
 
 def _target(lib,issue_id):
+    if issue_id.startswith("approved-"):
+        from . import quality_regen
+        return quality_regen.target_for_reference(lib,issue_id)
     # References are read-only and may be selected during an active task.
     if issues._SOFT_ID.fullmatch(issue_id):
         with ExitStack() as stack:

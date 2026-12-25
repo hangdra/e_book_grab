@@ -1,4 +1,5 @@
 """Optional real Chromium layout/interaction regression. Isolated temp data; no GPU, production API or user profile."""
+import asyncio
 import base64
 import json
 import os
@@ -12,6 +13,7 @@ import threading
 import time
 import unittest
 import urllib.request
+from urllib.parse import parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
 BROWSER = shutil.which("chromium") or shutil.which("google-chrome") or next((str(x) for x in (
@@ -102,7 +104,26 @@ def sample(active=True,legacy=False,incomplete=False,handoff=False,qcwait=False,
 def fixtures(path,case):
     b={"book_id":"layout-demo","name":"测试书 · 星河漫游","ready":True,"complete":True,"status":"running","chapters":[0],
        "pending_chars":5000,"done_chars":3120,"percent":62.4}
-    if path.endswith("/performance"):return sample(legacy=case=="legacy",incomplete=case=="partial",handoff=case=="handoff",qcwait=case=="qcwait",options=case=="options") if case!="idle" else {}
+    if path.endswith("/performance"):
+        if case=="idle":return {}
+        d=sample(legacy=case=="legacy",incomplete=case=="partial",handoff=case=="handoff",qcwait=case=="qcwait",options=case in ("options","flag_guard"))
+        if case in ("options","flag_guard"):
+            d["editable"]=True;d["editable_reason"]=None;d["pipeline"]["active"]=False;d["lifecycle"]["active_scopes"]=0
+        if case.startswith("live_internal"):
+            events=10 if case.endswith("progress") else 3
+            codec=dict(group_sizes={2:1},groups=1,items=2,max_batch=2,frame_budget=1200,valid_frames=120,
+                       padded_frames=150,d2h_bytes=4096,d2h_copies=1,model_host_ms=15,tokenizer_wall_ms=20,
+                       cuda_ms=6,cuda_samples=1,cuda_expected=1)
+            total={k:(v if k in ("max_batch","frame_budget") else v*events) for k,v in codec.items() if k!="group_sizes"}
+            total["group_sizes"]={2:events}
+            stages={"tokenize_h2d":{"calls":1,"elapsed_ms":90},"autoregression":{"calls":events,"elapsed_ms":events*200},
+                    "codec_decode":{"calls":events,"elapsed_ms":events*20}}
+            decode_recent=[dict(id=i,call_id=1,at_ms=300*i,codec=codec) for i in range(max(1,events-7),events+1)]
+            d["pipeline"]["engine_detail"]=dict(available=True,source="host_exclusive_wall",stage_totals_scope="completed_intervals_including_current",
+                codec_scope="completed_decode_deliveries",current=dict(id=1,rows=512,phase="autoregression",phase_ms=125,elapsed_ms=events*300+125,
+                gap_ms=None,stages=stages,codec=total,counters={"actual_cuda_cache_releases":1}),last=None,completed=0,
+                recent=[],totals=stages,unreturned=None,codec_recent=decode_recent,codec_completed=events,codec_last=decode_recent[-1],codec_totals=total)
+        return d
     if path.endswith("/pool/stats/summary"):
         if case=="idle":return {"enabled":True,"available":False,"sampled_at":None,"age_sec":None,"stale":True,"refreshing":True,"refresh_failed":False}
         return {"enabled":True,"storage_mode":"per-segment","available":True,"sampled_at":time.time()-2,"age_sec":2,
@@ -110,7 +131,7 @@ def fixtures(path,case):
                 "bytes":1048576,"db_physical_bytes":4*1048576,"pending_chunks":5,"pending_refs":20,"pending_soft_refs":7}
     if path.endswith("/jobs/active"):
         if case=="idle":return {}
-        batch={"id":"sample","status":"running" if case!="failed" else "completed_with_failures","items":[b],"voice_id":"demo",
+        batch={"id":"sample","status":"done" if case in ("options","flag_guard") else "running" if case!="failed" else "completed_with_failures","items":[b],"voice_id":"demo",
             "current":{"book_name":b["name"],"title":"第七章","chunk":2},"task_chars_total":5000,"task_chars_done":3120,
             "task_sentences_total":160,"task_sentences_done":98,"rtf_audio_ms":3000000,"rtf_synth_ms":96510,"rtf":.03217,"elapsed_sec":136,
             "eta_sec":82,"failure_count":1 if case=="failed" else 0,"qc_failures":3,"retry_phase":"first_pass"}
@@ -119,6 +140,9 @@ def fixtures(path,case):
                          retry_soft_attempted=3,retry_soft_finalized=2 if case!="failed" else 7)
         b["status"]=batch["status"];return {"batch":batch}
     if path.endswith("/books"):return {"books":[b]}
+    if path.endswith("/chapters"):
+        status=fixtures(path.rsplit("/",1)[0]+"/status",case)
+        return {"book_id":status["book_id"],"directory_only":True,"chapters":[{k:r[k] for k in ("index","title","chars","sentences")} for r in status["chapters"]]}
     if path.endswith("/status"):
         status={"book_id":b["book_id"],"voice_id":"demo","variant_id":"demo-s0100","speed":1.0,
             "coverage_variant_id":"demo-s0100","coverage_profile":"",
@@ -142,12 +166,14 @@ def fixtures(path,case):
     if path.endswith("/failures"):return {"total":1,"items":[{"id":"f1","book_id":b["book_id"],"book_name":b["name"],"chapter":0,"chapter_title":"第七章","sentence_index":3,"raw_text":"测试句子","reason":"duration_too_long","status":"unresolved"}]}
     if path.endswith("/quality-issues"):
         base=dict(book_id=b["book_id"],book_name=b["name"],chapter=0,chapter_title="第七章",sentence_index=3,raw_text="测试句子")
-        return {"total":3,"counts":{"hard_pending":1,"slow_pending":1,"terminal":1},"actions":{"retry":True,"delete":True,"sync":True},
-                "items":[dict(base,id="hard-test",kind="hard_pending",label="硬质检不合格",status="pending_retry",actionable=False,audio_available=False,audio_note="未返回有效PCM，无法试听"),
+        return {"total":3,"counts":{"hard_pending":1,"slow_pending":1,"terminal":1,"manual_approved":0},"actions":{"retry":True,"delete":True,"sync":True,"regenerate":True},
+                "items":[dict(base,id="hard-test",kind="hard_pending",label="硬质检不合格",status="pending_retry",actionable=False,audio_available=False,audio_note="未返回有效PCM，无法试听",approve_available=False,approve_reason="没有可人工认可的音频"),
                          dict(base,id="soft-test",kind="slow_pending",label="语速不合格",status="pending_selection",actionable=False,audio_available=True,
+                              raw_text="实际问题片段，后半句尚未合成。",part_text="实际问题片段，",part_index=0,part_count=2,part_text_verified=True,preview_scope="part",
                               reason="speech_too_slow",message="候选 0.440 秒/字；实际择优通过阈值 ≤ 0.400 秒/字，超出 0.040 秒/字（10.0%）。",
                               detail={"best_rate":.44},approve_available=True,approve_token="a"*64,approve_reason="保留当前候选"),
-                         dict(base,id="f1",kind="terminal",label="最终质检失败",status="unresolved",actionable=True,audio_available=False)]}
+                         dict(base,id="f1",kind="terminal",label="最终质检失败",status="unresolved",actionable=True,audio_available=True,
+                              part_text="测试句子",part_index=0,part_count=1,part_text_verified=True,preview_scope="sentence")]}
     return {}
 class CDP:
     def __init__(self,ws):self.ws=ws;self.seq=0;self.errors=[]
@@ -189,7 +215,8 @@ def exercise():
         for key in ("DATA_DIR","CACHE_DIR","TMP","BACKUPS","EXPORTS"):os.environ["NOVEL_TTS_"+key]=str(work/key.lower())
         os.environ.update(NOVEL_TTS_HOME=str(ROOT/"synthesis"),NOVEL_TTS_PRELOAD="none",NOVEL_TTS_ENGINE="mock",EBOOK_DATA_DIR=str(work/"books"))
         sys.path.insert(0,str(ROOT/"synthesis/src"));from novel_tts.api.app import app
-        state={"case":"idle","flag_overrides":{},"bump":0};calls=[];posted_flags=[];status_queries=[]
+        state={"case":"idle","flag_overrides":{},"bump":0,"flag_phase":"idle"};calls=[];posted_flags=[];status_queries=[]
+        approval_id="approved-"+"b"*64;approval_post=[];regenerate_post=[]
         async def isolated(scope,receive,send):
             path=scope["path"]
             if path.startswith(("/tts/static/","/static/")) or path in ("/tts/batch","/favicon.ico"):
@@ -199,17 +226,45 @@ def exercise():
                 while True:
                     m=await receive();raw+=m.get("body",b"")
                     if not m.get("more_body"):break
-                assert json.loads(raw)=={"token":"a"*64}
-                calls.append(path);state["manual_approved"]=True
+                body=json.loads(raw);assert body=={"token":"a"*64}
+                calls.append(path);approval_post.append(body)
+                if state.pop("approve_conflict_once",False):
+                    state["approval_claimed"]=True
+                    return await JSONResponse({"detail":"候选已经开始自动处理，请稍后刷新"},status_code=409)(scope,receive,send)
+                state["manual_approved"]=True
                 return await JSONResponse({"approved":True,"message":"本句已手工标记合格并持久保存"})(scope,receive,send)
+            if scope["method"]=="POST" and path.endswith("/quality-issues/regenerate"):
+                raw=b""
+                while True:
+                    m=await receive();raw+=m.get("body",b"")
+                    if not m.get("more_body"):break
+                body=json.loads(raw);regenerate_post.append(body)
+                assert body=={"items":[{"id":approval_id,"token":"c"*64}]},body
+                assert state["regenerate_status"] not in ("queued","running")
+                state["regenerate_status"]="queued"
+                return await JSONResponse({"queued_count":1,"message":"已安排在任务尾部"})(scope,receive,send)
+            if scope["method"]=="POST" and state["case"]=="flag_guard" and path.endswith("/batch/job"):
+                state["flag_phase"]="running"
+                await asyncio.sleep(1.5)
+                return await JSONResponse(fixtures("/jobs/active","running")["batch"])(scope,receive,send)
+            if scope["method"]=="POST" and state["case"]=="flag_guard" and path.endswith("/batch/job/stop"):
+                state["flag_phase"]="stopping"
+                await asyncio.sleep(.35)
+                batch=fixtures("/jobs/active","running")["batch"];batch["stop_requested"]=True
+                return await JSONResponse({"batch":batch})(scope,receive,send)
             if scope["method"]=="POST":
-                assert state["case"]=="options" and path.endswith("/system/performance"),(scope["method"],path)
+                assert state["case"] in ("options","flag_guard") and path.endswith("/system/performance"),(scope["method"],path)
                 raw=b""
                 while True:
                     m=await receive();raw+=m.get("body",b"")
                     if not m.get("more_body"):break
                 request=json.loads(raw);posted_flags.append(request)
-                if request["key"]=="duration_sort":
+                if state["case"]=="flag_guard":
+                    if state["flag_phase"]!="idle" or state.get("force_flag_conflict"):
+                        state["flag_phase"]="draining"
+                        return await JSONResponse({"detail":"任务停止收尾中，结束后可修改"},status_code=409)(scope,receive,send)
+                    await asyncio.sleep(.35)
+                if state["case"]=="options" and request["key"]=="duration_sort":
                     return await JSONResponse({"detail":"模拟拒绝"},status_code=400)(scope,receive,send)
                 state["flag_overrides"][request["key"]]=request["value"]
                 flags=sample(options=True)["flags"]
@@ -223,7 +278,7 @@ def exercise():
                     raw_text="这是一句随机抽取的真实合格测试句二。" if second else "这是一句随机抽取的真实合格测试句一。",
                     spoken_units=18,duration_sec=4.5,sec_per_char=.25,same_book=True,exact_config=True,
                     audio_url="/api/v1/reader/batch/quality-references/"+("2" if second else "1")*32+"/audio"))(scope,receive,send)
-            if path.endswith("/quality-issues/soft-test/audio") or "/quality-references/" in path:
+            if any(path.endswith("/quality-issues/"+id+"/audio") for id in ("soft-test","f1","hard-test",approval_id)) or "/quality-references/" in path:
                 # Existing synthetic silent WAV fixture; browser is muted and
                 # this path is reachable only after clicking the audition.
                 import io,wave
@@ -234,9 +289,52 @@ def exercise():
             if path.endswith("/pool/stats/summary") and state["case"]=="legacy":
                 return await JSONResponse({"detail":"Not Found"},status_code=404)(scope,receive,send)
             data=fixtures(path,state["case"])
-            if path.endswith("/quality-issues") and state.get("manual_approved"):
-                data["items"]=[r for r in data["items"] if r["id"]!="soft-test"]
-                data["total"]=2;data["counts"]["slow_pending"]=0
+            if state["case"]=="flag_guard":
+                phase=state["flag_phase"]
+                if path.endswith("/jobs/active"):
+                    if state.get("hold_initial_jobs"):await asyncio.sleep(.8)
+                    if phase in ("running","stopping"):
+                        data=fixtures(path,"running")
+                        if phase=="stopping":data["batch"]["stop_requested"]=True
+                    else:
+                        data=fixtures(path,"options")
+                        if phase=="draining":data["batch"]["status"]="stopped"
+                if path.endswith("/system/performance"):
+                    data=fixtures(path,"flag_guard")
+                    data["editable"]=phase=="idle"
+                    data["editable_reason"]=None if phase=="idle" else "任务停止收尾中，结束后可修改" if phase in ("draining","stopping") else "任务运行中，结束后可修改"
+                    data["flags"].update(state["flag_overrides"])
+                    legacy=state.get("legacy_permission")
+                    if legacy:
+                        data.pop("editable_reason",None)
+                        if legacy=="missing":data.pop("editable",None)
+                        elif legacy=="busy":data["editable"]=True;data["pipeline"]["active"]=True;data["lifecycle"]["active_scopes"]=1
+                    if state.pop("hold_next_perf",False):
+                        state["held_seen"]=True
+                        await asyncio.sleep(1.0)
+            if path.endswith("/quality-issues"):
+                params=parse_qs(scope["query_string"].decode());filter_status=params.get("status",["active_review"])[0];filter_kind=params.get("kind",["all"])[0]
+                candidate=next(r for r in data["items"] if r["id"]=="soft-test")
+                if state.get("unknown_preview"):
+                    unknown=next(r for r in data["items"] if r["id"]=="hard-test")
+                    unknown.update(audio_available=True,part_text_verified=False,part_text=None,part_count=None,preview_scope="unknown",audio_note="诊断音频范围未核实")
+                if state.get("approval_claimed"):
+                    candidate.update(approve_available=False,approve_token=None,approve_reason="已接入自动重试任务，暂不能人工确认")
+                if state.get("manual_approved"):
+                    regen=state.setdefault("regenerate_status","idle")
+                    marked=dict(candidate,id=approval_id,kind="manual_approved",status="manual_approved",label="已标记合格",
+                                resolution="manual_approved",approve_available=False,approve_token=None,approve_reason="已人工确认",
+                                audio_url="/api/v1/reader/batch/quality-issues/"+approval_id+"/audio",
+                                regenerate_available=regen not in ("queued","running"),regenerate_status=regen,
+                                regenerate_token="c"*64 if regen not in ("queued","running") else None,
+                                regenerate_reason={"queued":"已预约到任务尾部","running":"已开始专项生成","failed":"新候选质检失败，保留原已认可音频","succeeded":"新语料已成功替换"}.get(regen,"允许预约"))
+                    data["items"]=[marked]+[r for r in data["items"] if r["id"]!="soft-test"]
+                    data["counts"].update(slow_pending=0,manual_approved=1)
+                if filter_status=="unresolved":data["items"]=[r for r in data["items"] if r["status"] not in ("resolved","manual_approved")]
+                elif filter_status=="manual_approved":data["items"]=[r for r in data["items"] if r["status"]=="manual_approved"]
+                elif filter_status=="resolved":data["items"]=[r for r in data["items"] if r["status"] in ("resolved","manual_approved")]
+                if filter_kind!="all":data["items"]=[r for r in data["items"] if r["kind"]==filter_kind]
+                data["total"]=len(data["items"])
             if path.endswith("/status"):
                 status_queries.append(scope["query_string"].decode())
                 if state["bump"]:data["chapters"][0].update(coverage_chars=1000,coverage_sentences=28,checkpoint_chars=1000)
@@ -260,7 +358,7 @@ def exercise():
         host="http://127.0.0.1:"+str(port)
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         profile=work/"chrome"
-        proc=subprocess.Popen([BROWSER,"--headless=new","--disable-gpu","--disable-background-networking","--no-first-run","--no-default-browser-check","--disable-extensions","--no-proxy-server","--user-data-dir="+str(profile),"--remote-debugging-port=0","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        proc=subprocess.Popen([BROWSER,"--headless=new","--disable-gpu","--disable-background-networking","--no-first-run","--no-default-browser-check","--disable-extensions","--no-proxy-server","--mute-audio","--autoplay-policy=no-user-gesture-required","--user-data-dir="+str(profile),"--remote-debugging-port=0","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         ws=None;ws_context=None;cdp=None
         try:
             until=time.monotonic()+12
@@ -338,7 +436,7 @@ def exercise():
             assert cdp.js("(()=>{let r=document.querySelector('#pipelineRows').rows[1];return r.matches(':hover') && [...r.cells].every(c=>getComputedStyle(c).backgroundColor==='rgb(220, 238, 224)')})()")
             shot("pipeline-desktop.png")
             # Live coverage follows the matching voice/profile and partial durable assets, not only published blocks.
-            assert cdp.js("document.querySelector('[data-chapter-pct=\"0\"]').textContent.includes('14.6%')")
+            cdp.until("document.querySelector('[data-chapter-pct=\"0\"]').textContent.includes('14.6%')")
             assert cdp.js("document.querySelector('[data-chapter-pct=\"1\"]').textContent.includes('100% · 待组装发布')")
             assert cdp.js("document.querySelector('[data-chapter-pct=\"0\"]').textContent.includes('待尾部择优') && document.querySelector('[data-chapter-pct=\"0\"]').title.includes('2 片 / 60 字')")
             assert cdp.js("document.querySelector('[data-chapter-pct=\"2\"]').textContent.includes('100% · 已持久 · 待尾部择优') && !document.querySelector('[data-chapter-pct=\"2\"]').textContent.includes('跳过合成')")
@@ -478,6 +576,10 @@ def exercise():
             assert not any("/quality-issues/" in path and path.endswith("/audio") for path in calls)
             assert cdp.js("document.querySelector('[data-failure-id=hard-test] input').disabled && document.querySelector('[data-failure-id=soft-test] input').disabled && !document.querySelector('[data-failure-id=f1] input').disabled")
             assert cdp.js("document.querySelector('[data-failure-id=soft-test] .qc-kind-badge').textContent==='语速不合格' && document.querySelector('#qcFailurePanel>summary').textContent.includes('质检不合格清单')")
+            assert cdp.js("(()=>{const r=document.querySelector('[data-failure-id=soft-test]');return r.querySelector('.qc-part-text').textContent==='实际问题片段，'&&r.querySelector('.qc-part-label').textContent.includes('片段 1/2')&&!r.querySelector('.qc-original-context').hidden&&r.querySelector('.qc-original-context p').textContent==='实际问题片段，后半句尚未合成。'&&r.querySelector('.qc-record-actions button').textContent==='试听片段 1/2'})()")
+            cdp.js("document.querySelector('[data-failure-id=soft-test] .qc-original-context summary').click()")
+            assert cdp.js("document.querySelector('[data-failure-id=soft-test] .qc-original-context').open")
+            assert cdp.js("document.querySelector('[data-failure-id=hard-test] .qc-part-label').textContent.includes('音频范围未核实') && document.querySelector('[data-failure-id=f1] .qc-original-context').hidden && document.querySelector('[data-failure-id=f1] .qc-record-actions button').textContent==='试听'")
             assert cdp.js("document.querySelector('[data-failure-id=soft-test]').textContent.includes('0.440 秒/字') && document.querySelector('[data-failure-id=soft-test]').textContent.includes('0.400 秒/字') && document.querySelector('[data-failure-id=soft-test]').textContent.includes('10.0%') && document.querySelector('[data-failure-id=hard-test]').textContent.includes('未返回有效PCM')")
             point=cdp.js("(()=>{document.querySelector('#qcPreviewAudio').muted=true;const b=document.querySelector('[data-failure-id=soft-test] .qc-record-actions button');b.scrollIntoView({block:'center'});const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()")
             cdp.call("Input.dispatchMouseEvent",type="mousePressed",x=point["x"],y=point["y"],button="left",clickCount=1)
@@ -488,7 +590,19 @@ def exercise():
                 print("preview debug",cdp.js("(()=>{const a=document.querySelector('#qcPreviewAudio');return {src:a.src,ready:a.readyState,network:a.networkState,error:a.error?.message,paused:a.paused}})()"),[path for path in calls if 'quality-issues' in path])
                 raise
             assert any(path.endswith('/quality-issues/soft-test/audio') for path in calls)
+            assert cdp.js("document.querySelector('#qcPreviewScopeText').textContent.includes('音频仅覆盖片段 1/2') && document.querySelector('#qcPreviewScopeText').textContent.includes('实际片段：实际问题片段，')")
+            cdp.js("document.querySelector('#qcPreviewClose').click();document.querySelector('[data-failure-id=f1] .qc-record-actions button').click()")
+            cdp.until("document.querySelector('#qcPreviewAudio').src.endsWith('/quality-issues/f1/audio') && document.querySelector('#qcPreviewAudio').readyState>=2")
+            assert cdp.js("document.querySelector('#qcPreviewScopeText').textContent.includes('已核实的完整原句')")
             cdp.js("document.querySelector('#qcPreviewClose').click()")
+            state["unknown_preview"]=True;cdp.js("document.querySelector('#qcFailureRefresh').click()")
+            cdp.until("document.querySelector('[data-failure-id=hard-test] .qc-record-actions button').textContent==='试听（范围未知）'")
+            cdp.js("document.querySelector('[data-failure-id=hard-test] .qc-record-actions button').click()")
+            cdp.until("document.querySelector('#qcPreviewAudio').src.endsWith('/quality-issues/hard-test/audio') && document.querySelector('#qcPreviewAudio').readyState>=2")
+            assert cdp.js("document.querySelector('#qcPreviewScopeText').textContent.includes('不能断言为整句')")
+            cdp.js("document.querySelector('#qcPreviewClose').click()");state["unknown_preview"]=False
+            cdp.js("document.querySelector('#qcFailureRefresh').click()")
+            cdp.until("document.querySelector('[data-failure-id=hard-test] .qc-record-actions button').disabled")
             assert cdp.js("document.querySelector('#qcPreviewPanel').hidden && !document.querySelector('#qcPreviewAudio').hasAttribute('src')")
             assert cdp.js("document.querySelector('[data-failure-id=hard-test] .qc-record-actions button:last-child').disabled && !document.querySelector('[data-failure-id=soft-test] .qc-record-actions button:last-child').disabled")
             assert not any('/quality-references/' in path for path in calls)
@@ -500,9 +614,66 @@ def exercise():
             cdp.js("(()=>{const a=document.querySelector('#qcReferenceAudio');a.muted=true;a.play().catch(()=>{});return true})()")
             cdp.until("document.querySelector('#qcReferenceAudio').readyState>=2")
             assert any('/quality-references/' in path and path.endswith('/audio') for path in calls)
-            cdp.js("window.confirm=()=>true;document.querySelector('[data-failure-id=soft-test] .qc-record-actions button:last-child').click()")
-            cdp.until("document.querySelector('#qcFailureResult').textContent.includes('手工标记合格') && !document.querySelector('[data-failure-id=soft-test]')")
-            assert any(path.endswith('/quality-issues/soft-test/approve') for path in calls)
+            # The key regression: a persisted candidate can be confirmed while another GPU batch is running.
+            nav("running");cdp.until("document.querySelector('#percent').textContent==='62.4%'")
+            cdp.js("document.querySelector('#qcFailurePanel').open=true")
+            cdp.until("document.querySelectorAll('#qcFailureRows .qc-record').length===3")
+            soft="[data-failure-id=soft-test]"
+            marked="[data-failure-id='"+approval_id+"']"
+            def row(selector):
+                return "document.querySelector("+json.dumps(selector)+")"
+            soft_row,mark_row=row(soft),row(marked)
+            assert cdp.js("document.querySelector('#qcFailureStatus').value==='active_review'")
+            assert cdp.js(soft_row+".querySelector('input').disabled && !"+soft_row+".querySelector('button:last-child').disabled")
+            assert cdp.js("document.querySelector('[data-failure-id=hard-test] button:last-child').disabled && document.querySelector('[data-failure-id=hard-test] .qc-row-state').textContent.includes('没有可人工认可')")
+            assert cdp.js("document.querySelector('#qcFailureActionInfo').textContent.includes('任务运行中')")
+            # Cancel is local-only; no request. A server-side CAS rejection is shown, not converted into an approval.
+            cdp.js("window.confirm=()=>false;"+soft_row+".querySelector('button:last-child').click()")
+            assert not approval_post
+            state["approve_conflict_once"]=True
+            cdp.js("window.confirm=()=>true;"+soft_row+".querySelector('button:last-child').click()")
+            cdp.until("document.querySelector('#qcFailureResult').textContent.includes('标记未完成') && "+soft_row+".querySelector('button:last-child').disabled")
+            assert len(approval_post)==1 and not state.get("manual_approved")
+            assert cdp.js(soft_row+".querySelector('.qc-row-state').textContent.includes('已接入自动重试')")
+            state["approval_claimed"]=False
+            cdp.js("document.querySelector('#qcFailureRefresh').click()")
+            cdp.until("!"+soft_row+".querySelector('button:last-child').disabled")
+            cdp.js(soft_row+".querySelector('button:last-child').click()")
+            cdp.until("document.querySelector('#qcFailureResult').textContent.includes('手工标记合格') && !!"+mark_row+" && !"+soft_row)
+            assert len(approval_post)==2
+            assert cdp.js(mark_row+".querySelector('button:last-child').textContent==='已标记合格'&&"+mark_row+".querySelector('button:last-child').disabled&&!"+mark_row+".querySelector('input').disabled")
+            assert cdp.js(mark_row+".querySelector('.qc-kind-badge').textContent==='已标记合格'&&document.querySelector('#qcFailureInfo').textContent.includes('人工认可 1')")
+            # Original approved audio remains a separate on-demand stream; no implicit audio request when approval history appears.
+            assert not any(path.endswith('/quality-issues/'+approval_id+'/audio') for path in calls)
+            point=cdp.js("(()=>{document.querySelector('#qcPreviewAudio').muted=true;const b="+mark_row+".querySelector('.qc-record-actions button');b.scrollIntoView({block:'center'});const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()")
+            cdp.call("Input.dispatchMouseEvent",type="mousePressed",x=point["x"],y=point["y"],button="left",clickCount=1)
+            cdp.call("Input.dispatchMouseEvent",type="mouseReleased",x=point["x"],y=point["y"],button="left",clickCount=1)
+            cdp.until("document.querySelector('#qcPreviewAudio').src.endsWith('/quality-issues/"+approval_id+"/audio')")
+            cdp.until("document.querySelector('#qcPreviewAudio').readyState>=2")
+            cdp.js("document.querySelector('#qcPreviewClose').click()")
+            assert any(path.endswith('/quality-issues/'+approval_id+'/audio') for path in calls)
+            # Explicit history filter and return preserve server-side classification.
+            cdp.js("(()=>{const el=document.querySelector('#qcFailureStatus');el.value='unresolved';el.dispatchEvent(new Event('change'))})()")
+            cdp.until("!"+mark_row)
+            cdp.js("(()=>{const el=document.querySelector('#qcFailureStatus');el.value='active_review';el.dispatchEvent(new Event('change'))})()")
+            cdp.until("!!"+mark_row)
+            # Selection is independent of old failure retry/delete, even when normal failed records are mixed in.
+            cdp.js(mark_row+".querySelector('input').click();document.querySelector('[data-failure-id=f1] input').click()")
+            assert cdp.js("document.querySelector('#qcFailureRegenerate').disabled&&document.querySelector('#qcFailureRetry').disabled&&document.querySelector('#qcFailureDelete').disabled")
+            cdp.js("document.querySelector('[data-failure-id=f1] input').click()")
+            assert cdp.js("!document.querySelector('#qcFailureRegenerate').disabled&&document.querySelector('#qcFailureRetry').disabled&&document.querySelector('#qcFailureDelete').disabled")
+            cdp.js("window.confirm=()=>false;document.querySelector('#qcFailureRegenerate').click()")
+            assert not regenerate_post
+            cdp.js("window.confirm=()=>true;document.querySelector('#qcFailureRegenerate').click()")
+            cdp.until("document.querySelector('#qcFailureResult').textContent.includes('已预约 1 / 1 条') && "+mark_row+".querySelector('.qc-row-state').textContent.includes('已预约')")
+            assert len(regenerate_post)==1 and cdp.js(mark_row+".querySelector('input').disabled && "+mark_row+".querySelector('button:last-child').disabled && document.querySelector('#qcFailureRegenerate').disabled")
+            assert cdp.js("document.querySelector('#qcFailureScope').value==='all' && document.querySelector('#qcFailureStatus').value==='manual_approved'")
+            for status,expected in (("running","正在重新生成"),("failed","重新生成未通过"),("succeeded","已重新生成成功")):
+                state["regenerate_status"]=status
+                cdp.js("document.querySelector('#qcFailureRefresh').click()")
+                cdp.until(mark_row+".querySelector('.qc-row-state').textContent.includes("+json.dumps(expected)+")")
+                assert cdp.js(mark_row+".querySelector('input').disabled")== (status=="running")
+            assert len(regenerate_post)==1
             viewport(1280,960);nav("options")
             cdp.until("document.querySelector('[data-perf=continuous]').dataset.known==='true' && !document.querySelector('[data-perf=continuous]').disabled")
             cdp.js("document.querySelector('#tab-flags').click();document.querySelector('#pane-flags').scrollIntoView({block:'start'});")
@@ -522,7 +693,31 @@ def exercise():
             cdp.call("Input.dispatchKeyEvent",type="keyDown",key="Enter",code="Enter",windowsVirtualKeyCode=13,nativeVirtualKeyCode=13);cdp.call("Input.dispatchKeyEvent",type="keyUp",key="Enter")
             cdp.until("document.activeElement.id==='optInfoClose'")
             cdp.call("Input.dispatchKeyEvent",type="keyDown",key="Escape");cdp.call("Input.dispatchKeyEvent",type="keyUp",key="Escape")
-            assert cdp.js("document.querySelector('#optInfoPopover').hidden && document.activeElement.dataset.optHelp==='continuous'")
+            cdp.js("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))")
+            assert cdp.js("document.querySelector('#optInfoPopover').hidden && document.activeElement.dataset.optHelp==='continuous'"),cdp.js("(()=>({hidden:document.querySelector('#optInfoPopover').hidden,active:document.activeElement.outerHTML.slice(0,220),help:document.querySelector('[data-opt-help=continuous]').getBoundingClientRect().toJSON(),pane:document.querySelector('#pane-flags').getBoundingClientRect().toJSON(),hover:document.querySelector('[data-opt-help=continuous]').matches(':hover')}))()")
+            # ESC must stay dismissed with the pointer still over the question mark.
+            # A genuine re-hover works; scrolling the independent pane past the
+            # anchor closes the floating explanation instead of orphaning it.
+            hover=cdp.js("(()=>{const r=document.querySelector('[data-opt-help=continuous]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()")
+            cdp.call("Input.dispatchMouseEvent",type="mouseMoved",x=3,y=3)
+            cdp.call("Input.dispatchMouseEvent",type="mouseMoved",x=hover["x"],y=hover["y"])
+            cdp.until("!document.querySelector('#optInfoPopover').hidden")
+            # At the shorter viewport the eighth optimization row can really
+            # leave the pane when scrolling back to its top. Pin the explanation
+            # and move the mouse off it to avoid a competing hover.
+            viewport(1280,540)
+            cdp.until("document.querySelector('#pane-flags').clientHeight<=221")
+            cdp.js("document.querySelector('#pane-flags').scrollTop=0;document.querySelector('[data-opt-help=continuous]').scrollIntoView({block:'center'})")
+            cdp.js("document.querySelector('[data-opt-help=continuous]').click()")
+            cdp.until("!document.querySelector('#optInfoPopover').hidden")
+            cdp.call("Input.dispatchMouseEvent",type="mouseMoved",x=3,y=3)
+            cdp.js("document.querySelector('#pane-flags').scrollTop=0")
+            cdp.js("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))")
+            clip=cdp.js("(()=>{const p=document.querySelector('#pane-flags'),a=document.querySelector('[data-opt-help=continuous]');return {scroll:p.scrollTop,scrollHeight:p.scrollHeight,client:p.clientHeight,anchorTop:a.getBoundingClientRect().top,paneBottom:p.getBoundingClientRect().bottom,hidden:document.querySelector('#optInfoPopover').hidden}})()")
+            assert clip["anchorTop"]>=clip["paneBottom"],clip
+            cdp.until("document.querySelector('#optInfoPopover').hidden")
+            viewport(1280,960)
+            cdp.js("document.querySelector('#pane-flags').scrollTop=0")
             cdp.js("document.querySelector('[data-perf=continuous]').click()")
             cdp.until("document.querySelector('[data-opt-row=continuous] [data-opt-state]').textContent.includes('开启时预期节省') && !document.querySelector('[data-perf=continuous]').disabled")
             assert posted_flags[-1]=={"key":"continuous","value":False},posted_flags
@@ -540,10 +735,60 @@ def exercise():
             shot("optimization-help-mobile.png")
             cdp.js("document.querySelector('#optInfoClose').click()")
             assert cdp.js("document.querySelector('#optInfoPopover').hidden")
+            # Production permissions are authoritative and the page interlock
+            # must lock before the start/stop POST returns, including a stale GET race.
+            state.update(flag_phase="idle",flag_overrides={},hold_initial_jobs=True)
+            viewport(1280,960);nav("flag_guard")
+            cdp.js("document.querySelector('#tab-flags').click()")
+            assert cdp.js("[...document.querySelectorAll('[data-perf]')].every(x=>x.disabled)")
+            state["hold_initial_jobs"]=False
+            cdp.until("document.querySelector('#flagAccess').dataset.state==='editable' && !document.querySelector('[data-perf=continuous]').disabled && !document.querySelector('#startBtn').disabled")
+            baseline_posts=len(posted_flags)
+            cdp.js("document.querySelector('[data-perf=continuous]').click();document.querySelector('[data-perf=duration_sort]').click()")
+            assert cdp.js("[...document.querySelectorAll('[data-perf]')].every(x=>x.disabled) && document.querySelector('#startBtn').disabled")
+            cdp.until("document.querySelector('#flagAccess').dataset.state==='editable' && !document.querySelector('[data-perf=continuous]').disabled")
+            assert len(posted_flags)==baseline_posts+1 and not posted_flags[-1]["value"]
+            # Race: an external job has begun but its status has not reached this page.
+            state["force_flag_conflict"]=True
+            current_before=cdp.js("document.querySelector('[data-perf=duration_sort]').checked")
+            cdp.js("document.querySelector('[data-perf=duration_sort]').click()")
+            cdp.until("document.querySelector('#flagAccessText').textContent.includes('停止收尾') && [...document.querySelectorAll('[data-perf]')].every(x=>x.disabled)")
+            assert cdp.js("document.querySelector('[data-perf=duration_sort]').checked")==current_before
+            assert cdp.js("!document.querySelector('#perfBody').hidden && document.querySelector('#flagNote').textContent.includes('未修改')")
+            state["force_flag_conflict"]=False;state["flag_phase"]="idle"
+            cdp.until("document.querySelector('#flagAccess').dataset.state==='editable'")
+            # Hold a real in-flight pre-start GET showing editable=true.
+            state["hold_next_perf"]=True;state["held_seen"]=False
+            deadline=time.monotonic()+8
+            while not state["held_seen"] and time.monotonic()<deadline:time.sleep(.02)
+            assert state["held_seen"]
+            cdp.js("document.querySelector('#startBtn').click()")
+            assert cdp.js("document.querySelector('#flagAccessText').textContent.includes('创建合成') && [...document.querySelectorAll('[data-perf]')].every(x=>x.disabled)")
+            time.sleep(1.1)
+            assert cdp.js("[...document.querySelectorAll('[data-perf]')].every(x=>x.disabled)")
+            cdp.until("document.querySelector('#flagAccessText').textContent.includes('任务运行中') && !document.querySelector('#stopBtn').disabled")
+            n=len(posted_flags);cdp.js("(()=>{const x=document.querySelector('[data-perf=duration_sort]');x.click();x.checked=true;x.dispatchEvent(new Event('change',{bubbles:true}))})()")
+            assert len(posted_flags)==n and cdp.js("!document.querySelector('[data-perf=duration_sort]').checked")
+            cdp.js("document.querySelector('[data-opt-help=continuous]').scrollIntoView({block:'center'});document.querySelector('[data-opt-help=continuous]').click()")
+            cdp.until("!document.querySelector('#optInfoPopover').hidden")
+            cdp.js("document.querySelector('#optInfoClose').click();document.querySelector('#stopBtn').click()")
+            assert cdp.js("document.querySelector('#flagAccessText').textContent.includes('停止收尾') && [...document.querySelectorAll('[data-perf]')].every(x=>x.disabled)")
+            time.sleep(.5);state["flag_phase"]="draining"
+            cdp.until("document.querySelector('#flagAccessText').textContent.includes('停止收尾') && document.querySelector('#stopBtn').disabled")
+            assert cdp.js("[...document.querySelectorAll('[data-perf]')].every(x=>x.disabled)")
+            state["flag_phase"]="idle"
+            cdp.until("document.querySelector('#flagAccess').dataset.state==='editable' && !document.querySelector('[data-perf=continuous]').disabled")
+            state["legacy_permission"]="missing"
+            cdp.until("document.querySelector('#flagAccess').dataset.state==='checking' && [...document.querySelectorAll('[data-perf]')].every(x=>x.disabled)")
+            state["legacy_permission"]="allowed"
+            cdp.until("document.querySelector('#flagAccess').dataset.state==='editable'")
+            state["legacy_permission"]="busy"
+            cdp.until("document.querySelector('#flagAccessText').textContent.includes('旧版服务仍报告活跃任务') && [...document.querySelectorAll('[data-perf]')].every(x=>x.disabled)")
+            state["legacy_permission"]=None
             assert "/api/v1/reader/pool/stats" not in calls,calls
             assert "/api/v1/reader/pool/stats/summary" in calls
             assert not cdp.errors,cdp.errors
-            print("PASS: real /tts/batch; idle, running, terminal QC, legacy schema, incomplete wait window; RAM limits, standalone async QC/worker waits, lightweight pool summary, exclusive engine phases/decoder detail, engine/CPU handoff event window, batch calls/items/averages, optimization A/B ledger, toggle recovery and popovers, six tabs, keyboard, row hover + title, zebra, align and responsive scroll; no production requests")
+            print("PASS: real /tts/batch; idle, running, terminal QC, active manual approval/CAS denial/history/tail queue/preview, legacy schema, incomplete wait window; RAM limits, standalone async QC/worker waits, lightweight pool summary, exclusive engine phases/decoder detail, engine/CPU handoff event window, batch calls/items/averages, optimization A/B ledger, toggle recovery and popovers, six tabs, keyboard, row hover + title, zebra, align and responsive scroll; no production requests")
         finally:
             if ws:
                 try:ws.send(json.dumps({"id":98765,"method":"Browser.close"}))

@@ -617,6 +617,21 @@ def _resync_chapters_from_source(
 
 
 @_serialize_book_registration
+def _validate_canonical_snapshot_header(meta: dict) -> None:
+    """Validate the pinned identity contract without reading/hashing正文."""
+    digest = str(meta.get("md5") or "")
+    pinned_id = str(meta.get("content_id") or meta.get("id") or "")
+    contract = meta.get("book_id_contract")
+    # Old snapshots retain their own recorded rule versions, not today's defaults.
+    if not identity.is_md5(digest) or pinned_id != meta.get("id"):
+        raise ValueError("规范正文快照内容ID不一致")
+    if isinstance(contract, dict):
+        if pinned_id != identity.book_id_from_md5(digest, **contract):
+            raise ValueError("规范正文快照分句签名不一致")
+    elif pinned_id != "bk_"+digest:
+        raise ValueError("旧规范正文快照缺少分句签名")
+
+
 def _ensure_identity(book_id: str, meta: dict | None = None) -> dict:
     """旧数据第一次被读时补算 md5（只写一次 book.json）。"""
     meta = meta if meta is not None else _read_book(book_id)
@@ -636,19 +651,7 @@ def _ensure_identity(book_id: str, meta: dict | None = None) -> dict:
     # version upgrade used to purge affected chapters). A new canonical
     # source revision arrives through import_canonical_text instead.
     if meta.get("canonical_ref"):
-        digest = str(meta.get("md5") or "")
-        pinned_id = str(meta.get("content_id") or meta.get("id") or "")
-        contract = meta.get("book_id_contract")
-        # Old canonical snapshots remain readable with their original content
-        # id. A v2 contract is validated with its own recorded rule versions,
-        # not today's splitter defaults.
-        if not identity.is_md5(digest) or pinned_id != meta.get("id"):
-            raise ValueError("规范正文快照内容ID不一致")
-        if isinstance(contract, dict):
-            if pinned_id != identity.book_id_from_md5(digest, **contract):
-                raise ValueError("规范正文快照分句签名不一致")
-        elif pinned_id != "bk_"+digest:
-            raise ValueError("旧规范正文快照缺少分句签名")
+        _validate_canonical_snapshot_header(meta)
         return meta
     need_source = source_path is not None and not (meta.get("file_md5") and meta.get("text_md5"))
     if complete and not need_source:
@@ -1342,15 +1345,26 @@ _JOB_FILE = "job.json"
 
 def try_acquire_generation_slot() -> bool:
     """给存储压缩等后台维护任务用：和预生成共用同一把锁，避免同时写块文件。"""
-    return _GEN_LOCK.acquire(blocking=False)
+    with _gpu_lifecycle.configuration_guard():
+        acquired = _GEN_LOCK.acquire(blocking=False)
+        if acquired:
+            from . import batch_shutdown
+            batch_shutdown.plan.new_work()
+        return acquired
+
+
+def generation_slot_reserved() -> bool:
+    """The actual reservation spans preparation, generation and writer drain."""
+    return _GEN_LOCK.locked()
 
 
 def release_generation_slot() -> None:
-    if _GEN_LOCK.locked():
-        try:
-            _GEN_LOCK.release()
-        except RuntimeError:
-            pass
+    with _gpu_lifecycle.configuration_guard():
+        if _GEN_LOCK.locked():
+            try:
+                _GEN_LOCK.release()
+            except RuntimeError:
+                pass
 
 
 def generation_busy() -> bool:
@@ -1648,6 +1662,8 @@ def stop_job(book_id: str, variant: str | None = None) -> dict | None:
                 variant = resolve_variant(book_id)
             return _load_job_file(book_id, variant) if variant else None
         _stop_event(job).set()
+        from . import batch_shutdown
+        batch_shutdown.plan.cancel_book_stop(book_id)
         job["stop_requested"] = True
         job["message"] = "已请求停止；等待当前 GPU 调用返回，不再启动下一批。"
         job["updated_at"] = now_iso()
@@ -2067,7 +2083,7 @@ def start_job(
             out["already_running"] = True
             return out
 
-        acquired = _GEN_LOCK.acquire(blocking=False)
+        acquired = try_acquire_generation_slot()
         if not acquired:
             with _JOBS_LOCK:
                 other = next(
@@ -2125,6 +2141,7 @@ _BATCH_LOCK = threading.RLock()
 _BATCH: dict[str, Any] | None = None
 _BATCH_LOADED = False
 _BATCH_STOP: threading.Event | None = None
+_LAST_BATCH_ID_MS = 0
 _BATCH_FILE = "batch_job.json"
 _BATCH_SAVED_KEYS = (
     "id",
@@ -2156,6 +2173,20 @@ _BATCH_SAVED_KEYS = (
     "finished_at",
     "elapsed_sec",
 )
+
+
+def _new_batch_id() -> str:
+    """Called under _BATCH_LOCK. Preserve the historic numeric public ID.
+
+    Even same-millisecond starts or clock rollback cannot re-use the current
+    or any previously issued in-process ID. The actual shutdown plan also
+    matches the in-memory batch object and its timer epoch.
+    """
+    global _LAST_BATCH_ID_MS
+    prior = re.fullmatch(r"batch-(\d+)", str((_BATCH or {}).get("id") or ""))
+    prior_ms = int(prior.group(1)) if prior else 0
+    _LAST_BATCH_ID_MS = max(int(time.time()*1000),prior_ms+1,_LAST_BATCH_ID_MS+1)
+    return f"batch-{_LAST_BATCH_ID_MS}"
 
 
 def _batch_file() -> Path:
@@ -2809,6 +2840,8 @@ def _run_batch(
                         if not any("retry_selection" in c for c in contexts) else None)
         pending_by_config = {}
         if shared_retry is not None:
+            from . import review_coord
+            review_coord.set_active(shared_retry)
             shared_retry.select({(str(c["partial_dir"]),(ch,k))
                                  for c in contexts for ch,k in c["tasks"]})
         for key in order:
@@ -2848,6 +2881,11 @@ def _run_batch(
                     str(job0.get("engine") or "") or None,output_profile,
                     batch=batch,extra_stop_event=stop_event,on_context_done=_on_context_done,
                     shared_retry=shared_retry,phase_limit="retry",deferred_tasks=pending)
+        # Explicit user-selected replacements are a separate end-of-task
+        # queue. Normal inference/automatic retries and all writers finished.
+        if not stop_event.is_set():
+            from . import quality_regen
+            quality_regen.run_pending(sys.modules[__name__],stop_event.is_set)
         # 停止/异常时还没轮到或没跑完的配置组，统一标记为 stopped。
         for ctx in contexts:
             job = ctx["job"]
@@ -2907,7 +2945,11 @@ def _run_batch(
                 _save_job(ctx["book_id"], ctx["variant"], job)
             _sync_item(ctx, "error")
     finally:
-        if "shared_retry" in locals() and shared_retry is not None:shared_retry.close_audio_capture()
+        if "shared_retry" in locals() and shared_retry is not None:
+            from . import review_coord
+            review_coord.clear_active(shared_retry)
+            review_coord.sync(shared_retry)
+            shared_retry.close_audio_capture()
         performance.finish_pipeline()
         with _BATCH_LOCK:
             for ctx in contexts:
@@ -2942,6 +2984,130 @@ def _run_batch(
             if _BATCH_STOP is stop_event:
                 _BATCH_STOP = None
         release_generation_slot()
+        if not stop_event.is_set() and status!="error":
+            from . import quality_regen
+            quality_regen.launch_if_queued(sys.modules[__name__])
+
+
+def _shutdown_batch_eligibility(batch):
+    """Called under _BATCH_LOCK then _JOBS_LOCK; never arm from disk history."""
+    if (batch is None or batch.get("status") != "running" or _BATCH_STOP is None
+            or _BATCH_STOP.is_set() or batch.get("stop_requested") or not generation_slot_reserved()):
+        return False, "当前没有可启用关机的运行中批量任务，或任务正在停止。"
+    # Per-book stop can be requested independently of the batch stop event.
+    # Keep the job lock through configure(), not just this eligibility read.
+    for item in batch.get("items") or []:
+        job = _JOBS.get(str(item.get("book_id") or "")) or {}
+        event = job.get("stop_event")
+        if (job.get("stop_requested") or (event is not None and event.is_set())
+                or job.get("status") in {"stopped","error","completed_with_failures"}):
+            return False, "批量任务中已有书籍停止或未成功，不能启用完成后关机。"
+    return True, None
+
+
+def batch_shutdown_state() -> dict:
+    from . import batch_shutdown
+
+    with _BATCH_LOCK, _JOBS_LOCK:
+        batch = _BATCH
+        allowed, reason = _shutdown_batch_eligibility(batch)
+        return batch_shutdown.plan.view(batch,allowed,reason)
+
+
+def configure_batch_shutdown(task_id: str, armed: bool) -> dict:
+    from . import batch_shutdown
+
+    with _BATCH_LOCK, _JOBS_LOCK:
+        batch = _BATCH
+        allowed, reason = _shutdown_batch_eligibility(batch)
+        return batch_shutdown.plan.configure(batch,task_id,armed,allowed,reason)
+
+
+def _shutdown_final_reason(batch, stop_event, contexts):
+    """Return a reason to fail closed, or None for durable natural success."""
+    if _BATCH is not batch:
+        return "已启动其他批量任务，取消原关机计划。"
+    if stop_event.is_set() or batch.get("stop_requested") or batch.get("status")=="stopped":
+        return "合成任务已停止，取消完成后关机。"
+    if batch.get("status")=="completed_with_failures":
+        return "合成任务仍有最终质检未合格或缺失语料，已取消关机计划。"
+    if (batch.get("status")!="done" or batch.get("shared_error")
+            or int(batch.get("retry_pending") or 0) or int(batch.get("retry_soft_pending") or 0)
+            or not batch.get("finished_at") or not contexts):
+        return "合成任务未自然成功完成或仍有未处理结果，已取消关机计划。"
+    items=batch.get("items") or []
+    if not items or any(item.get("status")!="done" for item in items):
+        return "选中书籍尚未全部成功完成，已取消关机计划。"
+    # Existing save helpers swallow OSError. Read back this exact terminal
+    # task and each exact child job; never shut down based only on RAM progress.
+    saved=json.loads(_batch_file().read_text(encoding="utf8"))
+    if (saved.get("id")!=batch.get("id") or saved.get("status")!="done"
+            or saved.get("finished_at")!=batch.get("finished_at")):
+        return "未确认批量任务最终记录已持久化，已取消关机计划。"
+    for ctx in contexts:
+        job=ctx["job"]
+        persisted=_load_job_file(ctx["book_id"],ctx["variant"])
+        if (job.get("status")!="done" or job.get("stop_requested") or int(job.get("failure_count") or 0)
+                or int(job.get("done") or 0)<int(job.get("total") or 0)
+                or not persisted or not job.get("task_id") or persisted.get("task_id")!=job.get("task_id")
+                or persisted.get("status")!="done"
+                or int(persisted.get("done") or 0)<int(persisted.get("total") or 0)):
+            return "未确认全部子任务成功结束并保存，已取消关机计划。"
+    return None
+
+
+def _shutdown_tail_reason(batch):
+    # Only performed when the user armed the plan, after all work has returned.
+    # No BLOBs, no mutation: a queued/unpublished or newly failed manual tail
+    # must not be overlooked just because all normal books say done.
+    from contextlib import closing
+    import sqlite3
+
+    path=pool_corpus.root()/"pool.sqlite3"
+    if not path.is_file():
+        return "无法确认共享语料池存储，已取消关机计划。"
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=.5)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quality_regenerations'").fetchone():
+            return None
+        if db.execute("SELECT 1 FROM quality_regenerations WHERE state IN ('queued','running','prepared') LIMIT 1").fetchone():
+            return "仍有待处理或未发布的人工定向再生，已取消关机计划。"
+        if not batch.get("started_at"):
+            return "无法确认尾部任务范围，已取消关机计划。"
+        if db.execute("SELECT 1 FROM quality_regenerations WHERE state='failed' AND updated_at>=? LIMIT 1",
+                      (batch["started_at"],)).fetchone():
+            return "本次任务期间有人工定向再生失败，已取消关机计划。"
+    return None
+
+
+def _run_batch_worker(batch, stop_event, contexts, voice, speed, engine_name, output_profile):
+    """Observe the real worker AFTER its outer GPU lifecycle scope exits."""
+    from . import batch_shutdown
+
+    try:
+        _run_batch(batch,stop_event,contexts,voice,speed,engine_name,output_profile)
+    except BaseException:
+        batch_shutdown.plan.cancel_batch(batch,"批量任务异常退出，已取消关机计划。")
+        raise
+    if not batch_shutdown.plan.is_armed(batch):
+        return
+    try:
+        with _BATCH_LOCK:
+            reason=_shutdown_final_reason(batch,stop_event,contexts)
+            if reason:
+                batch_shutdown.plan.cancel_batch(batch,reason)
+                return
+            with _gpu_lifecycle.configuration_guard() as active_scopes:
+                if active_scopes or generation_slot_reserved():
+                    batch_shutdown.plan.cancel_batch(batch,"仍有任务运行或收尾，取消关机计划。")
+                    return
+                reason=_shutdown_tail_reason(batch)
+                if reason:
+                    batch_shutdown.plan.cancel_batch(batch,reason)
+                    return
+                batch_shutdown.plan.start_countdown(batch)
+    except Exception:
+        logger.exception("无法确认批量任务安全关机条件")
+        batch_shutdown.plan.cancel_batch(batch,"无法确认终态或写入是否完成，已取消关机计划。")
 
 
 def start_batch_job(
@@ -3008,7 +3174,7 @@ def start_batch_job(
             planned.append(
                 _batch_plan_item(book_id, chapters_raw, variant, bool(overwrite))
             )
-        if not _GEN_LOCK.acquire(blocking=False):
+        if not try_acquire_generation_slot():
             raise RuntimeError("另一个预生成任务正在运行（未知），先停止它再开始")
         prepared_contexts: list[dict] = []
         try:
@@ -3044,7 +3210,7 @@ def start_batch_job(
                 prepared_contexts.append(context)
                 items.append(plan_item)
             batch: dict[str, Any] = {
-                "id": f"batch-{int(time.time() * 1000)}",
+                "id": _new_batch_id(),
                 "status": "running",
                 "voice_id": voice.voice_id,
                 "voice_name": voice.name,
@@ -3082,8 +3248,10 @@ def start_batch_job(
             _save_batch(batch)
             event = threading.Event()
             _BATCH_STOP = event
+            from . import batch_shutdown
+            batch_shutdown.plan.begin_batch(batch)
             thread = threading.Thread(
-                target=_run_batch,
+                target=_run_batch_worker,
                 args=(
                     batch,
                     event,
@@ -3099,6 +3267,9 @@ def start_batch_job(
             thread.start()
             return _public_batch(batch)
         except Exception:
+            if "batch" in locals():
+                from . import batch_shutdown
+                batch_shutdown.plan.cancel_batch(batch,"批量任务启动失败，已取消关机计划。")
             for context in prepared_contexts:
                 job = context["job"]
                 if str(job.get("status") or "") == "running":
@@ -3121,6 +3292,8 @@ def stop_batch_job() -> dict | None:
         batch = _batch_record()
         if batch is None:
             return None
+        from . import batch_shutdown
+        batch_shutdown.plan.cancel_batch(batch,"已请求停止合成，取消完成后关机。")
         if batch.get("status") != "running":
             return _public_batch(batch)
         event = _BATCH_STOP
@@ -4054,6 +4227,8 @@ def _run_contexts(
         def retry_status(phase=None,persist=True):
             if deferred is None:
                 return
+            from . import review_coord
+            review_coord.sync(deferred)
             with _BATCH_LOCK:
                 batch["retry_phase"] = phase or retry_phase
                 batch["retry_pending"] = deferred.pending()
@@ -6198,6 +6373,45 @@ def chapter_sentence_md5s(
     if not selected:
         raise FileNotFoundError("这本书还没有任何音色版本的朗读数据")
     return list(_chapter_sentence_index(book_id, meta, selected, chapter).values())
+
+
+def chapter_catalog(book_id: str) -> dict | None:
+    """Pinned text directory only, independent of all voice/corpus state.
+
+    The existing book.json registration is the immutable TTS sentence layout
+    derived from canonical SQL (or an old compatible registered book).
+    A cold read parses that one snapshot; no sentence iteration, re-splitting,
+    legacy identity migration, manifest/checkpoint or audio inspection.
+    """
+    book_id = validate_id(book_id)
+    meta = _read_book(book_id)
+    if meta is None:
+        return None
+    if meta.get("canonical_ref"):
+        _validate_canonical_snapshot_header(meta)
+    chapters = meta.get("chapters") or {}
+    rows = []
+    for raw_index in sorted(chapters, key=int):
+        item = chapters[raw_index]
+        try:
+            index = int(item.get("index", raw_index))
+        except (TypeError, ValueError):
+            continue
+        # Keep these fields identical to _chapter_status. len(list) is O(1),
+        # and chars/md5 are stored metadata, not recomputed from every sentence.
+        rows.append({"index": index, "title": item.get("title", ""),
+                     "chars": int(item.get("chars", 0)),
+                     "sentences": len(item.get("sentences") or []),
+                     "md5": item.get("md5", "")})
+    return {
+        "book_id": book_id, "tts_book_id": _md5_book_id(meta),
+        "name": meta.get("name", ""), "book_md5": meta.get("md5", ""),
+        "md5": meta.get("md5", ""), "work_id": _work_id(meta),
+        "canonical_ref": meta.get("canonical_ref"),
+        "canonical_revision": meta.get("canonical_revision"),
+        "total": int(meta.get("total") or len(rows)), "total_chapters": len(rows),
+        "chapters": rows, "directory_only": True,
+    }
 
 
 def status(book_id: str, variant: str | None = None, *, include_checkpoints: bool=False,

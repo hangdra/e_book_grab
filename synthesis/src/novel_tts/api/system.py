@@ -24,19 +24,48 @@ def _local(request: Request):
     return bool(request.client and request.client.host in hosts and (not forwarded or forwarded in hosts))
 
 
-@router.post("/api/v1/system/performance")
-def set_performance(request: Request, body: dict):
+def _performance_local(request: Request) -> bool:
     from urllib.parse import urlsplit
-    from ..engines.performance import configure, snapshot
 
     origin = request.headers.get("origin")
-    if not _local(request) or (origin and urlsplit(origin).hostname not in {"127.0.0.1", "::1", "localhost"}):
-        raise HTTPException(403, "仅允许本机调整合成开关")
     try:
-        configure(body.get("key"), body.get("value"))
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return snapshot()["flags"]
+        return _local(request) and (not origin or urlsplit(origin).hostname in {"127.0.0.1", "::1", "localhost"})
+    except ValueError:
+        return False
+
+
+def _performance_lock_reason(active_scopes: int) -> str | None:
+    from ..services import library
+
+    # Called inside lifecycle.configuration_guard; do not acquire reader job
+    # locks here (a start request holds those locks while reserving its slot).
+    if library.generation_slot_reserved():
+        return "合成任务或语料维护正在运行/收尾，等待完全结束后可调整优化开关。"
+    if active_scopes:
+        return "当前有朗读、预览、预热或引擎任务正在运行/收尾，等待完全结束后可调整优化开关。"
+    return None
+
+
+@router.post("/api/v1/system/performance")
+def set_performance(request: Request, body: dict):
+    from ..engines import lifecycle
+    from ..engines.performance import FLAGS, configure, enabled
+
+    if not _performance_local(request):
+        raise HTTPException(403, "仅允许本机调整合成开关")
+    key, value = body.get("key"), body.get("value")
+    if key not in FLAGS or type(value) is not bool:
+        raise HTTPException(400, "无效开关")
+    # Reader reservations and engine task entry use this same guard. The
+    # busy check and mutation are atomic with both, not a UI/GET precheck.
+    with lifecycle.configuration_guard() as active_scopes:
+        if enabled(key) != value:
+            reason = _performance_lock_reason(active_scopes)
+            if reason:
+                raise HTTPException(409, reason)
+            configure(key, value)
+        # Idempotent submissions do not reset metrics, even during a task.
+        return {flag: enabled(flag) for flag in FLAGS}
 
 
 @router.get("/api/v1/system/performance")
@@ -57,7 +86,13 @@ def performance(request: Request):
     if torch is not None and torch.cuda.is_initialized():
         process_vram = {"torch_allocated_mb": torch.cuda.memory_allocated() // 1024**2,
                         "torch_reserved_mb": torch.cuda.memory_reserved() // 1024**2}
-    return {**snapshot(), "gpu": gpu, "editable": _local(request),
+    # Snapshot the flags and edit permission together, after any expensive
+    # driver/model inspection; never hold the admission guard across those.
+    with lifecycle.configuration_guard() as active_scopes:
+        reason = ("仅允许本机调整合成开关" if not _performance_local(request)
+                  else _performance_lock_reason(active_scopes))
+        data = snapshot()
+    return {**data, "gpu": gpu, "editable": reason is None, "editable_reason": reason,
             "lifecycle": lifecycle_status, "vram": process_vram,
             "batch_size": settings.batch_size,
             "tuning": latest(gpu.get("name"), gpu.get("total"))}

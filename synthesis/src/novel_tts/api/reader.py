@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
 from ..platform import audio
@@ -322,6 +322,84 @@ def get_batch_job() -> dict:
     return {"batch": library.batch_state()}
 
 
+class BatchShutdownRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task_id: str = Field(min_length=4, max_length=96, strict=True)
+    armed: bool = Field(strict=True)
+
+
+def _shutdown_local(request: Request, *, mutation=False) -> bool:
+    """A shutdown is more sensitive than general LAN TTS configuration.
+
+    The local proxy appends the genuine peer to X-Forwarded-For and replaces
+    Host with the worker port. Require loopback throughout and compare the
+    browser Origin with the exact effective public authority (including port).
+    """
+    from urllib.parse import urlsplit
+
+    hosts={"127.0.0.1","::1","localhost"}
+    if not request.client or request.client.host not in hosts:
+        return False
+    forwarded=request.headers.get("x-forwarded-for")
+    if forwarded is not None and any(h.strip() not in hosts for h in forwarded.split(",")):
+        return False
+    # Only honor the proxy authority on an explicitly forwarded loopback hop.
+    raw_host=(request.headers.get("x-forwarded-host") if forwarded else None) or request.headers.get("host")
+    proto=(request.headers.get("x-forwarded-proto") if forwarded else None) or request.url.scheme
+    if not raw_host or proto not in {"http","https"}:
+        return False
+    try:
+        authority=urlsplit(proto+"://"+raw_host)
+        if (authority.hostname not in hosts or authority.username is not None
+                or authority.password is not None or authority.path or authority.query or authority.fragment):
+            return False
+        expected=(proto,authority.hostname,authority.port or (443 if proto=="https" else 80))
+        origin=request.headers.get("origin")
+        if origin:
+            parsed=urlsplit(origin)
+            actual=(parsed.scheme,parsed.hostname,parsed.port or (443 if parsed.scheme=="https" else 80))
+            if (actual!=expected or parsed.username is not None or parsed.password is not None
+                    or parsed.path not in {"","/"} or parsed.query or parsed.fragment):
+                return False
+        elif mutation:
+            # Do not accept ambient form/native POSTs without explicit same origin.
+            return False
+        if mutation:
+            # The browser controls this forbidden header. Require it even
+            # for loopback: another localhost port must not be able to spoof
+            # forwarded authority on a direct worker request.
+            if request.headers.get("sec-fetch-site")!="same-origin":
+                return False
+            if request.headers.get("content-type","").split(";",1)[0].strip().lower()!="application/json":
+                return False
+        return True
+    except (ValueError,TypeError):
+        return False
+
+
+@router.get("/batch/shutdown")
+def get_batch_shutdown(request: Request, response: Response) -> dict:
+    from ..services import batch_shutdown
+
+    response.headers.update(_NO_STORE)
+    if not _shutdown_local(request):
+        return batch_shutdown.disabled_view()
+    return library.batch_shutdown_state()
+
+
+@router.post("/batch/shutdown")
+def set_batch_shutdown(req: BatchShutdownRequest, request: Request, response: Response) -> dict:
+    from ..services import batch_shutdown
+
+    if not _shutdown_local(request,mutation=True):
+        raise HTTPException(403,batch_shutdown.LOCAL_REASON)
+    response.headers.update(_NO_STORE)
+    try:
+        return library.configure_batch_shutdown(req.task_id,req.armed)
+    except RuntimeError as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
 @router.get("/batch/failures")
 def get_batch_failures(
     offset: int = Query(0, ge=0),
@@ -357,6 +435,24 @@ def preview_quality_issue(issue_id:str) -> Response:
     except (FileNotFoundError,ValueError,OSError) as exc:
         raise HTTPException(status_code=404,detail=str(exc)) from exc
     return Response(blob,media_type=mime,headers={**_NO_STORE,"X-Content-Type-Options":"nosniff"})
+
+
+class QualityRegenerateItem(BaseModel):
+    id: str = Field(min_length=73,max_length=73)
+    token: str = Field(min_length=64,max_length=64)
+
+
+class QualityRegenerateRequest(BaseModel):
+    items: list[QualityRegenerateItem] = Field(min_length=1,max_length=200)
+
+
+@router.post("/batch/quality-issues/regenerate")
+def regenerate_quality_issues(req:QualityRegenerateRequest) -> dict:
+    from ..services import quality_regen
+    try:
+        return quality_regen.queue(library,[dict(id=x.id,token=x.token) for x in req.items])
+    except (ValueError,RuntimeError,FileNotFoundError,OSError,KeyError,TypeError,IndexError,sqlite3.Error) as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from exc
 
 
 class QualityApproveRequest(BaseModel):
@@ -583,6 +679,18 @@ def link_version(book_id: str, parent: str) -> dict:
         return library.link_edition(book_id, parent)
     except ValueError as exc:
         raise _bad_request(exc) from exc
+
+
+@router.get("/books/{book_id}/chapters")
+def book_chapter_catalog(book_id: str) -> dict:
+    """Return only the registered, pinned text directory; no corpus audit."""
+    try:
+        data = library.chapter_catalog(book_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    if data is None:
+        raise HTTPException(status_code=404, detail="该版本已移除或章节文件不可读，请刷新书籍列表后重新选择")
+    return data
 
 
 @router.get("/books/{book_id}/status")

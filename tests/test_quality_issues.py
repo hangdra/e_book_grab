@@ -58,7 +58,7 @@ class QualityIssueTests(unittest.TestCase):
             return db
         with patch.object(self.q,"_db",side_effect=guarded):
             page=self.q.list_issues(self.lib,limit=2,task_id="batch-quality")
-            self.assertEqual((page["total"],page["has_more"]),(3,True));self.assertEqual(page["counts"],dict(hard_pending=1,slow_pending=1,terminal=1))
+            self.assertEqual((page["total"],page["has_more"]),(3,True));self.assertEqual(page["counts"],dict(manual_approved=0,hard_pending=1,slow_pending=1,terminal=1))
             self.assertEqual([x["kind"] for x in page["items"]],["slow_pending","hard_pending"])
             for item,text,status in zip(page["items"],[self.lines[1],self.lines[0]],["pending_selection","pending_retry"]):
                 self.assertEqual(item["raw_text"],text);self.assertEqual(item["status"],status)
@@ -127,7 +127,7 @@ class QualityIssueTests(unittest.TestCase):
         self.hard_store.put_many({stale_key:dict(seeds=[42],budget=2,issues=["duration_too_long"],metrics={},failed_path="")})
         old=self.fs.record(self.lib._failure_file(),self.terminal_row(self.lines[1],1,""))
         page=self.q.list_issues(self.lib)
-        self.assertEqual(page["counts"],dict(hard_pending=1,slow_pending=1,terminal=2))
+        self.assertEqual(page["counts"],dict(manual_approved=0,hard_pending=1,slow_pending=1,terminal=2))
         old_row=next(x for x in page["items"] if x["id"]==old)
         self.assertFalse(old_row["actionable"])
         with self.assertRaisesRegex(RuntimeError,"有效候选"):self.lib.preview_failure_delete([old])

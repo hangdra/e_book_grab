@@ -2030,6 +2030,7 @@ def synthesize_groups_streaming(
                       if targeted(part_groups[i],sentence,piece)}
     if retry_failures is not None and (not durable or retry_targets is not None or live_mode):
         raise ValueError("Deferred hard retries require full-book durable synthesis")
+    from . import review_coord
     deferred_keys = {}
     deferred_rows = {}
     if retry_failures is not None:
@@ -2574,7 +2575,43 @@ def synthesize_groups_streaming(
                     actual.update(aliases.get(i,[]))
             ledger.update([retry_key(i) for i in actual], seed)
 
+    manual_seen=set()
+    manual_lookup=None
+    def _sync_manual_local():
+        # Only the current QC/assembly owner applies logical progress. An API
+        # commit merely enqueues immutable evidence, never mutates part state.
+        nonlocal manual_lookup
+        if retry_failures is None or not retry_failures.manual_events:return
+        review_coord.sync(retry_failures)
+        if manual_lookup is None:
+            manual_lookup={soft_time_key(i):i for i in range(total_parts)}
+        parts=[];units=[]
+        for identity,event in list(retry_failures.manual_events.items()):
+            if identity in manual_seen:continue
+            i=manual_lookup.get(identity)
+            if i is None:manual_seen.add(identity);continue
+            if part_ready[i]:manual_seen.add(identity);continue
+            ck=checkpoints[part_groups[i]]
+            pm=ck.get(part_idents[i],part_keys[i],reuse_keys[i],variant_slots[i])
+            if not pm or pm.get("soft_pending") or pm["asset_id"]!=event["asset_id"] or not pm.get("manual_approved"):
+                continue
+            manual_seen.add(identity)
+            soft_rows.pop(i,None)
+            retry_failures.soft_pending_ids.discard(identity)
+            retry_failures.soft_finalized_unreported.discard(identity)
+            event_part,event_unit=_commit_part(i,None,soft_engine_times.pop(identity,0.),pending_meta=pm)
+            parts.append(event_part)
+            if event_unit:units.append(event_unit)
+            remember([i],None)
+        _report_parts(parts);_report_units(units)
+        if parts and retry_failures.on_change is not None:retry_failures.on_change()
+
+    def manually_skipped(i):
+        return bool(retry_failures is not None and retry_failures.manual_events and
+                    all(soft_time_key(j) in retry_failures.manual_events for j in [i,*aliases.get(i,[])]))
+
     def _consume_pending(values):
+        _sync_manual_local()
         part_events, unit_events = [], []
         found_soft=False
         for j,meta,engine_ms,reused,cached,leader in values:
@@ -2646,7 +2683,7 @@ def synthesize_groups_streaming(
             if not isinstance(result,dict):
                 raise RuntimeError("checkpoint batch returned invalid metadata")
             lead=payload["selected"][0]
-            asset=result["asset_id"]
+            asset=None if result.get("manual_approved") else result["asset_id"]
             payload["shared_asset"][0]=asset
             record(lead,result,payload)
             for j in payload["selected"][1:]:
@@ -2692,7 +2729,7 @@ def synthesize_groups_streaming(
                         meta=ck.put(part_idents[j],part_keys[j],reuse_keys[j],variant_slots[j],
                                     data,seed=seed,raw_peak=peak,asset_id=asset_id,
                                     **({"soft":soft} if soft is not None else {}))
-                        asset_id=meta["asset_id"]
+                        asset_id=None if meta.get("manual_approved") else meta["asset_id"]
                         shared_asset[0]=asset_id
                         _record_checkpoint_commit(meta)
                         reused=cached or j!=i
@@ -2733,6 +2770,7 @@ def synthesize_groups_streaming(
             if unit_event:
                 unit_events.append(unit_event)
 
+    _sync_manual_local()
     if defer_soft and retry_phase=="first_pass" and variant_limit and not cache_only:
         # Reuse a compatible provisional sentence across outer windows of this
         # task without exposing it as a final historical candidate. Never
@@ -2751,7 +2789,13 @@ def synthesize_groups_streaming(
                          key=part_keys[j],reuse_key=reuse_keys[j],slot=variant_slots[j],base_seed=base)
                      for j in todo]
             tick=time.perf_counter()
-            metas=ck.pool.link_slow_candidate(source,targets)
+            with review_coord.gate:
+                _sync_manual_local()
+                # Source may have become occurrence-only manual approval.
+                source_cp=source["checkpoint"]
+                source_key=(source_cp["owner"],source_cp["generation"],tuple(source["ident"]))
+                if source_key in retry_failures.manual_events:continue
+                metas=ck.pool.link_slow_candidate(source,targets)
             performance.checkpoint_event(produced=len(metas),aliases=len(metas))
             for meta in metas:_record_checkpoint_commit(meta)
             _consume_pending([(j,meta,0.,True,False,-1) for j,meta in zip(todo,metas)])
@@ -2892,9 +2936,15 @@ def synthesize_groups_streaming(
             detail["retry_identity"] = rec["retry_identity"]
         on_failed_group(g, detail)
 
-    def report_exhausted(i, row):
+    def report_exhausted(i,row):
+        with review_coord.gate:
+            _sync_manual_local()
+            _report_exhausted_locked(i,row)
+
+    def _report_exhausted_locked(i, row):
         nonlocal terminal_count
         for j in [i,*aliases.get(i,[])]:
+            if part_ready[j]:continue
             detail_row = deferred_rows.get(j,row)
             report = quality.QualityReport(False,detail_row["issues"],detail_row["metrics"])
             rec = dict(index=j,text=part_texts[j],voice=part_voices[j],
@@ -2909,17 +2959,24 @@ def synthesize_groups_streaming(
             terminal_count += 1
         performance.count(abnormal=1)
 
-    def defer_hard(i, record):
+    def defer_hard(i,record):
+        with review_coord.gate:
+            _sync_manual_local()
+            _defer_hard_locked(i,record)
+
+    def _defer_hard_locked(i, record):
         # A row exists only after an actual engine/QC failure, never for
         # unattempted work. Keep each alias's occurrence and exact seed history.
         records = {};diagnostic_links=[]
+        todo=[j for j in [i,*aliases.get(i,[])] if not part_ready[j]]
+        if not todo:return
         try:
             diagnostic,capture_status=retry_failures.prepare_audio(record.get("piece"),sample_rate,
-                record["text"],",".join(record["report"].issues),1+len(aliases.get(i,[])))
+                record["text"],",".join(record["report"].issues),len(todo))
         except Exception:
             logger.warning("failed-audio diagnostic admission unavailable",exc_info=True)
             diagnostic,capture_status=None,"write_failed"
-        for j in [i,*aliases.get(i,[])]:
+        for j in todo:
             old = deferred_rows.get(j)
             seeds = list(old["seeds"]) if old is not None else []
             seeds.append(record["seed"])
@@ -2956,11 +3013,12 @@ def synthesize_groups_streaming(
             raise
         if diagnostic is not None:retry_failures.audio_capture.submit(diagnostic,diagnostic_links)
         # First pass never blocks new text on retry; final report starts at tail.
-        if retry_phase == "retry" and exhausted_retry(deferred_rows[i]):
-            report_exhausted(i,deferred_rows[i])
+        if retry_phase == "retry" and exhausted_retry(deferred_rows[todo[0]]):
+            report_exhausted(i,deferred_rows[todo[0]])
 
+    _sync_manual_local()
     if retry_failures is not None and retry_phase == "retry":
-        exhausted = [i for i in order if exhausted_retry(deferred_rows[i])]
+        exhausted = [i for i in order if exhausted_retry(deferred_rows[i]) and not manually_skipped(i)]
         for i in exhausted:
             report_exhausted(i,deferred_rows[i])
         if exhausted:
@@ -3118,6 +3176,7 @@ def synthesize_groups_streaming(
         # This is the ONLY owner of mutable sentence/alias/manifest/ledger
         # state while the async lane is active. GPU work is never called here.
         nonlocal done_batches,done_parts,window_synth_ms
+        _sync_manual_local()
         completed_in_slot=len(outcomes)
         delivery_started=time.perf_counter() if measure_pipeline and missing else None
         quality_ms=0.
@@ -3138,8 +3197,11 @@ def synthesize_groups_streaming(
             failed_before = len(failures)
             for (j, piece, error), dur_ms in zip(outcomes, weights):
                 i = missing[j]
+                # If user accepted all logical occurrences during engine work,
+                # discard this old result; no new diagnostic or publication.
+                if manually_skipped(i):continue
                 if retry_failures is not None and retry_phase == "retry":
-                    retry_failures.attempted += 1 + len(aliases.get(i,[]))
+                    retry_failures.attempted += sum(not part_ready[k] for k in [i,*aliases.get(i,[])])
                     performance.count(retried=1)
                 engine_share_ms = batch_engine_ms * dur_ms / total_batch_audio_ms
                 performance.count(parts=1)
@@ -3536,7 +3598,8 @@ def synthesize_groups_streaming(
                             break
             if not qc_queue:
                 report_batch_groups(slot)
-            missing=[i for i in slot if (i not in planned_ready if qc_queue else not part_ready[i])]
+            missing=[i for i in slot if not manually_skipped(i) and
+                     (i not in planned_ready if qc_queue else any(not part_ready[j] for j in [i,*aliases.get(i,[])]))]
             if missing:
                 if not interactive_priority and not _wait_for_interactive(should_stop):
                     stopped=True
@@ -3624,7 +3687,10 @@ def synthesize_groups_streaming(
                 # In async mode leaders were fixed after cache lookup; a
                 # missing-free slot is impossible. Legacy callers may skip.
                 if qc_queue:
-                    raise RuntimeError("unexpected empty asynchronous inference slot")
+                    if not all(manually_skipped(i) for i in slot):
+                        raise RuntimeError("unexpected empty asynchronous inference slot")
+                    # All were accepted since planning. No GPU admission.
+                    qc_queue.drain("drain")
                 deliver_window(slot,missing,[],None,0.,False)
                 flush_slow_candidates()
             start+=len(slot)
@@ -3637,6 +3703,7 @@ def synthesize_groups_streaming(
         """
         nonlocal stopped,window_synth_ms
         while not stopped:
+            _sync_manual_local()
             if should_stop is not None and should_stop():
                 stopped=True
                 break
@@ -3660,7 +3727,10 @@ def synthesize_groups_streaming(
                         stopped=True;break
                     if not interactive_priority and not _wait_for_interactive(should_stop):
                         stopped=True;break
-                    chosen=[member_groups[k] for k in slot]
+                    _sync_manual_local()
+                    chosen=[[i for i in member_groups[k] if i in soft_rows] for k in slot]
+                    chosen=[m for m in chosen if m]
+                    if not chosen:continue
                     jobs=[(_retry_text(part_texts[m[0]]),part_voices[m[0]]) for m in chosen]
                     _check_engine_texts([text for text,_ in jobs])
                     if not quality_pipeline.slow_retry_has_ram(jobs,sample_rate,speed,engine.name):
@@ -3719,8 +3789,8 @@ def synthesize_groups_streaming(
                             pcm=piece if report.ok and rate is not None else None,rate=rate,fast=fast,assessment=assessment)
                         if family is not None:retry_failures.soft_members.pop(family,None)
                         if retry_failures is not None:
-                            retry_failures.soft_attempted+=len(requests)
-                        if improved:replaced+=len(requests)
+                            retry_failures.soft_attempted+=sum(not r.get("manual_approved") for r in updated)
+                        if improved:replaced+=sum(not r.get("manual_approved") for r in updated)
                         for (time_key,req),saved in zip(requests.items(),updated):
                             i=local.get(time_key)
                             if i==leader:
@@ -3733,8 +3803,8 @@ def synthesize_groups_streaming(
                                 continue
                             if retry_failures is not None:
                                 retry_failures.soft_pending_ids.discard(time_key)
-                                retry_failures.soft_finalized+=1
-                            finalized+=1
+                                if not saved.get("manual_approved"):retry_failures.soft_finalized+=1
+                            if not saved.get("manual_approved"):finalized+=1
                             if i is None:
                                 retry_failures.soft_finalized_unreported.add(time_key)
                                 continue
@@ -3775,6 +3845,7 @@ def synthesize_groups_streaming(
     if qc_queue:
         qc_queue.candidates(*slow_candidate_state())
     _drain_pending(all=True)
+    _sync_manual_local()
     if soft_rows and not stopped and (retry_phase=="retry" or retry_failures is None) and not cache_only:
         select_durable_soft_tail()
     if durable and on_stats is not None:
@@ -3809,6 +3880,7 @@ def synthesize_groups_streaming(
             reports=rec["reports"], seeds=rec["seeds"], first_piece=rec["first_piece"],
             last_piece=rec["last_piece"], last_report=rec["last_report"],
         )
+    _sync_manual_local()
     pending_groups = sorted(({part_groups[i] for i,key in deferred_keys.items()
                               if key in retry_failures.rows} |
                              {part_groups[i] for i in soft_rows if i in selected_parts})

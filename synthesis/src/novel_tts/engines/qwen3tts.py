@@ -1301,6 +1301,7 @@ class Qwen3TTSEngine(TTSEngine):
             _release_cuda_cache()
         return result
 
+    @lifecycle.scoped
     @performance.engine_profile
     def synthesize_batch(
         self,

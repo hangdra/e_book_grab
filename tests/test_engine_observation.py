@@ -92,6 +92,88 @@ class EngineObservationTest(unittest.TestCase):
         p.finish_pipeline()
         call(None,[1]);self.assertFalse(o.snapshot()["available"])
 
+    def test_live_intervals_codec_events_exact_once_and_snapshot_isolation(self):
+        o=self.obs
+        @o.profile
+        def long(owner,jobs):
+            self.add(.01);o.mark("autoregression")
+            for i in range(10):
+                self.add(.02)
+                with o.stage("codec_decode"):
+                    self.add(.005)
+                    o.codec({2:1},groups=1,items=2,max_batch=2,frame_budget=320,
+                        valid_frames=60,padded_frames=64,d2h_bytes=512,d2h_copies=2,
+                        model_host_ms=4,tokenizer_wall_ms=5,cuda_ms=3,cuda_samples=1,cuda_expected=1)
+                d=o.snapshot()
+                self.assertEqual(d["completed"],0);self.assertIsNone(d["last"]);self.assertEqual(d["recent"],[])
+                self.assertEqual(d["current"]["state"],"running")
+                self.assertEqual(d["current"]["stages"]["autoregression"]["calls"],i+1)
+                self.assertAlmostEqual(d["totals"]["autoregression"]["elapsed_ms"],20*(i+1))
+                self.assertEqual(d["codec_completed"],i+1)
+                self.assertEqual(d["codec_last"]["call_id"],d["current"]["id"])
+                self.assertEqual(d["codec_last"]["id"],i+1)
+                self.assertEqual(d["codec_last"]["codec"]["items"],2)
+                self.assertEqual(d["codec_totals"]["items"],2*(i+1))
+                self.assertEqual(d["codec_totals"]["max_batch"],2)
+                self.assertEqual(d["codec_totals"]["frame_budget"],320)
+                self.assertEqual(d["codec_recent"][0]["id"],max(1,i+1-7))
+                self.assertLessEqual(len(d["codec_recent"]),8)
+                # Consumer cannot mutate live or cumulative state.
+                d["current"]["stages"]["autoregression"]["calls"]=999
+                d["codec_last"]["codec"]["group_sizes"]["2"]=999
+                d["totals"]["autoregression"]["calls"]=1000
+                self.assertEqual(o.snapshot()["current"]["stages"]["autoregression"]["calls"],i+1)
+                self.assertEqual(o.snapshot()["codec_last"]["codec"]["group_sizes"]["2"],1)
+            self.add(.030)
+            current=o.snapshot()
+            self.assertEqual(current["totals"]["autoregression"]["calls"],10)
+            self.assertAlmostEqual(current["current"]["phase_ms"],30)
+            return jobs
+        self.assertEqual(long(None,[0]*100),[0]*100)
+        last=o.snapshot()
+        self.assertEqual(last["completed"],1);self.assertIsNone(last["current"])
+        self.assertEqual(last["codec_completed"],10);self.assertEqual(last["codec_totals"],last["last"]["codec"])
+        self.assertEqual(last["totals"],last["last"]["stages"])
+        self.assertAlmostEqual(last["totals"]["autoregression"]["elapsed_ms"],230)
+        # Another engine call contributes its completed intervals while open,
+        # then exactly once after returning. New event IDs keep increasing.
+        @o.profile
+        def second(owner,jobs):
+            o.mark("autoregression");self.add(.05);o.mark("codec_decode")
+            o.codec({1:1},groups=1,items=1,max_batch=1,frame_budget=200)
+            d=o.snapshot()
+            self.assertEqual(d["completed"],1)
+            self.assertEqual(d["codec_completed"],11)
+            self.assertEqual(d["totals"]["autoregression"]["calls"],12)
+            self.assertAlmostEqual(d["totals"]["autoregression"]["elapsed_ms"],280)
+            self.assertEqual(d["codec_totals"]["max_batch"],2)
+            self.assertEqual(d["codec_totals"]["frame_budget"],320)
+        second(None,[0])
+        self.assertEqual(o.snapshot()["completed"],2)
+        self.assertAlmostEqual(o.snapshot()["totals"]["autoregression"]["elapsed_ms"],280)
+
+    def test_freeze_unreturned_never_manufactures_return_or_growing_phase(self):
+        o=self.obs
+        @o.profile
+        def call(owner,jobs):
+            self.add(.01);o.mark("autoregression");self.add(.02)
+            with o.stage("codec_decode"):
+                self.add(.03);o.codec({1:1},groups=1,items=1)
+            self.add(.1);o.finish()
+            d=o.snapshot()
+            self.assertIsNone(d["current"]);self.assertEqual(d["completed"],0);self.assertEqual(d["recent"],[])
+            self.assertEqual(d["unreturned"]["state"],"observation_frozen")
+            self.assertAlmostEqual(d["unreturned"]["phase_ms"],100)
+            self.assertAlmostEqual(d["totals"]["autoregression"]["elapsed_ms"],20)
+            self.assertEqual(d["codec_completed"],1)
+            self.add(.5);o.mark("late");o.codec({10:1},groups=1,items=10)
+            self.assertEqual(o.snapshot(),d)
+        call(None,[1])
+        self.assertEqual(o.snapshot()["completed"],0);self.assertEqual(o.snapshot()["codec_completed"],1)
+        self.perf.reset_pipeline()
+        d=o.snapshot()
+        self.assertFalse(d["available"]);self.assertIsNone(d["unreturned"]);self.assertEqual(d["codec_completed"],0)
+
     def test_vendor_wrapper_preserves_inputs_and_restores_descriptors(self):
         from novel_tts.engines.qwen3tts import _observe_vendor_calls
         o=self.obs

@@ -127,7 +127,7 @@ def resolve_chunk(path: Path, book_id: str, variant: str, chapter: int, first: i
         return len(ids)
 
 
-def query(path: Path, *, offset=0, limit=50, status="unresolved", book_id="", task_id="", _connection=None):
+def query(path: Path, *, offset=0, limit=50, status="unresolved", book_id="", task_id="", _connection=None, _exclude_manual=False):
     offset=max(0,int(offset));limit=max(1,min(200,int(limit)))
     if status not in {"unresolved","resolved","all"}:
         raise ValueError("invalid failure status")
@@ -136,6 +136,7 @@ def query(path: Path, *, offset=0, limit=50, status="unresolved", book_id="", ta
     if db is not None:
         where=[];params=[]
         if status!="all":where.append("status=?");params.append(status)
+        if _exclude_manual:where.append("coalesce(resolution,'')!='manual_approved'")
         if book_id:where.append("book_id=?");params.append(book_id)
         if task_id:where.append("(task_id=? OR batch_id=?)");params.extend([task_id,task_id])
         clause=" WHERE "+" AND ".join(where) if where else ""
@@ -252,6 +253,8 @@ class RetryFailures:
         self.attempted = 0
         self.on_change = None
         self.audio_capture=None
+        from . import review_coord
+        review_coord.attach(self)
         with closing(_connect(self.path, create=True)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS retry_failures (
                 identity TEXT PRIMARY KEY, payload TEXT NOT NULL)""")

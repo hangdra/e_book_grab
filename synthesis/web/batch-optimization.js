@@ -48,7 +48,7 @@
   const evidence=window.BATCH_OPTIMIZATION_EVIDENCE||{};
   const popup=document.getElementById('optInfoPopover'),popupTitle=document.getElementById('optInfoTitle'),
     body=document.getElementById('optInfoBody'),close=document.getElementById('optInfoClose');
-  let current=null,pinned=false,suppressFocus=false,timeout=null,raf=null;
+  let current=null,pinned=false,suppressFocus=false,dismissedAnchor=null,timeout=null,raf=null;
   const clearClose=()=>{if(timeout!==null){clearTimeout(timeout);timeout=null;}};
   function rowData(row){return evidence[row.dataset.optRow]||{};}
   function updateMetric(cell,data,whole){
@@ -63,7 +63,8 @@
     const input=row.querySelector('[data-perf]');
     const known=input.dataset.known==='true',saving=input.dataset.saving==='true';
     row.dataset.state=saving?'saving':!known?'unknown':input.checked?'on':'off';
-    row.querySelector('[data-opt-state]').textContent=toggleLabel(known,input.checked,saving,input.dataset.flagEditable==='true');
+    const state=row.querySelector('[data-opt-state]'),label=toggleLabel(known,input.checked,saving,input.dataset.flagEditable==='true');
+    if(state.textContent!==label)state.textContent=label;
   }
   for(const row of rows) {
     const data=rowData(row);
@@ -72,10 +73,11 @@
     updateState(row);
   }
   document.addEventListener('batch:flags-rendered',()=>rows.forEach(updateState));
-  function hide(restore=false){
+  function hide(restore=false,dismiss=false){
     clearClose();
     if(!current)return;
     const anchor=current;
+    if(restore||dismiss)dismissedAnchor=anchor;
     current=null;pinned=false;popup.hidden=true;anchor.setAttribute('aria-expanded','false');
     if(restore&&anchor.isConnected){
       suppressFocus=true;anchor.focus({preventScroll:true});suppressFocus=false;
@@ -95,14 +97,18 @@
     if(!current||popup.hidden)return;
     const viewport=window.visualViewport, vw=viewport?.width||innerWidth,vh=viewport?.height||innerHeight;
     const ox=viewport?.offsetLeft||0,oy=viewport?.offsetTop||0,gap=10,pad=12;
-    const anchor=current.getBoundingClientRect();
-    if(anchor.bottom<oy||anchor.top>oy+vh||!current.getClientRects().length){hide(false);return;}
+    const anchor=current.getBoundingClientRect(),pane=current.closest('[role="tabpanel"]')?.getBoundingClientRect();
+    const clipTop=Math.max(oy,pane?.top??oy),clipBottom=Math.min(oy+vh,pane?.bottom??oy+vh);
+    const clipLeft=Math.max(ox,pane?.left??ox),clipRight=Math.min(ox+vw,pane?.right??ox+vw);
+    // An anchor scrolled out of the independent tab viewport must not leave a floating orphan.
+    if(anchor.bottom<=clipTop||anchor.top>=clipBottom||anchor.right<=clipLeft||anchor.left>=clipRight||!current.getClientRects().length){hide(false);return;}
+    const anchorTop=Math.max(anchor.top,clipTop),anchorBottom=Math.min(anchor.bottom,clipBottom);
     popup.style.width=Math.max(160,Math.min(440,vw-2*pad))+'px';
     popup.style.maxHeight=Math.max(100,Math.min(600,vh-2*pad))+'px';
     const box=popup.getBoundingClientRect();
-    const above=anchor.top-oy-gap-pad,below=oy+vh-anchor.bottom-gap-pad;
+    const above=anchorTop-oy-gap-pad,below=oy+vh-anchorBottom-gap-pad;
     const possibleBelow=below>=box.height||below>=above;
-    const top=possibleBelow?anchor.bottom+gap:anchor.top-gap-box.height;
+    const top=possibleBelow?anchorBottom+gap:anchorTop-gap-box.height;
     popup.style.left=Math.max(ox+pad,Math.min(anchor.left,ox+vw-box.width-pad))+'px';
     popup.style.top=Math.max(oy+pad,Math.min(top,oy+vh-box.height-pad))+'px';
   }
@@ -110,6 +116,10 @@
     if(current&&raf===null)raf=requestAnimationFrame(position);
   }
   function show(anchor,pin=false,focusPanel=false){
+    // Escape/explicit close may reveal the hovered button under the popover.
+    // Ignore synthetic re-entry until the pointer really leaves or the user explicitly opens it.
+    if(dismissedAnchor===anchor&&!pin)return;
+    if(pin)dismissedAnchor=null;
     clearClose();
     if(pinned&&current!==anchor&&!pin)return;
     if(current!==anchor) {
@@ -145,7 +155,7 @@
     help.addEventListener('pointerenter',e=>{if(e.pointerType==='mouse')show(help);});
     help.addEventListener('pointerleave',scheduleClose);
     help.addEventListener('focus',()=>{if(!suppressFocus)show(help);});
-    help.addEventListener('blur',scheduleClose);
+    help.addEventListener('blur',()=>{if(dismissedAnchor===help)dismissedAnchor=null;scheduleClose();});
     help.addEventListener('keydown',e=>{
       if(e.key!=='Enter'&&e.key!==' '&&e.key!=='Spacebar')return;
       e.preventDefault();
@@ -154,7 +164,7 @@
       show(help,true,true);
     });
     help.addEventListener('click',e=>{
-      if(current===help&&pinned){hide(e.detail===0);return;}
+      if(current===help&&pinned){hide(e.detail===0,true);return;}
       show(help,true,e.detail===0);
     });
   }
@@ -162,7 +172,12 @@
   popup.addEventListener('pointerleave',scheduleClose);
   popup.addEventListener('focusin',clearClose);
   popup.addEventListener('focusout',scheduleClose);
-  close.addEventListener('click',()=>hide(popup.contains(document.activeElement)));
+  close.addEventListener('click',()=>hide(popup.contains(document.activeElement),true));
+  document.addEventListener('pointermove',e=>{
+    if(!dismissedAnchor)return;
+    const r=dismissedAnchor.getBoundingClientRect();
+    if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dismissedAnchor=null;
+  },{capture:true,passive:true});
   document.addEventListener('pointerdown',e=>{
     if(current&&!popup.contains(e.target)&&!current.contains(e.target)){
       // Clicking a different question-mark still opens that question in its click handler.

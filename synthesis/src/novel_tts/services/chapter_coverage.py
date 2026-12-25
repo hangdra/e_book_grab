@@ -5,7 +5,8 @@ from functools import lru_cache
 import hashlib
 import json
 import threading
-import time
+import sys
+from pathlib import Path
 
 from ..assets import store
 from ..config import settings
@@ -15,7 +16,25 @@ from .sampling import SamplingParams
 _LOCK=threading.RLock()
 _CACHE=OrderedDict()
 _MAX_SCOPES=12
-_FULL_REFRESH_SECONDS=60.
+# Additional conservative bound for cached token strings and verified match
+# tuples. Per-scope current response is exact even when too large to retain.
+_MAX_CACHE_BYTES=256*1024**2
+
+
+def _cache_weight(chunks):
+    return sum(512+sys.getsizeof(signature[-1])+sys.getsizeof(matches)+320*len(matches)
+               for signature,_,matches in chunks.values())
+
+
+def _remember(key,value):
+    # An exceptional huge scope remains accurately calculated, but is not
+    # allowed to pin an unbounded cache. Other scopes retain their LRU policy.
+    _CACHE.pop(key,None)
+    if value["cache_bytes"]>_MAX_CACHE_BYTES:return
+    _CACHE[key]=value
+    while (len(_CACHE)>_MAX_SCOPES or
+           sum(v["cache_bytes"] for v in _CACHE.values())>_MAX_CACHE_BYTES):
+        _CACHE.popitem(last=False)
 
 
 @lru_cache(maxsize=65536)
@@ -34,7 +53,7 @@ def _expected_parts(config,raw,before,after,auto,use_markup,quote,legacy,limit):
     return tuple((*synth.streaming_part_hashes(config,raw,part,i),shares[i]) for i,part in enumerate(unit.parts))
 
 
-def _match_chunk(meta,h,refs,scope,config,rate,fmt,bitrate,chunk_size,auto,use_markup,quote,hash_sentences,on_match=None):
+def _match_chunk(meta,h,refs,scope,config,rate,fmt,bitrate,chunk_size,auto,use_markup,quote,hash_sentences,on_match=None,legacy_override=None):
     chapters=meta.get("chapters") or {}
     chapter=chapters.get(str(h["chapter"]))
     if chapter is None or h["chunk"]<0:return ()
@@ -46,8 +65,11 @@ def _match_chunk(meta,h,refs,scope,config,rate,fmt,bitrate,chunk_size,auto,use_m
     if (owner,gen)!=(h["owner"],h["generation"]):return ()
     legacy=False
     if quote and any("『" in line or "「" in line for line in group):
-        header=partials.read_header(partials.part_path(scope,h["chapter"],h["chunk"]))
-        legacy=bool(header and not (header.get("params") or {}).get("embedded_char_v2"))
+        if legacy_override is None:
+            header=partials.read_header(partials.part_path(scope,h["chapter"],h["chunk"]))
+            legacy=bool(header and not (header.get("params") or {}).get("embedded_char_v2"))
+        else:
+            legacy=bool(legacy_override)
     grouped={}
     for row in refs:
         i=row["sentence"]
@@ -99,10 +121,34 @@ def _config(entry,job):
     return config,rate,auto,use_markup,quote
 
 
+def _legacy_chunks(scope,quote):
+    """Only existing historical .part headers, never PCM or per-nonexistent-file probes.
+
+    A legacy header can alter the expected quotation split independently of
+    SQLite. Preserve exact matching even if an external process replaces it.
+    """
+    if not quote:return frozenset()
+    legacy=set()
+    for path in Path(scope).glob("*.part"):
+        try:
+            chapter,chunk=map(int,path.stem.split("-"))
+        except ValueError:
+            continue
+        if path.name!=partials.part_path(scope,chapter,chunk).name:continue
+        header=partials.read_header(path)
+        if header and not (header.get("params") or {}).get("embedded_char_v2"):
+            legacy.add((chapter,chunk))
+    return frozenset(legacy)
+
+
 def pending_counts(meta,entry,job,scope_path,profile,chunk_size,published,hash_sentences):
-    """Count only exact local checkpoint rows, never historical global assets.
-    Incrementally recalculate changed owner/generation chunks via scope index.
-    Published ranges exclude pending rows even if release has not completed.
+    """Exact current local checkpoint coverage, with incremental Python matching.
+
+    Each GET gets a read-only SQLite native change token for scoped metadata;
+    no timer forces a full Python scan. Identical generations retain verified
+    matches. Actual row replacement/deletion, external commits, profile/body
+    changes and legacy header changes are observed without trusting count alone.
+    Only changed chapter aggregates are rebuilt, including publication handoff.
     """
     pool=pool_corpus.get_pool()
     if pool is None:return {}
@@ -110,52 +156,73 @@ def pending_counts(meta,entry,job,scope_path,profile,chunk_size,published,hash_s
     fmt,bitrate=pool_corpus.checkpoint_profile(profile["format"],profile["bitrate"])
     scope=pool_corpus.checkpoint_scope_path(scope_path)
     key=(str(pool.db_path),scope,str(meta.get("md5") or ""),str(meta.get("updated_at") or ""),
-         chunk_size,config,rate,fmt,bitrate)
-    # Single calculator avoids several selected huge books rebuilding their
-    # cold caches simultaneously. The writer uses a completely separate lock.
+         chunk_size,config,rate,fmt,bitrate,synth._engine_text_limit())
+    # This lock protects one verified result/cache namespace, not the writer.
+    # SQLite releases the GIL in the exact native metadata query and closes its
+    # read transaction before Python matching. It does not decode audio.
     with _LOCK:
-        revision=pool.checkpoint_coverage_revision(scope)
-        now=time.monotonic()
-        old=_CACHE.get(key)
-        force=old is None or now-old["full_at"]>=_FULL_REFRESH_SECONDS
-        if old is None or force or old["revision"]!=revision:
-            previous={} if old is None else old["chunks"]
-            known={k:v[0] for k,v in previous.items()}
-            headers,changed=pool.checkpoint_coverage_snapshot(scope,config,rate,fmt,bitrate,known,force)
+        old=_CACHE.get(key) or {}
+        previous=old.get("chunks",{})
+        legacy=_legacy_chunks(scope,quote)
+        legacy_changed=legacy.symmetric_difference(old.get("legacy",frozenset()))
+        known={ident:value[0] for ident,value in previous.items()
+               if (value[0][0],value[0][1]) not in legacy_changed}
+        headers,changed=pool.checkpoint_coverage_exact_snapshot(scope,config,rate,fmt,bitrate,known)
+        same=not changed and len(headers)==len(previous)
+        if same:
+            chunks=previous
+            dirty=set()
+        else:
             chunks={}
+            dirty=set()
             for h in headers:
                 ident=(h["owner"],h["generation"])
                 if ident not in changed and ident in previous:
                     chunks[ident]=previous[ident]
                 else:
                     matches=_match_chunk(meta,h,changed.get(ident,()),scope,config,rate,fmt,bitrate,
-                                         chunk_size,auto,use_markup,quote,hash_sentences)
-                    chunks[ident]=((h["refs"],h["soft_refs"]),h["chapter"],matches)
-            old=dict(revision=revision,full_at=now if force else old["full_at"],chunks=chunks)
-            _CACHE[key]=old
-        _CACHE.move_to_end(key)
-        while len(_CACHE)>_MAX_SCOPES:_CACHE.popitem(last=False)
-        # Existing variant_stats owns the published range map. A new manifest
-        # can invalidate this aggregation without changing pending rows yet.
-        if old.get("published") is published and "totals" in old:return old["totals"]
-        bounds={i:([x[0] for x in spans],spans) for i,spans in published.items()}
-        totals={}
-        for _,chapter,matches in old["chunks"].values():
-            if not matches:continue
-            starts,spans=bounds.get(chapter,([],[]))
-            for index,chars,complete,parts,soft_parts,soft_chars in matches:
-                pos=bisect_right(starts,index)-1
-                if pos>=0 and index<spans[pos][1]:continue
-                out=totals.setdefault(chapter,dict(checkpoint_chars=0,checkpoint_sentences=0,
-                    checkpoint_parts=0,checkpoint_partial_sentences=0,checkpoint_soft_parts=0,checkpoint_soft_chars=0))
-                out["checkpoint_chars"]+=chars
-                out["checkpoint_sentences"]+=int(complete)
-                out["checkpoint_parts"]+=parts
-                out["checkpoint_partial_sentences"]+=int(not complete)
-                out["checkpoint_soft_parts"]+=soft_parts
-                out["checkpoint_soft_chars"]+=soft_chars
-        old["published"]=published
-        old["totals"]=totals
+                                         chunk_size,auto,use_markup,quote,hash_sentences,
+                                         legacy_override=(h["chapter"],h["chunk"]) in legacy)
+                    chunks[ident]=(h["coverage_token"],h["chapter"],matches)
+                    dirty.add(h["chapter"])
+                    if ident in previous:dirty.add(previous[ident][1])
+            dirty.update(value[1] for ident,value in previous.items() if ident not in chunks)
+        if key in _CACHE:_CACHE.move_to_end(key)
+        if same and "by_chapter" in old:
+            by_chapter=old["by_chapter"]
+        else:
+            by_chapter={}
+            for _,chapter,matches in chunks.values():
+                if matches:by_chapter.setdefault(chapter,[]).append(matches)
+        # Compare actual copied ranges, not only the Python identity of the map.
+        published_spans={i:tuple(tuple(span) for span in published.get(i,())) for i in by_chapter}
+        prior_spans=old.get("published_spans",{})
+        if same and published_spans==prior_spans and "totals" in old:
+            old["legacy"]=legacy
+            return old["totals"]
+        dirty.update(i for i,spans in published_spans.items() if prior_spans.get(i)!=spans)
+        dirty.update(i for i in prior_spans if i not in published_spans)
+        totals=dict(old.get("totals",{}))
+        for chapter in dirty:
+            spans=published_spans.get(chapter,())
+            starts=[x[0] for x in spans]
+            out=dict(checkpoint_chars=0,checkpoint_sentences=0,checkpoint_parts=0,
+                     checkpoint_partial_sentences=0,checkpoint_soft_parts=0,checkpoint_soft_chars=0)
+            for matches in by_chapter.get(chapter,()):
+                for index,chars,complete,parts,soft_parts,soft_chars in matches:
+                    pos=bisect_right(starts,index)-1
+                    if pos>=0 and index<spans[pos][1]:continue
+                    out["checkpoint_chars"]+=chars
+                    out["checkpoint_sentences"]+=int(complete)
+                    out["checkpoint_parts"]+=parts
+                    out["checkpoint_partial_sentences"]+=int(not complete)
+                    out["checkpoint_soft_parts"]+=soft_parts
+                    out["checkpoint_soft_chars"]+=soft_chars
+            if out["checkpoint_parts"]:totals[chapter]=out
+            else:totals.pop(chapter,None)
+        _remember(key,dict(chunks=chunks,legacy=legacy,by_chapter=by_chapter,
+            published_spans=published_spans,totals=totals,
+            cache_bytes=old["cache_bytes"] if same and "cache_bytes" in old else _cache_weight(chunks)))
         return totals
 
 

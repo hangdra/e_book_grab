@@ -90,6 +90,9 @@
       padding:5px;background:#fff}
     .chapter-book{border:1px solid var(--line);border-radius:10px;margin-bottom:8px;overflow:hidden;background:#fff}
     .chapter-book:last-child{margin-bottom:0}
+    .chap-pct.loading{color:#886a34;background:#fbf5e3}
+    .chap-pct.error{color:#9c422d;background:#fceee6}
+    .chapter-retry{padding:3px 7px;border-radius:6px;font-size:11px;white-space:nowrap;color:#98542b}
     .chapter-book-head{display:flex;align-items:center;justify-content:space-between;gap:10px;
       padding:8px 10px;background:#faf6ee;border-bottom:1px solid var(--line);font-size:13px}
     .chapter-book-title{display:inline-flex;align-items:center;gap:8px;color:var(--text);
@@ -172,6 +175,11 @@
     #qcFailurePanel .qc-kind-badge.slow{background:#fff2cd;color:#805b00}
     #qcFailurePanel .qc-kind-badge.resolved{background:#eaf4ed;color:var(--ok)}
     #qcFailurePanel .qc-record-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0}
+    #qcFailurePanel .qc-row-state{margin:4px 0;color:var(--muted);font-size:12px;line-height:1.5}
+    #qcFailurePanel .qc-row-state.waiting{color:#805b00}
+    #qcFailurePanel .qc-row-state.confirmed{color:var(--ok)}
+    #qcFailurePanel .qc-row-state.warning{color:#974a20}
+    #qcFailurePanel .qc-record-actions button[data-qc-approved]{color:var(--ok);background:#eaf4ed;border-color:#c7dfcd;opacity:1}
     #qcFailurePanel .qc-preview{border:1px solid var(--line);border-radius:8px;padding:8px;margin:8px 0;background:#f9fbff}
     #qcFailurePanel .qc-preview-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
     #qcFailurePanel .qc-preview audio{display:block;width:100%;margin-top:5px;max-height:40px}
@@ -322,8 +330,15 @@
       <button id="predictBtn" aria-haspopup="dialog">语句预切分</button>
       <button class="primary" id="startBtn" disabled>开始合成</button>
       <button id="stopBtn" disabled>停止合成</button>
+      <div class="dash-shutdown" id="shutdownOption" data-state="checking">
+        <label for="shutdownAfterBatch"><input type="checkbox" id="shutdownAfterBatch" autocomplete="off" disabled aria-describedby="shutdownState shutdownReceipt"> 合成任务完成后关机</label>
+        <div class="shutdown-status"><span id="shutdownState" role="status">正在确认本机权限及当前任务…</span><b id="shutdownCountdown" hidden aria-live="off"></b></div>
+        <div class="shutdown-receipt" id="shutdownReceipt" role="status" hidden></div>
+      </div>
       <span id="startState" class="status"></span>
     </div>
+    <details class="dash-more dash-log" id="operationLog"><summary>操作日志</summary>
+        <div id="log" role="log" aria-label="合成操作日志" tabindex="0"></div></details>
     <details class="dash-more" id="taskDetail"><summary>速度、断点与重试明细</summary>
         <div>
        <div class="stats"><div class="stat"><span>预计总时间</span><b id="estTotalTime">—</b></div>
@@ -336,7 +351,8 @@
         <div class="hint" id="checkpointProgress">持久断点进度 —</div>
         <div class="hint" id="retryProgress">首轮 / 重试阶段：空闲 · 待重试 — 片段 · 已实际重试 — 次</div>
         <div class="hint" id="batchHint" style="margin-top:6px">所选电子书的句子统一排序及调度，并非逐书串行。新语料由共享池保存合格片段及持久断点引用，不再为新任务创建原始 PCM .part；旧断点兼容仍以服务端实际恢复结果为准。完整块可在此前已持久化片段的基础上组装清单；停止或质检失败保留通过的片段，后续仅补缺失内容。流水线编码/保存可能与推理重叠，队列满时会产生实际等待。显存低于安全线拒绝新任务。</div></div></details>
-    <section id="softRetryPanel" class="dash-soft-retry" aria-labelledby="softRetryTitle" hidden>
+    <div id="qcReviewCard" class="dash-soft-retry">
+    <section id="softRetryPanel" aria-labelledby="softRetryTitle" hidden>
       <header><h4 id="softRetryTitle">慢速合格候选 · 尾部择优</h4><span id="softRetryScope" class="hint">—</span></header>
       <div class="stats dash-checkpoint-flow">
         <div class="stat"><span>已持久 · 待尾部择优（位置）</span><b id="softRetryPending">—</b></div>
@@ -345,15 +361,13 @@
       </div>
       <div class="hint" id="softRetryDetail">—</div>
     </section>
-    <div class="dash-book-block"><h3>分书进度</h3><div class="book-progress" id="bookProgress"></div>
-        <p class="dash-empty book-empty">尚未选择电子书。选书后可在这里查看每本书的进度。</p></div>
     <details id="qcFailurePanel">
       <summary class="qc-panel-title"><span>质检不合格清单</span><span class="qc-count" id="qcCountBadge">最终跳过 <span id="qcFinalCount">—</span> 句</span></summary>
-      <p class="hint">统一展示实际硬质检失败（待重试或最终失败）及已持久的偏慢候选（待尾部择优）。仅已有音频可按需试听。待处理候选不可手工重试或删除，最终失败的原勾选操作保留。最终跳过句数不包含待处理候选。</p>
+      <p class="hint">统一展示硬质检失败、待尾部择优的语速候选及人工认可历史。待自动处理记录不可勾选重试或删除，但有可确认音频的记录在合成期间也可标记为合格；确认后退出自动处理，原记录保留在本清单。已标记合格的句子可勾选预约尾部重新生成。最终跳过句数不包含待处理候选。</p>
       <div class="qc-toolbar">
         <label>范围 <select id="qcFailureScope"><option value="task">本次 / 上次任务</option><option value="all">所有语料</option></select></label>
-        <label>状态 <select id="qcFailureStatus"><option value="unresolved">未解决</option><option value="resolved">已解决</option><option value="all">全部</option></select></label>
-        <label>类型 <select id="qcFailureKind"><option value="all">全部类型</option><option value="hard_pending">硬质检待重试</option><option value="slow_pending">语速待择优</option><option value="terminal">最终失败</option></select></label>
+        <label>状态 <select id="qcFailureStatus"><option value="active_review">待处理 / 人工认可</option><option value="unresolved">未解决</option><option value="manual_approved">已标记合格</option><option value="resolved">已解决</option><option value="all">全部</option></select></label>
+        <label>类型 <select id="qcFailureKind"><option value="all">全部类型</option><option value="hard_pending">硬质检待重试</option><option value="slow_pending">语速待择优</option><option value="terminal">最终失败</option><option value="manual_approved">已标记合格</option></select></label>
         <button type="button" id="qcFailureRefresh" title="刷新失败清单" aria-label="刷新失败清单"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 11a8 8 0 1 0-2 6"/><path d="M20 4v7h-7"/></svg><span>刷新</span></button>
         <button type="button" id="qcFailureClearBook" hidden>取消单书筛选</button>
       </div>
@@ -361,15 +375,17 @@
         <label><input type="checkbox" id="qcFailureSelectPage" disabled> 全选当前窗口可操作记录</label>
         <span id="qcFailureSelected" class="hint">已选 0 条</span>
         <button type="button" id="qcFailureClearSelection" disabled>清空选择</button>
-        <button type="button" id="qcFailureRetry" disabled>重试所选句子</button>
+        <button type="button" id="qcFailureRetry" disabled>重试所选失败句</button>
+        <button type="button" id="qcFailureRegenerate" disabled>尾部重新生成所选句子</button>
         <button type="button" id="qcFailureSync" disabled>重试已确认的本机同步</button>
         <button type="button" id="qcFailureDelete" class="danger" style="border-color:#a92c23" disabled>删除所选正文句子…</button>
       </div>
-      <div class="hint" id="qcFailureActionInfo" aria-live="polite">仅未解决且版本有效的记录可操作。</div>
+      <div class="hint" id="qcFailureActionInfo" aria-live="polite">操作权限以服务端判定为准；等待自动处理与人工认可记录使用不同的操作。</div>
       <div id="qcFailureResult" class="hint" role="status"></div>
       <div class="hint" id="qcFailureInfo" aria-live="polite">展开后加载记录。</div>
       <section id="qcPreviewPanel" class="qc-preview" hidden aria-label="质检语料试听">
         <div class="qc-preview-head"><span id="qcPreviewInfo" class="hint" role="status"></span><button id="qcPreviewClose" type="button">关闭试听</button></div>
+        <p id="qcPreviewScopeText" class="hint qc-preview-scope" aria-live="polite"></p>
         <audio id="qcPreviewAudio" controls preload="none" aria-label="此条原始语料试听"></audio>
         <section id="qcReferencePanel" hidden aria-label="合格句语速对照">
           <div class="qc-preview-head"><strong>合格句对照（≥10个可发声字）</strong><button id="qcReferenceAgain" type="button">换一句</button></div>
@@ -383,6 +399,9 @@
         <button type="button" id="qcFailureNext" disabled>下一窗</button><span class="hint" id="qcFailurePage">—</span></div>
       <div class="hint">滚动至窗口顶部或底部加载相邻记录；滑条可定位全量清单。每窗最多100条，跨窗最多选择200条。</div>
     </details>
+    </div>
+    <div class="dash-book-block"><h3>分书进度</h3><div class="book-progress" id="bookProgress"></div>
+        <p class="dash-empty book-empty">尚未选择电子书。选书后可在这里查看每本书的进度。</p></div>
     <dialog id="qcDeleteDialog" aria-labelledby="qcDeleteTitle">
       <h3 id="qcDeleteTitle" class="danger">确认创建删除所选正文句子的清理版本</h3>
       <p class="danger">所选句子将从新清理版本正文删除，不是仅删除失败记录或音频。原书版本、源文件与旧语料保留；若有对应本机工作台/阅读库引用，请以服务端实际迁移结果为准。请核对书名、章节、句序与原句。</p>
@@ -401,7 +420,7 @@
           <button id="tab-graph" type="button" role="tab" aria-selected="false" aria-controls="pane-graph" tabindex="-1">推理与补位</button>
           <button id="tab-write" type="button" role="tab" aria-selected="false" aria-controls="pane-write" tabindex="-1">CPU / I/O</button>
           <button id="tab-quality" type="button" role="tab" aria-selected="false" aria-controls="pane-quality" tabindex="-1">质量与复用</button>
-          <button id="tab-flags" type="button" role="tab" aria-selected="false" aria-controls="pane-flags" tabindex="-1">优化开关</button></div><section class="dash-pane" role="tabpanel" tabindex="0" id="pane-speed" aria-labelledby="tab-speed"><section class="dash-group">
+          <button id="tab-flags" type="button" role="tab" aria-selected="false" aria-controls="pane-flags" tabindex="-1">优化开关</button></div><section class="dash-pane" role="tabpanel" tabindex="0" aria-describedby="diagnosticScrollHint" id="pane-speed" aria-labelledby="tab-speed"><section class="dash-group">
         <header><h4>任务吞吐</h4><p>按本次任务墙钟时间统计；包含复用的进度不等于 GPU 净产量。</p></header>
         <div class="hint fact-list" data-facts id="endToEnd">任务端到端 RTF —</div>
         <div class="hint fact-list" data-facts id="taskThroughput">任务吞吐 —</div></section>
@@ -416,7 +435,7 @@
           <div class="stat"><b id="configuredBatchWidth">—</b><span>服务配置 · 物理 Batch 上限</span></div>
           <div class="stat"><b id="effective"></b><span>Graph 平均有效批大小</span></div>
         </div><div class="hint" id="batchShapeDetail">逻辑窗口包含连续补位逐次接入的真实条目，并非同时活跃槽位；普通不足批可能仍补齐物理图槽位。实际 Graph 缺失时不以配置值冒充。</div></div></section></section>
-      <section class="dash-pane" role="tabpanel" tabindex="0" id="pane-gpu" aria-labelledby="tab-gpu" hidden><section class="dash-group">
+      <section class="dash-pane" role="tabpanel" tabindex="0" aria-describedby="diagnosticScrollHint" id="pane-gpu" aria-labelledby="tab-gpu" hidden><section class="dash-group">
         <header><h4 id="gpuTitle">GPU 硬件采样</h4><p>驱动级观测值；GPU Busy 不等于流式多处理器利用率。</p></header>
         <div id="gpuProducerPhase" class="hint">当前生产者阶段 —</div>
         <div id="gpuEngineDetailHint" class="hint">引擎内部阶段 —</div>
@@ -437,7 +456,7 @@
         <div class="stat"><b id="processVram">—</b><span>本进程 PyTorch 已分配 / 已预留（不含驱动上下文等额外占用）</span></div>
       </div>
       <div class="hint" id="modelLifecycleDetail">等待服务端生命周期统计…</div></section></section>
-      <section class="dash-pane" role="tabpanel" tabindex="0" id="pane-graph" aria-labelledby="tab-graph" hidden>
+      <section class="dash-pane" role="tabpanel" tabindex="0" aria-describedby="diagnosticScrollHint" id="pane-graph" aria-labelledby="tab-graph" hidden>
       <section class="dash-group">
         <header><h4>引擎调用内部定位 · 独占宿主墙时</h4><p>记录正式任务的实际引擎调用及各宿主阶段，包含既有GPU等待，不是CUDA内核纯计算时间。</p></header>
         <div class="hint" id="engineDetailState">等待细粒度引擎数据…</div>
@@ -448,20 +467,35 @@
             <div class="stat"><b id="engineDetailGap">—</b><span>上一引擎退出 → 本次进入间隔</span></div>
           </div>
           <div id="engineDetailLast" class="hint">—</div>
-          <div class="dash-table-wrap" role="region" tabindex="0" aria-label="引擎最近完成窗口及任务累计宿主阶段">
-            <table class="dash-table engine-detail-table" aria-label="已完成引擎调用的独占宿主墙时">
-              <thead><tr><th scope="col">阶段</th><th scope="col">最近次数</th><th scope="col">最近墙时</th><th scope="col">累计次数</th><th scope="col">累计墙时</th></tr></thead>
+          <div id="engineDetailStageSource" class="hint" aria-live="polite">—</div>
+          <div class="dash-table-wrap" role="region" tabindex="0" aria-label="当前或最近观测窗口及任务累计宿主阶段">
+            <table class="dash-table engine-detail-table" aria-label="已闭合宿主阶段的独占墙时">
+              <thead><tr><th scope="col">阶段</th><th scope="col" id="engineDetailStageCallsHeader">本窗次数</th><th scope="col" id="engineDetailStageTimeHeader">本窗墙时</th><th scope="col">任务累计次数</th><th scope="col">任务累计墙时</th></tr></thead>
               <tbody id="engineDetailStageRows"></tbody>
             </table>
           </div>
-          <div class="hint">次数为互斥宿主区间次数，非kernel次数；表格仅计已返回引擎调用（含已结束异常调用），正在执行时间见上方。宿主阶段可含GPU等待，不与下方CUDA Event或其它流水线耗时相加。</div>
-          <details class="dash-more"><summary>最近8个已返回引擎调用 / 解码分组与传输</summary><div>
+          <div class="hint">次数为互斥宿主区间次数，非 kernel 次数；已闭合区间才进入阶段表，当前未闭合区间只在上方显示停留。宿主阶段可含 GPU 等待，不与下方 CUDA Event 或其它流水线耗时相加。</div>
+          <details class="dash-more" id="engineDetailBreakdown"><summary>最近调用返回 / 已完成解码交付</summary><div>
+            <h4>最近8个已返回引擎调用</h4>
+            <p class="hint">仅列实际返回（含异常）的引擎调用，正在运行的调用不列为已返回。</p>
             <div class="dash-table-wrap" role="region" tabindex="0" aria-label="近期引擎调用窗口">
               <table class="dash-table engine-detail-table" aria-label="近8次引擎调用"><thead><tr><th scope="col">窗口</th><th scope="col">输入条目</th><th scope="col">结果</th><th scope="col">调用墙时</th><th scope="col">前序间隔</th></tr></thead><tbody id="engineDetailRecentRows"></tbody></table>
             </div>
+            <section class="engine-decode-deliveries" id="engineDetailDecodeRecent" hidden aria-labelledby="engineDetailDecodeTitle">
+              <h4 id="engineDetailDecodeTitle">最近8次实际完成的解码交付</h4>
+              <p class="hint" id="engineDetailDecodeInfo">—</p>
+              <div class="dash-table-wrap" role="region" tabindex="0" aria-label="最近实际解码交付，窄屏可横向滚动">
+                <table class="dash-table engine-detail-table" aria-label="实际完成解码交付记录">
+                  <thead><tr><th scope="col">交付</th><th scope="col">引擎调用 / 调用内时点</th><th scope="col">条目</th><th scope="col">组数 / 最大批</th><th scope="col">有效 / 补齐帧</th><th scope="col">Padding</th><th scope="col">D2H 次数 / 大小</th><th scope="col">模型宿主墙时</th></tr></thead>
+                  <tbody id="engineDetailCodecRows"></tbody>
+                </table>
+              </div>
+            </section>
+            <h4 id="engineDetailCodecScope">解码分组与传输</h4>
             <div id="engineDetailCodec" class="hint fact-list" data-facts>—</div>
             <div id="engineDetailEvent" class="hint">—</div>
-            <div class="hint">这里是最近已结束窗口的解码形状、实际传递有效载荷与采样时间；未单独计时的传输不推断 PCIe 带宽；CUDA Event只报告实际已获取的事件样本，不能补造缺失样本或加到宿主墙时。前序间隔跨多种上游处理，不等于GPU闲置实测。</div>
+            <div id="engineDetailCodecTotals" class="hint" hidden></div>
+            <div class="hint">真实解码交付与引擎调用返回是两种事件；未单独计时的传输不推断 PCIe 带宽。CUDA Event 仅报告实际已获取的事件样本，不补造缺失样本，也不把 CUDA Event 耗时加到宿主墙时。前序间隔跨多种上游处理，不等于 GPU 闲置实测。</div>
           </div></details>
         </div>
       </section>
@@ -503,7 +537,7 @@
       <div class="hint fact-list" data-facts id="refillTail">—</div>
       <div class="hint fact-list" data-facts id="refillLimits">—</div>
       <div class="hint">调度申请、准入、实际接入及回退分别统计；批次窗口与服务累计不能直接相除。EOS生成上限不等同于自然结束。</div></section></section>
-      <section class="dash-pane" role="tabpanel" tabindex="0" id="pane-write" aria-labelledby="tab-write" hidden><section class="dash-group">
+      <section class="dash-pane" role="tabpanel" tabindex="0" aria-describedby="diagnosticScrollHint" id="pane-write" aria-labelledby="tab-write" hidden><section class="dash-group">
         <header><h4>当前生产与整块写入状态</h4><p>生产者可处于引擎、质检交接或等待阶段；整块写入队列与句级提交队列不同。</p></header>
         <div class="stats">
         <div class="stat"><b id="producerPhase">—</b><span id="producerPhaseLabel">生产者阶段 / 已停留</span></div>
@@ -584,8 +618,8 @@
           <tbody id="pipelineRows"></tbody></table>
       </div>
       <div class="hint">各阶段可能交叠或嵌套，累计墙时不可相加。断点编码/校验/事务批执行行是对应阶段的子集；批回退行统计失败的批尝试墙时，单条回退后的成功路径仍进入原阶段。条目代表资产或事务记录，不一定是句数；新批执行行、引擎窗口与质检交接行不单独统计字节；质检是交接总墙时的子集、可能与等待和写入交叠。新版容量准入等待与正常冲刷/收尾等待分开；旧版合计不得作为实际容量背压。队列等待不是单纯磁盘耗时。慢速尾部统计中，恢复、候选持久、定稿、替换是出现位置计数（未单独计时）；尾部换种子的条目是实际引擎返回行（可含异常），墙时已计入引擎窗口，非独立新增全流程耗时。位置与去重后的引擎行不可直接相除。</div></section></section>
-      <section class="dash-pane" role="tabpanel" tabindex="0" id="pane-quality" aria-labelledby="tab-quality" hidden><section class="dash-group">
-        <header><h4>稳定性与语料复用</h4><p>性能计数可能跨任务。需要处置的句子请看「质检不合格清单」。</p></header>
+      <section class="dash-pane" role="tabpanel" tabindex="0" aria-describedby="diagnosticScrollHint" id="pane-quality" aria-labelledby="tab-quality" hidden><section class="dash-group">
+        <header><h4>稳定性与语料复用</h4><p>性能计数可能跨任务。需要处置的句子请看上方尾部择优卡片内的「质检不合格清单」。</p></header>
         <div class="stats">
         <div class="stat"><b id="graphHit">—</b><span>Talker CUDA Graph 命中率 · 最近批次</span></div>
         <div class="stat"><b id="degrade">—</b><span>显存预算降级次数</span></div>
@@ -601,8 +635,13 @@
         <div id="poolSoftScope" class="hint">全库待尾部择优的持久候选位置 —</div>
         <div class="hint">此处只读缓存摘要。独占空间、去重复用节省、回收量等精确值请到管理页按需审计，不自动扫描。</div>
       </div></section></section>
-      <section class="dash-pane" role="tabpanel" tabindex="0" id="pane-flags" aria-labelledby="tab-flags" hidden><section class="dash-group">
-        <header><h4>服务优化开关</h4><p>变更影响整个本机合成服务。</p></header>
+      <section class="dash-pane" role="tabpanel" tabindex="0" aria-describedby="diagnosticScrollHint" id="pane-flags" aria-labelledby="tab-flags" hidden><section class="dash-group">
+        <header><h4>服务优化开关</h4><p>仅服务空闲且本机权限允许时可修改；变更影响整个合成服务。</p></header>
+        <div class="opt-access" id="flagAccess" data-state="checking" role="status" aria-live="polite">
+          <span class="opt-access-badge" id="flagAccessBadge">只读</span>
+          <span id="flagAccessText">正在确认任务和服务端权限，暂不能修改。</span>
+        </div>
+        <div class="hint" id="flagNote" role="status"></div>
         <div class="opt-intro">
           <strong>同配置对照：开启相比关闭</strong>
           <span>第一列为该优化作用阶段；第二列为完整任务节省时间及占关闭时全任务墙钟时间的比例。</span>
@@ -697,11 +736,9 @@
           <header><div><div class="dash-kicker">优化原理与证据</div><h4 id="optInfoTitle">—</h4></div><button type="button" id="optInfoClose" aria-label="关闭优化说明">关闭</button></header>
           <div class="opt-popover-body" id="optInfoBody"></div>
         </aside>
-      <div class="hint">仅本机可调，作用于整个服务。连续补位需增量重复惩罚等条件；统计窗口随切换重置，重启恢复启动配置。</div>
-      <div class="hint" id="flagNote" role="status"></div></section></section>
+      <div class="hint">运行中的任务和停止收尾期间保持配置不变；说明、效果对照和当前开关状态仍可查看。已确认的真实开关变更由服务端统计口径刷新。</div></section></section>
+      <div class="dash-scroll-note" id="diagnosticScrollHint"><span><span aria-hidden="true">↕</span> 指标区独立滚动</span><span>切换保留浏览位置</span></div>
     </details>
-    <details class="dash-more dash-log"><summary>操作日志</summary>
-        <div id="log"></div></details>
     <dialog id="splitDialog" aria-labelledby="splitTitle">
       <div class="actions"><h3 id="splitTitle">语句预切分</h3><button id="splitClose" style="margin-left:auto">关闭</button></div>
       <p class="hint" id="splitScope"></p>
@@ -754,6 +791,19 @@
     log: []
   };
 
+  // Fail closed until jobs and server permission are confirmed. Page state is an immediate additional lock.
+  let changingFlag=false, flagRevision=0, flagReadSeq=0, flagJobEpoch=0, flagJobSeq=0, flagJobsPending=0;
+  let flagTask='unknown', flagServerEditable=null, flagServerReason='';
+  let flagStartInFlight=false, flagStopInFlight=false, flagStopIntent=false, flagRefreshQueued=false;
+  const switches=$$('[data-perf]');
+  // This checkbox is only a view of the server's ephemeral, task-bound shutdown promise.
+  const shutdownEndpoint='/api/v1/reader/batch/shutdown';
+  const shutdown={snapshot:null,readState:'checking',reason:'',receipt:'',receiptError:false,receiptTask:null,receiptArmed:null,
+    receivedAt:0,epoch:0,active:null,taskKey:null,saving:false,localTransition:false,request:null,poll:null};
+  const DIRECTORY_PARALLEL=3,DIRECTORY_TIMEOUT_MS=10000,COVERAGE_TIMEOUT_MS=60000,COVERAGE_MIN_INTERVAL_MS=10000,COVERAGE_ERROR_RETRY_MS=30000;
+  const directoryCache=new Map(),directoryQueue=[],coverageQueue=new Map();
+  let directoryActive=0,directoryRouteSupport=null,activeCoverage=null,coverageTimer=null,coverageNextAt=0;
+
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -785,9 +835,8 @@
     return set;
   }
   function selectedIndicesFor(bookId) {
-    return Array.from(readSelected(bookId))
-      .filter(index => rowsOf(bookId).some(row => Number(row.index) === Number(index)))
-      .sort((a, b) => a - b);
+    const valid=new Set(rowsOf(bookId).map(row=>Number(row.index)));
+    return Array.from(readSelected(bookId)).filter(index=>valid.has(Number(index))).sort((a,b)=>a-b);
   }
   function selectedChapterCount() {
     return pickedEntries().reduce((sum, entry) => sum + selectedIndicesFor(entry.bookId).length, 0);
@@ -809,7 +858,7 @@
     }, 0);
   }
   function selectedPendingChars() {
-    if(pickedEntries().some(e=>!e.pendingStatusKnown||e.loading||e.error||rowsOf(e.bookId).some(r=>readSelected(e.bookId).has(Number(r.index))&&chapterCoverage(r).source==='unavailable')))return null;
+    if(pickedEntries().some(e=>e.loading||e.error||(readSelected(e.bookId).size>0&&(!e.pendingStatusKnown||rowsOf(e.bookId).some(r=>readSelected(e.bookId).has(Number(r.index))&&chapterCoverage(r).source==='unavailable')))))return null;
     return pickedEntries().reduce((sum, entry) => {
       const set = readSelected(entry.bookId);
       return sum + rowsOf(entry.bookId).reduce((acc, row) => {
@@ -819,7 +868,7 @@
     }, 0);
   }
   function selectedPendingSentences() {
-    if(pickedEntries().some(e=>!e.pendingStatusKnown||e.loading||e.error||rowsOf(e.bookId).some(r=>readSelected(e.bookId).has(Number(r.index))&&chapterCoverage(r).source==='unavailable')))return null;
+    if(pickedEntries().some(e=>e.loading||e.error||(readSelected(e.bookId).size>0&&(!e.pendingStatusKnown||rowsOf(e.bookId).some(r=>readSelected(e.bookId).has(Number(r.index))&&chapterCoverage(r).source==='unavailable')))))return null;
     return pickedEntries().reduce((sum, entry) => {
       const set = readSelected(entry.bookId);
       return sum + rowsOf(entry.bookId).reduce((acc, row) => {
@@ -833,7 +882,7 @@
     const text = await res.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (e) { data = {}; }
-    if (!res.ok) throw new Error(data.error || data.detail || data.message || (res.status + ' ' + res.statusText));
+    if (!res.ok) {const error=new Error(data.error || data.detail || data.message || (res.status + ' ' + res.statusText));error.status=res.status;throw error;}
     return data;
   }
   function storageGet(key) {
@@ -989,10 +1038,11 @@
     }
   }
 
-  function updateStartButton() {return visualCommit('updateStartButton',()=>updateStartButtonVisual());}
+  function updateStartButton() {renderFlagControls();renderShutdown();return visualCommit('updateStartButton',()=>updateStartButtonVisual());}
   function updateStartButtonVisual() {
     const hasSelection = pickedEntries().some(e=>!e.revisionChanged&&e.ready&&e.registered&&!e.loading&&!e.error&&selectedIndicesFor(e.bookId).length>0);
-    $('#startBtn').disabled = S.running || S.uploading || !hasSelection || !S.voiceId;
+    const incompleteDirectory=pickedEntries().some(e=>!e.directoryReady||e.loading||e.error||e.revisionChanged||!e.registered);
+    $('#startBtn').disabled = S.running || S.uploading || changingFlag || incompleteDirectory || !hasSelection || !S.voiceId;
     $('#stopBtn').disabled = !S.running;
     $('#voice').disabled = S.running || !S.voices.length;
     $('#profile').disabled = S.running || !S.profiles.length;
@@ -1015,19 +1065,21 @@
     return {bookId:key,ttsBookId:content,canonicalRef:meta?.canonical_ref||meta?.work_id||'',
       name:meta?.name||meta?.title||key,md5:catalogMd5(meta),chapters:[],job:null,
       variantId:meta?.variant_id||'',voiceId:'',ready:meta?.ready!==false&&meta?.complete!==false,
-      registered:meta?.registered===null?null:meta?.registered!==false,loading:true,error:'',revisionChanged:false};
+      registered:meta?.registered===null?null:meta?.registered!==false,loading:true,error:'',revisionChanged:false,
+      directoryReady:false,directoryRequest:0,directoryController:null,directoryPromise:null,directoryAttemptAt:0,
+      pendingStatusKnown:false,coverageKey:'',coverageState:'idle',coverageError:'',coverageAt:0};
   }
   function reconcileCanonicalSelection(books){
     if(S.running||S.uploading)return;
     for(const entry of pickedEntries()){
       const fresh=books.find(b=>catalogKey(b)===entry.bookId);
       if(!entry.canonicalRef)continue;
-      if(!fresh){entry.revisionChanged=true;entry.error='书目已不在当前统一目录';entry.loading=false;S.selectedChapters.set(entry.bookId,new Set());continue;}
+      if(!fresh){entry.directoryController?.abort();entry.revisionChanged=true;entry.error='书目已不在当前统一目录';entry.loading=false;S.selectedChapters.set(entry.bookId,new Set());continue;}
       const next=catalogContentId(fresh),md5=catalogMd5(fresh);
       if(next===entry.ttsBookId && !entry.revisionChanged && entry.registered===null && fresh.registered!==null){entry.registered=fresh.registered!==false;entry.error='';entry.loading=true;}
       if(next && next!==entry.ttsBookId){
         // Never shift chapter indexes or restart an old task on changed prose.
-        entry.statusRequest=(entry.statusRequest||0)+1;
+        entry.directoryController?.abort();
         Object.assign(entry,makePickedEntry(fresh,entry.bookId),{loading:false,revisionChanged:true,error:'正文已更新，请重新选择此书与章节'});
         S.selectedChapters.set(entry.bookId,new Set());
       }
@@ -1128,7 +1180,7 @@
   }
 
   window.addEventListener('book-catalog-changed',()=>{if(!document.hidden&&!S.running)loadLocalBooks();});
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!S.running)loadLocalBooks();});
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(!S.running)loadLocalBooks();pumpCoverage();}});
   function setBookSourceUI(mode) {
     S.bookSource = mode === 'local' ? 'local' : 'upload';
     visualCommit('book-source-mode',()=>{
@@ -1173,8 +1225,15 @@
     return entry.registerPromise;
   }
   function removePickedBook(bookId) {
-    S.picked.delete(bookId);
-    S.selectedChapters.delete(bookId);
+    const entry=S.picked.get(bookId);
+    if(entry){entry.directoryController?.abort();entry.directoryRequest++;coverageQueue.delete(bookId);}
+    S.picked.delete(bookId);S.selectedChapters.delete(bookId);
+    pumpCoverage();
+  }
+
+  function clearPickedEntries(){
+    for(const entry of pickedEntries()){entry.directoryController?.abort();entry.directoryRequest++;}
+    coverageQueue.clear();S.picked=new Map();S.selectedChapters=new Map();
   }
 
   function makeElement(tag,cls,text){
@@ -1204,16 +1263,45 @@
   }
 
   function batchVariantId(voice) {return (String(voice||'default').trim()+'-s0100').replace(/[^A-Za-z0-9_-]+/g,'-').replace(/^[-_]+|[-_]+$/g,'').slice(0,80);}
-  function applyStatusRows(entry, data) {
-    const rows = Array.isArray(data.chapters) ? data.chapters : [];
+  function directoryRows(data){
+    if(!Array.isArray(data?.chapters))throw new Error('服务端未返回有效章节目录');
+    const seen=new Set();
+    return data.chapters.map(row=>{
+      const index=Number(row?.index),chars=Number(row?.chars),sentences=Number(row?.sentences);
+      if(row?.index==null||row?.index===''||row?.chars==null||row?.chars===''||row?.sentences==null||row?.sentences===''||!Number.isInteger(index)||index<0||seen.has(index)||
+          !Number.isInteger(chars)||chars<0||!Number.isInteger(sentences)||sentences<0)throw new Error('章节目录存在缺失或无效计数');
+      seen.add(index);
+      return {index,title:String(row.title||''),chars,sentences,md5:String(row.md5||'')};
+    }).sort((a,b)=>a.index-b.index);
+  }
+  function applyDirectoryRows(entry,data){
+    const rows=directoryRows(data);
+    entry.chapters=rows;entry.name=data.name||entry.name;entry.md5=catalogMd5(data)||entry.md5;
+    entry.directoryReady=true;entry.loading=false;entry.error='';entry.pendingStatusKnown=false;
+    entry.coverageState='idle';entry.coverageKey='';entry.coverageError='';entry.coverageAt=0;
+    const valid=new Set(rows.map(row=>row.index)),selected=S.selectedChapters.get(entry.bookId);
+    if(entry.selectAllOnLoad===true||(!selected&&entry.selectAllOnLoad!==false))S.selectedChapters.set(entry.bookId,new Set(valid));
+    else if(entry.selectAllOnLoad===false)S.selectedChapters.set(entry.bookId,new Set());
+    else if(selected)for(const index of Array.from(selected)){if(!valid.has(index))selected.delete(index);}
+    delete entry.selectAllOnLoad;
+  }
+  function applyStatusRows(entry,data){
+    const rows=directoryRows(data),sourceRows=new Map(data.chapters.map(r=>[Number(r.index),r]));
+    if(!entry.directoryReady)applyDirectoryRows(entry,data);
+    if(rows.length!==entry.chapters.length||rows.some((r,i)=>r.index!==entry.chapters[i].index||r.chars!==entry.chapters[i].chars||
+        r.sentences!==entry.chapters[i].sentences||(r.md5&&entry.chapters[i].md5&&r.md5!==entry.chapters[i].md5)))
+      throw new Error('章节语料状态与目录版本不一致，请重新选择此书');
     const target=batchVariantId(S.voiceId);
     const same=!!S.voiceId&&data.voice_id===S.voiceId&&Number(data.speed)===1.0&&data.variant_id===target;
     const coverageScope=data.coverage_variant_id===target&&String(data.coverage_profile??'')===String(S.profileId??'');
     const knownMissing=Array.isArray(data.voices)&&!data.voices.some(v=>v.variant_id===target);
-    entry.pendingStatusKnown=same||coverageScope||knownMissing;
-    entry.statusVoice=S.voiceId;entry.statusProfile=S.profileId;
-    entry.chapters=rows.map(row=>{
-      const r=same?{...row}:{...row,done_chars:0,done_sentences:0,chunks_done:0,chunks_total:row.chunks_total||0,ready:false,stale:false};
+    entry.chapters=entry.chapters.map(meta=>{
+      const row=sourceRows.get(meta.index);
+      // Only the immutable directory fields win. The previous row also carries
+      // older coverage; spreading it would overwrite new durable progress.
+      const directory={index:meta.index,title:meta.title,chars:meta.chars,sentences:meta.sentences,md5:meta.md5||String(row.md5||'')};
+      const r=same?{...row,...directory}:{...row,...directory,done_chars:knownMissing?0:null,done_sentences:knownMissing?0:null,
+        chunks_done:knownMissing?0:null,chunks_total:row.chunks_total??null,ready:false,stale:false};
       if(Object.hasOwn(row,'coverage_known')&&!coverageScope){
         r.coverage_known=false;r.coverage_chars=null;r.coverage_sentences=null;
         r.checkpoint_chars=null;r.checkpoint_parts=null;r.checkpoint_sentences=null;r.checkpoint_partial_sentences=null;
@@ -1221,22 +1309,10 @@
       }
       return r;
     });
-    entry.name = data.name || entry.name;
-    entry.md5 = catalogMd5(data) || entry.md5;
-    entry.variantId = data.variant_id || '';
-    entry.voiceId = data.voice_id || '';
-    entry.job = same ? (data.job || null) : null;
-    entry.error = '';
-    entry.loading = false;
-    const set = S.selectedChapters.get(entry.bookId);
-    if (!set) {
-      S.selectedChapters.set(entry.bookId, new Set(entry.chapters.map(row => Number(row.index))));
-    } else {
-      const valid = new Set(entry.chapters.map(row => Number(row.index)));
-      for (const index of Array.from(set)) {
-        if (!valid.has(index)) set.delete(index);
-      }
-    }
+    entry.pendingStatusKnown=same||coverageScope||knownMissing;
+    entry.statusVoice=S.voiceId;entry.statusProfile=S.profileId;
+    entry.variantId=data.variant_id||'';entry.voiceId=data.voice_id||'';
+    entry.job=same?(data.job||null):null;
   }
 
   /* CHAPTER_PENDING_BEGIN */
@@ -1261,8 +1337,13 @@
       ' / '+(soft.chars!==null?fmtInt(soft.chars)+' 字':'字数未知');
   }
   function chapterBadge(entry,row) {
-    if(!entry||!row||entry.loading||entry.revisionChanged||entry.error||!entry.pendingStatusKnown)
-      return {label:entry?.loading?'读取状态…':'本地已有数据 —（未核对）',cls:'',title:'未取得选定正文、音色和配置的有效状态。'};
+    if(!entry||!row||entry.loading||entry.revisionChanged||entry.error||!entry.pendingStatusKnown){
+      const state=entry?.coverageState;
+      return {label:entry?.loading?'目录加载中…':state==='queued'||state==='loading'?'已有语料加载中…':
+        state==='error'?'已有语料核对失败':'本地已有数据 —（未核对）',
+        cls:entry?.loading||state==='queued'||state==='loading'?'loading':state==='error'?'error':'',
+        title:entry?.coverageError||'章节目录与语料覆盖独立读取，未取得同正文、音色和配置的有效覆盖时不显示0%。'};
+    }
     const cov=chapterCoverage(row),soft=chapterSoftPending(row),total=Number(row.chars||0);
     let pct=row.ready===true?100:cov.chars!==null&&total>0?Math.max(0,Math.min(100,cov.chars/total*100)):
       validChapterCount(row.chunks_done)&&Number(row.chunks_total)>0?Math.min(100,Number(row.chunks_done)/Number(row.chunks_total)*100):null;
@@ -1275,21 +1356,22 @@
       cov.source==='unavailable'?' · 断点未核对':cov.source==='published'?' · 未含句级断点':'';
     const title=cov.source==='coverage'?'按同一正文、音色、配置统计已发布与持久片段覆盖（包含片段字数分摊）。已覆盖 '+fmtInt(cov.chars)+' / '+fmtInt(total)+' 字；其中未发布断点 '+(validChapterCount(row.checkpoint_chars)?fmtInt(row.checkpoint_chars):'—')+' 字、'+(validChapterCount(row.checkpoint_parts)?fmtInt(row.checkpoint_parts):'—')+' 片。已持久不等于整块可读。':
       '发布口径：只计算已发布块，旧服务或句级断点未核对时不当作全部本地语料。';
-    return {label:prefix+percentage+suffix,cls:row.ready===true&&!soft.pending?'done':displayed>0||soft.pending?'partial':'',
+    return {label:prefix+percentage+suffix+(entry.coverageState==='refreshing'?' · 更新中':entry.coverageState==='error'?' · 上次核对':''),cls:row.ready===true&&!soft.pending?'done':displayed>0||soft.pending?'partial':'',
       title:title+(soft.pending?' 其中有效偏慢候选 '+chapterSoftLabel(soft)+'，已经持久保存，需尾部择优定稿后才可发布音轨块。此字数已包含在覆盖字数内，不另加。':'')};
   }
 
   function chapterPendingSummary(entry,selected,overwrite=false) {
     const set=selected||new Set();
-    if(entry.loading)return {known:false,label:'正在读取待完成量…'};
+    if(entry.loading)return {known:false,label:'正在读取章节目录…'};
     if(entry.revisionChanged)return {known:false,label:'正文已更新，请取消后重新勾选此书'};
-    if(entry.error)return {known:false,label:'待完成量未知（状态读取失败）'};
+    if(entry.error)return {known:false,label:'章节目录读取失败 · 可重试'};
     const rows=(entry.chapters||[]).filter(r=>set.has(Number(r.index)));
     if(!rows.length)return {known:true,chapters:0,chars:0,label:'已选 0 章 · 待完成 0 章 · 0 字'};
     const valid=validChapterCount;
     if((!overwrite && (!entry.pendingStatusKnown || entry.statusVoice!==S.voiceId || (entry.statusProfile!==undefined&&entry.statusProfile!==S.profileId))) ||
       rows.some(r=>!valid(r.chars)||(!overwrite&&(!valid(chapterCoverage(r).chars)||chapterCoverage(r).source==='unavailable'||!valid(r.chunks_total)||!valid(r.chunks_done)))))
-      return {known:false,label:'已选 '+rows.length+' 章 · 待完成量未知'};
+      return {known:false,label:'已选 '+rows.length+' 章 · '+(entry.coverageState==='queued'||entry.coverageState==='loading'?'已有语料加载中…':
+        entry.coverageState==='error'?'覆盖读取失败 · 待完成量未知':'待完成量未知')};
     const chapters=rows.filter(r=>overwrite?Number(r.chars)>0:r.ready!==true&&(Number(r.chunks_total)>0?Number(r.chunks_done)<Number(r.chunks_total):Number(r.chars)>0)).length;
     const chars=rows.reduce((sum,r)=>sum+(overwrite?Number(r.chars):Math.max(0,Number(r.chars)-chapterCoverage(r).chars)),0);
     const softRows=overwrite?[]:rows.filter(r=>r.ready!==true).map(chapterSoftPending);
@@ -1301,13 +1383,14 @@
     const legacy=!overwrite&&rows.some(r=>r.ready!==true&&chapterCoverage(r).source==='published');
     return {known:true,chapters,chars,label:'已选 '+rows.length+' 章 · 待完成 '+fmtInt(chapters)+' 章 · '+(softCount?'缺失待补齐 ':'待合成 ')+fmtInt(chars)+' 字'+
       (softCount?' · 已持久待尾部择优（'+fmtInt(softCount)+' 章，'+softUnits('parts')+' / '+softUnits('chars')+'）':'')+
-      (assembling?' · '+fmtInt(assembling)+' 章待组装':'')+(legacy?'（发布口径，未含断点）':'')};
+      (assembling?' · '+fmtInt(assembling)+' 章待组装':'')+(legacy?'（发布口径，未含断点）':'')+(entry.coverageState==='refreshing'?' · 更新中':entry.coverageState==='error'?' · 上次核对':'')};
   }
   function updateBookPendingHeaders() {return visualCommit('updateBookPendingHeaders',()=>updateBookPendingHeadersVisual());}
   function updateBookPendingHeadersVisual() {
     $$('#chapterList [data-book-group]').forEach(group=>{
       const entry=S.picked.get(group.dataset.bookGroup),hint=group.querySelector('.chapter-book-head .hint');
       if(entry && hint)stableText(hint, chapterPendingSummary(entry,readSelected(entry.bookId)).label);
+      if(entry&&group._parts?.retry)updateChapterRetry(entry,group._parts.retry);
     });
   }
   /* CHAPTER_PENDING_END */
@@ -1318,13 +1401,15 @@
     const pickedChapters = entries.reduce(
       (sum, entry) => sum + selectedIndicesFor(entry.bookId).length, 0
     );
+    const waiting=entries.filter(e=>e.loading).length,failed=entries.filter(e=>e.error||e.revisionChanged).length;
+    const incomplete=entries.some(e=>!e.directoryReady);
     stableText($('#chapterHint'), entries.length
-      ? '已选 ' + entries.length + ' 本 · ' + pickedChapters + '/' + totalChapters + ' 章 · ' +
-        fmtInt(selectedChars()) + ' 字'
+      ? '已选 ' + entries.length + ' 本 · '+(incomplete?'已加载 '+pickedChapters+'/'+totalChapters+' 章':' '+pickedChapters+'/'+totalChapters+' 章')+
+        ' · '+fmtInt(selectedChars())+' 字'+(waiting?' · '+waiting+' 本目录加载中':'')+(failed?' · '+failed+' 本目录异常':'')
       : '上传或选择电子书后可选择要合成的章节');
     const all = $('#allChapters');
-    all.checked = totalChapters > 0 && pickedChapters === totalChapters;
-    all.indeterminate = pickedChapters > 0 && pickedChapters < totalChapters;
+    all.checked = !incomplete&&totalChapters > 0 && pickedChapters === totalChapters;
+    all.indeterminate = pickedChapters > 0 && (incomplete||pickedChapters < totalChapters);
     all.disabled = S.running || S.uploading || !totalChapters;
     $$('#chapterList input[data-book-all]').forEach(cb => {
       const bookId = cb.dataset.bookAll;
@@ -1355,9 +1440,10 @@
   }
   function updateChapterProgressUI() {return visualCommit('updateChapterProgressUI',()=>updateChapterProgressUIVisual());}
   function updateChapterProgressUIVisual() {
+    const indexes=new Map(pickedEntries().map(entry=>[entry.bookId,new Map(rowsOf(entry.bookId).map(row=>[Number(row.index),row]))]));
     $$('#chapterList [data-chapter-pct]').forEach(el=>{
       const entry=S.picked.get(el.dataset.book);
-      const row=entry?rowsOf(entry.bookId).find(item=>Number(item.index)===Number(el.dataset.chapterPct)):null;
+      const row=indexes.get(el.dataset.book)?.get(Number(el.dataset.chapterPct));
       updateChapterBadge(el,entry,row);
     });
     updateBookPendingHeaders();
@@ -1377,6 +1463,13 @@
     stableRows(box._list,issues.map((message,i)=>({key:String(i)+'-'+message,message})),()=>makeElement('li'),(li,item)=>stableText(li,item.message));
   }
 
+  function updateChapterRetry(entry,button){
+    const directory=Boolean(entry.error&&!entry.revisionChanged&&!entry.loading);
+    const coverage=entry.coverageState==='error'&&entry.directoryReady&&!entry.revisionChanged;
+    stableHidden(button,!directory&&!coverage);button.disabled=entry.loading;
+    stableText(button,directory?'重试目录':'重试覆盖');
+    stableAttr(button,'title',entry.error||entry.coverageError||'重新核对');
+  }
   function renderChapterList() {return visualCommit('renderChapterList',()=>renderChapterListVisual());}
   function renderChapterListVisual() {
     const box=$('#chapterList'),entries=pickedEntries();
@@ -1384,13 +1477,13 @@
     stableRows(box,groups,group=>{
       if(group.empty)return makeElement('div','hint','上传或勾选已收录电子书后列出章节');
       const el=makeElement('div','chapter-book'),head=makeElement('div','chapter-book-head'),label=makeElement('label','chapter-book-title'),
-        choose=makeElement('input'),title=makeElement('span'),hint=makeElement('span','hint'),toggle=makeElement('button','chapter-toggle'),
+        choose=makeElement('input'),title=makeElement('span'),hint=makeElement('span','hint'),toggle=makeElement('button','chapter-toggle'),retry=makeElement('button','chapter-retry'),
         body=makeElement('div','chapter-book-body');
       el.dataset.bookGroup=group.entry.bookId;choose.type='checkbox';choose.dataset.bookAll=group.entry.bookId;
       label.append(choose,title);toggle.type='button';toggle.dataset.toggleBook=group.entry.bookId;
       body.id='chapters-'+group.entry.bookId;stableAttr(toggle,'aria-controls',body.id);
       hint.title='按选中音色与语料配置的实际覆盖统计；已有句级断点与完整块将复用。';
-      head.append(label,hint,toggle);el.append(head,body);el._parts={title,hint,toggle,body};return el;
+      retry.type='button';retry.dataset.retryChapter=group.entry.bookId;head.append(label,hint,retry,toggle);el.append(head,body);el._parts={title,hint,toggle,retry,body};return el;
     },(el,group)=>{
       if(group.empty)return;
       const entry=group.entry,bookId=entry.bookId,rows=rowsOf(bookId),parts=el._parts;
@@ -1398,8 +1491,8 @@
       stableText(parts.title,'《'+(entry.name||bookId)+'》');
       stableText(parts.hint,chapterPendingSummary(entry,readSelected(bookId)).label);
       stableText(parts.toggle,collapsed?'展开':'折叠');stableAttr(parts.toggle,'aria-expanded',String(!collapsed));
-      stableHidden(parts.body,collapsed);
-      const error=entry.error?'读取章节失败：'+entry.error:entry.loading&&!rows.length?'正在读取章节…':!rows.length?'这本书还没有章节':'';
+      stableHidden(parts.body,collapsed);updateChapterRetry(entry,parts.retry);
+      const error=entry.error?'读取章节目录失败：'+entry.error:entry.loading&&!rows.length?'正在读取章节目录…':!rows.length?'这本书还没有章节':'';
       const chapterRows=[...(error?[{key:'__message',error}]:[]),...rows.map(row=>({key:String(row.index),row}))];
       stableRows(parts.body,chapterRows,item=>{
         if(item.error)return makeElement('div','hint');
@@ -1456,7 +1549,9 @@
         const known=entry.pendingStatusKnown&&!entry.loading&&!entry.error&&!rows.some(r=>chapterCoverage(r).source==='unavailable');
         const soft=rows.map(chapterSoftPending).filter(v=>v.pending);
         stableText(status,'待合成 · ');stableText(count,(known?fmtInt(pendingChars)+' 字 / '+fmtInt(pendingSentences)+' 句':'剩余量未知')+'（已选 '+rows.length+' 章）');
-        stableText(message,known&&soft.length?' · '+fmtInt(soft.length)+' 章已有慢速候选待尾部择优':'');stableText(failure,'');button.disabled=true;stableHidden(button,true);
+        stableText(message,(known&&soft.length?' · '+fmtInt(soft.length)+' 章已有慢速候选待尾部择优':'')+
+          (known&&entry.coverageState==='refreshing'?' · 更新中':known&&entry.coverageState==='error'?' · 上次核对':''));
+        stableText(failure,'');button.disabled=true;stableHidden(button,true);
       }
     });
   }
@@ -1524,45 +1619,173 @@
     }
   }
 
-  async function refreshAllStatus(options) {
-    const opts = options || {};
-    const entries = pickedEntries();
-    if (!entries.length || !S.voiceId) {
-      if (opts.rebuild) renderChapterList();
-      updateChapterSummary();
-      renderBookProgress();
-      return;
-    }
-    const voice=S.voiceId,profile=S.profileId,now=Date.now();
-    const requested=opts.periodic?entries.filter(entry=>!entry.statusFetchedAt||now-entry.statusFetchedAt>=10000):entries;
-    if(!requested.length)return;
-    await Promise.all(requested.map(async entry=>{
-      entry.statusFetchedAt=now;
-      const token=(entry.statusRequest||0)+1;entry.statusRequest=token;
-      const current=()=>S.picked.get(entry.bookId)===entry && S.voiceId===voice && S.profileId===profile && entry.statusRequest===token;
-      try {
-        if(entry.revisionChanged)return;
-        await ensureCanonicalRegistered(entry);
-        if(!current())return;
-        const expected=entry.ttsBookId;
-        const data=await api('/api/v1/reader/books/'+encodeURIComponent(expected)+
-          '/status?voice='+encodeURIComponent(batchVariantId(voice))+'&include_checkpoints=true&profile='+encodeURIComponent(profile||''));
-        if(!current()||entry.ttsBookId!==expected)return;
-        if(data.book_id && data.book_id!==expected)throw new Error('章节状态属于其他正文版本，请刷新');
-        applyStatusRows(entry,data);
-      } catch (err) {
-        if (!current()) return;
-        entry.loading = false;
-        entry.error = err.message;
-        if (!opts.quiet) addLog('读取《' + (entry.name || entry.bookId) + '》状态失败：' + err.message);
-      }
-    }));
-    if(S.voiceId!==voice||S.profileId!==profile)return;
-    renderChapterList();
-    renderBookInfo(opts.hint || '');
-    renderBookProgress();
-    if (opts.showJob) renderJob(null, false);
+  /* CHAPTER_LOADING_BEGIN */
+  const chapterScopeKey=entry=>JSON.stringify([entry.ttsBookId,entry.md5,S.voiceId,S.profileId||'']);
+  const directoryKey=entry=>entry.md5?entry.ttsBookId+'|'+entry.md5:'';
+  function ownsChapterEntry(entry){return S.picked.get(entry.bookId)===entry&&!entry.revisionChanged;}
+  function renderChapterData(rebuild=false,hint=''){
+    if(rebuild)renderChapterList();else{updateChapterProgressUI();updateChapterSummary();}
+    renderBookInfo(hint);renderBookProgress();
   }
+  function rememberDirectory(entry,data){
+    const key=directoryKey(entry);if(!key)return;
+    directoryCache.delete(key);directoryCache.set(key,{name:data.name||entry.name,book_md5:entry.md5,chapters:directoryRows(data)});
+    while(directoryCache.size>24)directoryCache.delete(directoryCache.keys().next().value);
+  }
+  function verifyChapterIdentity(entry,data,expected){
+    if(data?.book_id&&data.book_id!==expected)throw new Error('章节状态属于其他正文版本，请刷新');
+    const md5=catalogMd5(data);
+    if(entry.md5&&md5&&entry.md5!==md5)throw new Error('正文版本已变化，请重新勾选此书');
+  }
+  async function readChapterDirectory(entry,expected,signal){
+    const path='/api/v1/reader/books/'+encodeURIComponent(expected);
+    if(directoryRouteSupport!==false){
+      try{
+        const data=await api(path+'/chapters',{signal});
+        if(Array.isArray(data.chapters)){directoryRouteSupport=true;return data;}
+      }catch(error){if(![404,405].includes(error.status))throw error;}
+    }
+    // Compatibility until the pure directory endpoint is deployed: no checkpoint scan.
+    const data=await api(path+'/status?include_checkpoints=false'+(S.voiceId?'&voice='+encodeURIComponent(batchVariantId(S.voiceId)):''),{signal});
+    if(Array.isArray(data.chapters))directoryRouteSupport=false;
+    return data;
+  }
+  function pumpDirectories(){
+    while(directoryActive<DIRECTORY_PARALLEL&&directoryQueue.length){
+      const task=directoryQueue.shift(),entry=task.entry;
+      if(!task.current()){task.resolve(false);continue;}
+      directoryActive++;
+      void (async()=>{
+        let controller=null,timer=null,timedOut=false;
+        try{
+          await ensureCanonicalRegistered(entry);
+          if(!task.current())return;
+          const cached=directoryCache.get(directoryKey(entry));
+          if(cached){applyDirectoryRows(entry,cached);}
+          else{
+            controller=new AbortController();entry.directoryController=controller;
+            timer=setTimeout(()=>{timedOut=true;controller.abort();},DIRECTORY_TIMEOUT_MS);
+            const data=await readChapterDirectory(entry,task.expected,controller.signal);
+            if(!task.current())return;
+            verifyChapterIdentity(entry,data,task.expected);
+            applyDirectoryRows(entry,data);rememberDirectory(entry,data);
+          }
+          renderChapterData(true,task.hint);
+          queueCoverage(entry,{periodic:task.periodic,force:task.force});
+        }catch(error){
+          if(!task.current())return;
+          entry.loading=false;entry.directoryReady=false;
+          entry.error=timedOut?'章节目录请求超时，请重试':String(error.message||error);
+          if(!task.quiet)addLog('读取《'+entry.name+'》章节目录失败：'+entry.error);
+          renderChapterData(true,task.hint);
+        }finally{
+          if(timer!==null)clearTimeout(timer);
+          if(entry.directoryController===controller)entry.directoryController=null;
+          if(entry.directoryPromise===task.promise)entry.directoryPromise=null;
+          directoryActive--;task.resolve(entry.directoryReady);pumpDirectories();
+        }
+      })();
+    }
+  }
+  function requestChapterDirectory(entry,opts={}){
+    if(!ownsChapterEntry(entry)||entry.directoryReady)return Promise.resolve(entry.directoryReady);
+    if(entry.directoryPromise)return entry.directoryPromise;
+    if(entry.error&&!opts.retryDirectory)return Promise.resolve(false);
+    const expected=entry.ttsBookId,token=++entry.directoryRequest;
+    const current=()=>ownsChapterEntry(entry)&&entry.ttsBookId===expected&&entry.directoryRequest===token;
+    entry.loading=true;entry.error='';
+    let resolve;const promise=new Promise(r=>{resolve=r;});
+    entry.directoryPromise=promise;
+    directoryQueue.push({entry,expected,current,promise,resolve,quiet:opts.quiet,hint:opts.hint||'',periodic:opts.periodic,force:opts.forceCoverage});
+    pumpDirectories();return promise;
+  }
+  function invalidateCoverageScope(entry){
+    const key=chapterScopeKey(entry);
+    if(entry.coverageKey===key)return key;
+    entry.coverageKey=key;entry.pendingStatusKnown=false;entry.coverageState='idle';entry.coverageError='';entry.coverageAt=0;
+    const queued=coverageQueue.get(entry.bookId);if(queued&&queued.entry===entry)coverageQueue.delete(entry.bookId);
+    return key;
+  }
+  function coverageCurrent(task){
+    const entry=task.entry;
+    return ownsChapterEntry(entry)&&entry.directoryReady&&entry.coverageKey===task.key&&chapterScopeKey(entry)===task.key&&entry.ttsBookId===task.expected;
+  }
+  function coverageWanted(entry){
+    return readSelected(entry.bookId).size>0||!S.collapsedBooks.has(entry.bookId)||S.batch?.current_book_id===entry.ttsBookId;
+  }
+  function queueCoverage(entry,{periodic=false,force=false}={}){
+    if(!ownsChapterEntry(entry)||!entry.directoryReady||!entry.registered||!S.voiceId)return;
+    const key=invalidateCoverageScope(entry);
+    if(!coverageWanted(entry)&&!force)return;
+    if(activeCoverage?.entry===entry&&activeCoverage.key===key){if(force)activeCoverage.refreshAgain=true;return;}
+    const queued=coverageQueue.get(entry.bookId);
+    if(queued?.entry===entry&&queued.key===key)return;
+    const elapsed=Date.now()-(entry.coverageAt||0);
+    if(!force&&(entry.coverageState==='ready'&&(!periodic||elapsed<COVERAGE_MIN_INTERVAL_MS)||
+      entry.coverageState==='error'&&(!periodic||elapsed<COVERAGE_ERROR_RETRY_MS)))return;
+    entry.coverageState=entry.pendingStatusKnown?'refreshing':'queued';entry.coverageError='';
+    coverageQueue.set(entry.bookId,{entry,key,voice:S.voiceId,profile:S.profileId,expected:entry.ttsBookId,force,refreshAgain:false});
+    renderChapterData(false);pumpCoverage();
+  }
+  function coveragePriority(task,visible){
+    const e=task.entry;
+    return (visible.has(e.bookId)?8:0)+(readSelected(e.bookId).size?4:0)+(!S.collapsedBooks.has(e.bookId)?2:0)+
+      (S.batch?.current_book_id===e.ttsBookId?16:0)+(task.force?1:0);
+  }
+  function pumpCoverage(){
+    if(activeCoverage||coverageTimer!==null||document.hidden)return;
+    for(const [id,task] of coverageQueue){
+      if(!coverageCurrent(task)||(!task.force&&!coverageWanted(task.entry))){
+        coverageQueue.delete(id);if(coverageCurrent(task))task.entry.coverageState=task.entry.pendingStatusKnown?'ready':'idle';
+      }
+    }
+    if(!coverageQueue.size)return;
+    const delay=Math.max(0,coverageNextAt-Date.now());
+    if(delay){coverageTimer=setTimeout(()=>{coverageTimer=null;pumpCoverage();},delay);return;}
+    const list=$('#chapterList')?.getBoundingClientRect(),visible=new Set();
+    if(list)for(const g of $$('#chapterList [data-book-group]')){
+      const r=g.getBoundingClientRect();
+      if(r.bottom>Math.max(0,list.top)&&r.top<Math.min(innerHeight,list.bottom))visible.add(g.dataset.bookGroup);
+    }
+    const task=[...coverageQueue.values()].sort((a,b)=>coveragePriority(b,visible)-coveragePriority(a,visible))[0];
+    coverageQueue.delete(task.entry.bookId);activeCoverage=task;
+    const entry=task.entry;entry.coverageState=entry.pendingStatusKnown?'refreshing':'loading';renderChapterData(false);
+    void (async()=>{
+      const controller=new AbortController();let timedOut=false;
+      const timer=setTimeout(()=>{timedOut=true;controller.abort();},COVERAGE_TIMEOUT_MS);
+      try{
+        const data=await api('/api/v1/reader/books/'+encodeURIComponent(task.expected)+'/status?voice='+
+          encodeURIComponent(batchVariantId(task.voice))+'&include_checkpoints=true&profile='+encodeURIComponent(task.profile||''),{signal:controller.signal});
+        if(!coverageCurrent(task))return;
+        verifyChapterIdentity(entry,data,task.expected);applyStatusRows(entry,data);
+        entry.coverageState='ready';entry.coverageError='';entry.coverageAt=Date.now();
+      }catch(error){
+        if(!coverageCurrent(task))return;
+        entry.coverageState='error';entry.coverageError=timedOut?'覆盖核对超时，请重试':String(error.message||error);entry.coverageAt=Date.now();
+      }finally{
+        clearTimeout(timer);activeCoverage=null;
+        // Do not abort live heavy work on a voice/book change: the synchronous server computation may still be running.
+        // Timeout is exceptional; wait longer before admitting another expensive coverage request.
+        coverageNextAt=Date.now()+(timedOut?15000:200);
+        if(coverageCurrent(task)){renderChapterData(false);if(task.refreshAgain)queueCoverage(entry,{force:true});}
+        pumpCoverage();
+      }
+    })();
+  }
+  async function refreshAllStatus(options={}){
+    const entries=pickedEntries(),force=options.forceCoverage===true||options.periodic===false;
+    const waits=[];
+    for(const entry of entries){
+      if(entry.revisionChanged)continue;
+      if(entry.directoryReady){queueCoverage(entry,{periodic:options.periodic===true,force});continue;}
+      waits.push(requestChapterDirectory(entry,{...options,forceCoverage:force}));
+    }
+    if(options.rebuild)renderChapterData(true,options.hint||'');
+    // Await only lightweight metadata; expensive coverage is never on task-poll or selection critical path.
+    if(waits.length)await Promise.all(waits);
+    if(options.showJob)renderJob(null,false);
+  }
+  /* CHAPTER_LOADING_END */
 
   async function applyBatchVoiceProfile(batch) {
     let changed = false;
@@ -1590,8 +1813,7 @@
     const opts = options || {};
     const items = Array.isArray(batch.items) ? batch.items : [];
     if (replace) {
-      S.picked = new Map();
-      S.selectedChapters = new Map();
+      clearPickedEntries();
     }
     for (const item of items) {
       const contentId=String(item.book_id||'');if(!contentId)continue;
@@ -1641,20 +1863,15 @@
       optionsChanged = true;
     }
     if (optionsChanged) setOptionsUI();
-    S.picked = new Map();
-    S.selectedChapters = new Map();
+    clearPickedEntries();
     const current=S.books.find(book=>catalogContentId(book)===job.book_id);
     addPickedBook({...current,work_id:job.work_id||current?.work_id,book_id:job.book_id,tts_book_id:job.book_id,name:job.book_name||job.book_id,registered:true,ready:true,complete:true});
     renderLocalBooks();
     renderChapterList();
     try {
-      const voiceQuery = job.variant_id || S.voiceId;
-      const data = await api('/api/v1/reader/books/' + encodeURIComponent(job.book_id) +
-        '/status?voice=' + encodeURIComponent(voiceQuery));
-      const entry = contentEntry(job.book_id);
-      if (entry) applyStatusRows(entry, data);
-      S.job = data.job || job;
-      S.running = S.job.status === 'running';
+      S.job=job;S.running=job.status==='running';renderJob(job);updateStartButton();
+      await refreshAllStatus({rebuild:true,quiet:true});
+      const entry=contentEntry(job.book_id);
       renderLocalBooks();
       renderChapterList();
       renderBookProgress();
@@ -1662,7 +1879,7 @@
       updateChapterSummary();
       renderJob(S.job);
       updateStartButton();
-      const title = data.name || job.book_name || job.book_id;
+      const title = entry?.name || job.book_name || job.book_id;
       if (S.running) {
         stableText($('#startState'), '合成进行中…');
         addLog('已接上当前合成任务：《' + title + '》');
@@ -1681,17 +1898,16 @@
     if (S.running) return;
     let data;
     try {
-      data = await api('/api/v1/reader/jobs/active');
+      data = await observedActiveJobs();
     } catch (e) {
       return;
     }
     const job = data.job || null;
     const batch = data.batch || null;
     if (batch && batch.status === 'running') {
-      S.running=true;await applyBatchVoiceProfile(batch);
-      await applyBatchToState(batch, true, { switchToLocal: true });
-      S.batch = batch;
-      S.job = job;
+      S.running=true;S.batch=batch;S.job=job;renderJob(batch);updateStartButton();
+      await applyBatchVoiceProfile(batch);
+      await applyBatchToState(batch,true,{switchToLocal:true});
       S.running = true;
       renderJob(batch);
       renderBookProgress();
@@ -1827,14 +2043,12 @@
   }
 
   function applyUploadedBook(data, hint) {
-    S.picked = new Map();
-    S.selectedChapters = new Map();
+    clearPickedEntries();
     const bookId=catalogKey(data);
     const entry=makePickedEntry(data,bookId);
-    entry.chapters=Array.isArray(data.chapters)?data.chapters:[];
-    entry.job=data.job||null;entry.registered=true;entry.loading=false;
+    entry.job=data.job||null;entry.registered=true;
     S.picked.set(bookId,entry);
-    S.selectedChapters.set(bookId,new Set(entry.chapters.map(row=>Number(row.index))));
+    if(Array.isArray(data.chapters)){applyDirectoryRows(entry,data);rememberDirectory(entry,data);}
     S.batch = null;
     S.job = data.job || null;
     S.log = [];
@@ -1940,18 +2154,49 @@
   const failureView = {source:null,taskId:'',bookId:'',offset:0,limit:FAILURE_WINDOW_LIMIT,hasMore:false,total:0,
     pending:null,controller:null,scrollTop:0,anchor:'top',loadedOffset:-1,
     signature:'',lastAt:0,request:0,openedForTask:'',selected:new Map(),page:[],actions:{},
-    actionBusy:false,deletePreview:null,previewId:null,referenceId:null,referenceRecord:null,referenceRequest:0};
+    actionBusy:false,deletePreview:null,previewId:null,referenceId:null,referenceRecord:null,referenceRequest:0,regeneratePoll:null};
 
   function failureSyncPending(record) {
     return record?.id!=null && (!record.kind||record.kind==='terminal') && record.status==='unresolved' && record.sync_status==='sync_pending';
   }
+  function isManualApproval(record) {
+    return record?.kind==='manual_approved'||record?.status==='manual_approved'||record?.resolution==='manual_approved';
+  }
+  function canApproveQuality(record) {
+    return record?.id!=null && !isManualApproval(record) && record.approve_available===true &&
+      typeof record.approve_token==='string' && record.approve_token.length>0 && record.stale!==true && record.expired!==true;
+  }
+  function regenerationPending(record) {
+    return isManualApproval(record) && ['queued','running'].includes(record.regenerate_status);
+  }
+  function canRegenerateQuality(record) {
+    return record?.id!=null && isManualApproval(record) && !regenerationPending(record) &&
+      record.regenerate_available===true && typeof record.regenerate_token==='string' && record.regenerate_token.length>0 &&
+      record.stale!==true && record.expired!==true;
+  }
   function canSelectFailure(record) {
+    if(isManualApproval(record))return canRegenerateQuality(record);
     return failureSyncPending(record) || (record?.id!=null && (!record.kind||record.kind==='terminal') && record.status==='unresolved' &&
       record.actionable!==false && record.stale!==true && record.expired!==true);
   }
+  function qualityRegenerationLabel(record) {
+    switch(record.regenerate_status){
+      case 'queued': return '已预约 · 待尾部重新生成';
+      case 'running': return '正在重新生成';
+      case 'succeeded': return '已重新生成成功';
+      case 'failed': return '重新生成未通过';
+      default: return canRegenerateQuality(record)?'可勾选预约重新生成':'当前不可预约重新生成';
+    }
+  }
+  function qualityAudioUrl(record) {
+    const fallback='/api/v1/reader/batch/quality-issues/'+encodeURIComponent(record.id)+'/audio';
+    const given=typeof record.audio_url==='string'?record.audio_url:'';
+    // A preview may only load a backend-provided, same-origin quality-issue stream.
+    return /^\/api\/v1\/reader\/batch\/quality-issues\/[a-zA-Z0-9][a-zA-Z0-9_.-]*\/audio$/.test(given)?given:fallback;
+  }
   function failureStatusText(status) {
     return ({resolved:'已解决',unresolved:'未解决',sync_pending:'新版已生成 / 本机同步待重试',
-      pending_retry:'待尾部重试',pending_selection:'待尾部择优',error:'失败'})[status] || status || '—';
+      pending_retry:'待尾部重试',pending_selection:'待尾部择优',manual_approved:'已标记合格',error:'失败'})[status] || status || '—';
   }
   function failureTaskActive() {return S.running || failureView.source?.status==='running';}
   function renderFailureSelection() {return visualCommit('renderFailureSelection',()=>renderFailureSelectionVisual());}
@@ -1968,25 +2213,34 @@
       el.checked=failureView.selected.has(el.dataset.failureSelect);
       el.disabled=failureView.actionBusy || !eligibleIds.has(el.dataset.failureSelect) || (atLimit && !el.checked);
     });
-    const n=failureView.selected.size;
-    const pendingCount=Array.from(failureView.selected.values()).filter(failureSyncPending).length;
-    stableText($('#qcFailureSelected'), '已选 '+fmtInt(n)+' / '+FAILURE_SELECTION_LIMIT+' 条（本窗 '+fmtInt(selectedOnPage)+'；待同步 '+fmtInt(pendingCount)+'）');
+    for(const row of Array.from($('#qcFailureRows').children)){
+      if(row._parts)row._parts.approve.disabled=failureView.actionBusy||!canApproveQuality(row._record);
+    }
+    const selected=Array.from(failureView.selected.values()),n=selected.length;
+    const pendingCount=selected.filter(failureSyncPending).length,manualCount=selected.filter(isManualApproval).length;
+    stableText($('#qcFailureSelected'), '已选 '+fmtInt(n)+' / '+FAILURE_SELECTION_LIMIT+' 条（本窗 '+fmtInt(selectedOnPage)+'；待同步 '+fmtInt(pendingCount)+'；人工认可 '+fmtInt(manualCount)+'）');
     $('#qcFailureClearSelection').disabled=!n || failureView.actionBusy;
-    const unavailable=failureTaskActive() || failureView.actionBusy || !n || n>FAILURE_SELECTION_LIMIT;
-    $('#qcFailureRetry').disabled=unavailable || pendingCount>0 || failureView.actions.retry!==true;
-    $('#qcFailureDelete').disabled=unavailable || pendingCount>0 || failureView.actions.delete!==true;
-    $('#qcFailureSync').disabled=unavailable || pendingCount!==n || failureView.actions.sync!==true;
+    const unavailable=failureView.actionBusy || !n || n>FAILURE_SELECTION_LIMIT;
+    const normalUnavailable=unavailable || failureTaskActive() || manualCount>0;
+    $('#qcFailureRetry').disabled=normalUnavailable || pendingCount>0 || failureView.actions.retry!==true;
+    $('#qcFailureDelete').disabled=normalUnavailable || pendingCount>0 || failureView.actions.delete!==true;
+    $('#qcFailureSync').disabled=normalUnavailable || pendingCount!==n || failureView.actions.sync!==true;
+    $('#qcFailureRegenerate').disabled=unavailable || manualCount!==n || !selected.every(canRegenerateQuality) || failureView.actions.regenerate===false;
+    $('#qcFailureRegenerate').title='只预约已标记合格且仍可重新生成的句子；运行中安排在当前任务尾部';
+    for(const id of ['qcFailureScope','qcFailureStatus','qcFailureKind','qcFailureClearBook'])$('#'+id).disabled=failureView.actionBusy;
     $('#qcFailureSync').title='只重试已明确确认的旧操作引用同步；不再次删除正文或创建新版';
     $('#qcFailureRetry').title=failureView.actions.retry===true?'重试选中的未解决失败句':'服务端定向重试接口暂未启用';
     $('#qcFailureDelete').title=failureView.actions.delete===true?'预览并确认正文删除':'服务端安全删除接口暂未启用';
     stableText($('#qcFailureResult'), failureView.resultNote || '');
-    if (failureTaskActive()) stableText($('#qcFailureActionInfo'), '任务运行中，暂不能标记合格、修改正文或启动定向重试；可正常试听。');
-    else if (!failureView.actionBusy) {
-      stableText($('#qcFailureActionInfo'), '跨窗选择及刷新保留；切换范围/筛选时清空。待同步记录只能重试本机同步。' +
-        (pendingCount>0 && pendingCount<n?' 当前混选了普通失败和待同步记录，请分别选择。':'') +
+    if (!failureView.actionBusy) {
+      stableText($('#qcFailureActionInfo'), (failureTaskActive()?
+        '任务运行中：服务端允许的候选可直接标记合格；已认可句可预约尾部重新生成。修改正文、普通失败重试待任务结束。':
+        '有可确认音频的候选可标记合格；人工认可历史可勾选重新生成。待同步记录只能重试本机同步。')+
+        ' 跨窗选择及刷新保留；切换范围/筛选时清空。' +
+        (manualCount>0 && manualCount<n?' 已混选人工认可历史与普通失败，请分别勾选。':'') +
+        (pendingCount>0 && pendingCount<n?' 待同步记录请单独选择。':'') +
         (pendingCount>0 && failureView.actions.sync!==true?' 同步重试接口暂不可用。':'') +
-        (failureView.actions.retry===true?'':' 定向重试暂未启用。')+
-        (failureView.actions.delete===true?'':' 安全删除暂未启用。'));
+        (failureView.actions.regenerate===false?' 预约重新生成接口暂不可用。':''));
     }
   }
   function clearFailureSelection() {failureView.selected.clear();renderFailureSelection();}
@@ -2019,7 +2273,8 @@
     return text.join(' · ');
   }
   async function retrySelectedFailures() {
-    if ($('#qcFailureRetry').disabled)return;
+    if ($('#qcFailureRetry').disabled||changingFlag)return;
+    beginFlagStart();
     const ids=selectedFailureIds();
     failureView.actionBusy=true;renderFailureSelection();
     stableText($('#qcFailureActionInfo'), '正在提交定向重试请求…');
@@ -2029,8 +2284,10 @@
       stableText($('#qcFailureResult'), failureView.resultNote);
       clearFailureSelection();maybeLoadFailures(true);
       // The established active-job endpoint is the authority for task state.
+      finishFlagStart(null);
       await resumeActiveJob();
     } catch(e) {
+      finishFlagStart(null);void probeFlagJobs();
       failureView.resultNote='重试请求未确认：'+e.message;stableText($('#qcFailureResult'), failureView.resultNote);
     } finally {failureView.actionBusy=false;renderFailureSelection();}
   }
@@ -2044,7 +2301,7 @@
       failureView.resultNote=failureActionResult(result,'已收到同步重试结果，请核对实际记录状态。');
       stableText($('#qcFailureResult'), failureView.resultNote);
       clearFailureSelection();maybeLoadFailures(true);
-      await refreshAllStatus({quiet:true});loadLocalBooks();
+      await refreshAllStatus({quiet:true,forceCoverage:true});loadLocalBooks();
     } catch(e) {
       failureView.resultNote='本机同步重试未确认：'+e.message;
       stableText($('#qcFailureResult'), failureView.resultNote);
@@ -2102,7 +2359,7 @@
       failureView.resultNote=failureActionResult(result,'服务端已返回正文删除操作结果，请核对清单。');
       stableText($('#qcFailureResult'), failureView.resultNote);
       clearFailureSelection();resetDeletePreview();dlg.close();maybeLoadFailures(true);
-      await refreshAllStatus({quiet:true});loadLocalBooks();
+      await refreshAllStatus({quiet:true,forceCoverage:true});loadLocalBooks();
     } catch(e) {
       resetDeletePreview();
       stableText($('#qcDeleteStatus'), '正文删除未确认：'+e.message+'。请关闭并重新获取预览，不能使用旧令牌。');
@@ -2128,7 +2385,7 @@
       failureView.openedForTask = id;
       $('#qcFailurePanel').open = true;
     }
-    renderFailureSelection();maybeLoadFailures();
+    renderFailureSelection();maybeLoadFailures();scheduleQualityRegeneratePoll();
   }
 
   function displayIndex(value) {
@@ -2156,7 +2413,7 @@
     if(typeof player.pause==='function')player.pause();
     if(typeof player.removeAttribute==='function')player.removeAttribute('src');
     if(typeof player.load==='function')player.load();
-    stableHidden($('#qcPreviewPanel'),true);stableText($('#qcPreviewInfo'),'');
+    stableHidden($('#qcPreviewPanel'),true);stableText($('#qcPreviewInfo'),'');stableText($('#qcPreviewScopeText'),'');
   }
   function stopQualityReference(){
     failureView.referenceRequest++;failureView.referenceId=null;failureView.referenceRecord=null;
@@ -2169,8 +2426,8 @@
     const id=String(record.id),prior=again?failureView.referenceId:null;
     if(failureView.previewId!==id){
       stopQualityPreview();failureView.previewId=id;stableHidden($('#qcPreviewPanel'),false);
-      stableText($('#qcPreviewInfo'),'不合格原音 · '+failureRecordHeading(record));
-      if(record.audio_available===true)$('#qcPreviewAudio').src='/api/v1/reader/batch/quality-issues/'+encodeURIComponent(id)+'/audio';
+      renderQualityPreviewInfo(record,isManualApproval(record)?'人工认可原音':'不合格原音');
+      if(record.audio_available===true)$('#qcPreviewAudio').src=qualityAudioUrl(record);
     }
     const player=$('#qcReferenceAudio'),tick=++failureView.referenceRequest;
     failureView.referenceRecord=record;player.pause?.();player.removeAttribute('src');player.load?.();
@@ -2183,7 +2440,7 @@
       const sameAttempt=record.kind==='slow_pending'||(record.audio_attempt!=null&&record.audio_attempt===record.attempts);
       const actual=sameAttempt?(record.detail?.best_rate??record.detail?.assessment?.actual_sec_per_char??record.detail?.metrics?.sec_per_char):null;
       const diff=Number(actual)-Number(data.sec_per_char);
-      const comparison=actual!=null&&Number.isFinite(diff)?' · 不合格 '+Number(actual).toFixed(3)+' 秒/字 · 差 '+(diff>=0?'+':'')+diff.toFixed(3)+' 秒/字':
+      const comparison=actual!=null&&Number.isFinite(diff)?' · '+(isManualApproval(record)?'认可前候选':'不合格')+' '+Number(actual).toFixed(3)+' 秒/字 · 差 '+(diff>=0?'+':'')+diff.toFixed(3)+' 秒/字':
         (record.audio_available===true&&!sameAttempt?' · 原音尝试与本次质检指标无法确切对应，未计算差值':'');
       stableText($('#qcReferenceInfo'),'《'+(data.book_name||data.book_id)+'》 · '+(data.same_book?'同书':'同音色其他书')+
         ' · '+(data.exact_config?'同合成配置':'历史配置未记录，按音色/语速匹配')+' · '+data.spoken_units+' 个可发声字 · '+
@@ -2193,36 +2450,119 @@
     }catch(error){if(tick===failureView.referenceRequest)stableText($('#qcReferenceInfo'),String(error.message||error));}
     finally{if(tick===failureView.referenceRequest)$('#qcReferenceAgain').disabled=false;}
   }
+  async function refreshQualityAfterAction(firstWindow=false){
+    // Cancel a pre-action GET. A delayed response must not resurrect the candidate or its old token.
+    failureView.request++;failureView.controller?.abort();failureView.pending=null;
+    failureView.signature='';failureView.lastAt=0;
+    if(firstWindow){failureView.offset=0;failureView.loadedOffset=-1;failureView.anchor='top';}
+    await maybeLoadFailures(true);
+  }
+  function includeManualApprovalHistory(allTasks=false){
+    const scope=$('#qcFailureScope'),state=$('#qcFailureStatus'),kind=$('#qcFailureKind');
+    if(allTasks){
+      scope.value='all';state.value='manual_approved';kind.value='all';failureView.selected.clear();
+    }else if(!['active_review','all','manual_approved','resolved'].includes(state.value)||
+             !['all','manual_approved'].includes(kind.value)){
+      state.value='active_review';kind.value='all';failureView.selected.clear();
+    }
+  }
   async function approveQualityRecord(record){
-    if(!record||record.approve_available!==true||!record.approve_token||failureTaskActive()||failureView.actionBusy)return;
-    if(!window.confirm('确认已试听并接受这条音频？仅本句保存为手工合格，不改正文、不影响其他引用。'))return;
+    if(!canApproveQuality(record)||failureView.actionBusy)return;
+    if(!window.confirm('确认已试听并接受这条'+(qualityPartPresentation(record).multi?'片段':'')+'音频？本条记录退出后续自动处理，保留认可历史。不改正文、不影响其他引用，之后仍可预约重新生成。'))return;
     failureView.actionBusy=true;renderFailureSelection();
+    stableText($('#qcFailureActionInfo'),'正在向服务端确认候选版本并标记合格…');
     try{
       const response=await api('/api/v1/reader/batch/quality-issues/'+encodeURIComponent(record.id)+'/approve',{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:record.approve_token})});
-      failureView.resultNote=response.message||'已标记手工合格。';
-      failureView.selected.delete(String(record.id));stopQualityPreview();
-      failureView.lastAt=0;await maybeLoadFailures(true);
-      refreshAllStatus({quiet:true}).catch(()=>{});
-    }catch(error){failureView.resultNote='标记未完成：'+String(error.message||error);}
-    finally{failureView.actionBusy=false;renderFailureSelection();}
+      if(response?.approved!==true&&response?.already_approved!==true)throw new Error(response?.message||'服务端未确认认可结果');
+      // The old row is no longer actionable, even while its new audit row is loading.
+      record.approve_available=false;failureView.selected.delete(String(record.id));
+      if(failureView.previewId===String(record.id))stopQualityPreview();
+      includeManualApprovalHistory();
+      failureView.resultNote=(response.message||'已标记为合格。')+' 可在清单的“已标记合格”筛选查看历史。';
+      await refreshQualityAfterAction(true);
+      refreshAllStatus({quiet:true,forceCoverage:true}).catch(()=>{});
+    }catch(error){
+      failureView.resultNote='标记未完成：'+String(error.message||error)+'。请查看刷新后的实际状态。';
+      await refreshQualityAfterAction();
+    }finally{failureView.actionBusy=false;renderFailureSelection();}
+  }
+  async function regenerateSelectedApprovals(){
+    if($('#qcFailureRegenerate').disabled||failureView.actionBusy||changingFlag)return;
+    const rows=Array.from(failureView.selected.values());
+    if(!rows.length||!rows.every(canRegenerateQuality))return;
+    const items=rows.map(r=>({id:r.id,token:r.regenerate_token}));
+    if(!window.confirm('确认重新生成所选 '+items.length+' 条已认可句子？运行中会预约到尾部；未运行时安排专项重新生成。仅新语料通过质检并确认替换后才更新原音。'))return;
+    const launchesTask=!failureTaskActive();if(launchesTask)beginFlagStart();
+    failureView.actionBusy=true;renderFailureSelection();
+    stableText($('#qcFailureActionInfo'),'正在提交已认可句子的重新生成预约…');
+    try{
+      const response=await api('/api/v1/reader/batch/quality-issues/regenerate',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items})});
+      if(!Number.isInteger(response?.queued_count)||response.queued_count<0||response.queued_count>items.length)
+        throw new Error(response?.message||'服务端未确认预约数量');
+      failureView.resultNote=failureActionResult(response,'服务端已返回重新生成预约结果（尚未完成生成）。')+
+        ' · 已预约 '+fmtInt(response.queued_count)+' / '+items.length+' 条'+
+        ' · 已切换人工认可历史，便于跨任务跟踪。';
+      clearFailureSelection();includeManualApprovalHistory(true);
+      await refreshQualityAfterAction(true);
+      if(launchesTask)finishFlagStart(null);
+      await resumeActiveJob();
+    }catch(error){
+      if(launchesTask){finishFlagStart(null);void probeFlagJobs();}
+      failureView.resultNote='重新生成预约未确认：'+String(error.message||error)+'。请查看刷新后的实际状态。';
+      await refreshQualityAfterAction();
+    }finally{failureView.actionBusy=false;renderFailureSelection();}
+  }
+  function scheduleQualityRegeneratePoll(){
+    if(failureView.regeneratePoll!=null)clearTimeout(failureView.regeneratePoll);
+    failureView.regeneratePoll=null;
+    if(!$('#qcFailurePanel').open||failureTaskActive()||!failureView.page.some(regenerationPending))return;
+    // While no regular batch poll is running, refresh this open queue window at 15s, never fetch audio.
+    failureView.regeneratePoll=setTimeout(async()=>{
+      failureView.regeneratePoll=null;
+      try{await maybeLoadFailures(true);}finally{scheduleQualityRegeneratePoll();}
+    },15000);
   }
   function previewQualityRecord(record){
     if(!record||record.audio_available!==true||record.id==null)return;
     const id=String(record.id),player=$('#qcPreviewAudio');
     stopQualityPreview();failureView.previewId=id;
     stableHidden($('#qcPreviewPanel'),false);
-    stableText($('#qcPreviewInfo'),'试听 · '+failureRecordHeading(record));
+    renderQualityPreviewInfo(record,'试听');
     // Only a direct click opens one existing audio stream; list/refresh never do.
-    player.src='/api/v1/reader/batch/quality-issues/'+encodeURIComponent(id)+'/audio';
+    player.src=qualityAudioUrl(record);
     if(typeof player.play==='function'){
       try{const pending=player.play();if(pending?.catch)pending.catch(()=>{});}catch(e){}
     }
   }
+  function qualityPartPresentation(record){
+    const raw=typeof record?.raw_text==='string'&&record.raw_text?record.raw_text:
+      typeof record?.text==='string'&&record.text?record.text:'';
+    const verified=record?.part_text_verified===true&&typeof record.part_text==='string'&&record.part_text.length>0;
+    const count=Number.isInteger(record?.part_count)&&record.part_count>0?record.part_count:null;
+    const index=Number.isInteger(record?.part_index)&&record.part_index>=0&&count!==null&&record.part_index<count?record.part_index:null;
+    const multi=verified&&count!==null&&count>1&&index!==null;
+    const badge=multi?'片段 '+(index+1)+'/'+count:'';
+    const scope=multi&&record?.preview_scope==='part'?'part':verified&&count===1&&index===0&&record?.preview_scope==='sentence'?'sentence':'unknown';
+    // Do not infer an audio scope from raw text, duration or the mere presence of an index.
+    const audioLabel=scope==='part'?(badge?'试听'+badge:'试听片段'):scope==='sentence'?'试听':'试听（范围未知）';
+    const audioScope=scope==='part'?(badge?'音频仅覆盖'+badge+'，不代表完整原句。':'音频仅覆盖本条片段，完整原句范围未核实。'):
+      scope==='sentence'?'音频覆盖已核实的完整原句。':'现有音频的实际覆盖范围未核实，不能断言为整句。';
+    return {raw,verified,multi,badge,scope,audioLabel,audioScope,
+      main:multi&&scope==='part'?record.part_text:raw||(verified?record.part_text:''),
+      showContext:scope==='part'&&!!raw&&(multi||record.part_text!==raw),
+      textLabel:scope==='part'?'问题片段 · '+badge:scope==='unknown'?'原文上下文 · 音频范围未核实':''};
+  }
+  function renderQualityPreviewInfo(record,kind){
+    const part=qualityPartPresentation(record);
+    stableText($('#qcPreviewInfo'),kind+' · '+failureRecordHeading(record));
+    stableText($('#qcPreviewScopeText'),part.audioScope+(part.verified&&part.scope==='part'?' 实际片段：'+record.part_text:''));
+  }
   function failureRecordHeading(record) {
     return '《'+(record.book_name||record.book_id||'未知书籍')+'》 · 第 '+displayIndex(record.chapter)+' 章'+
-      (record.chapter_title?' · '+record.chapter_title:'')+' · 第 '+displayIndex(record.sentence_index)+' 句 · '+
-      (failureSyncPending(record)?failureStatusText('sync_pending'):
+      (record.chapter_title?' · '+record.chapter_title:'')+' · 第 '+displayIndex(record.sentence_index)+' 句 · '+(qualityPartPresentation(record).badge?qualityPartPresentation(record).badge+' · ':'')+
+      (isManualApproval(record)?'已标记合格':failureSyncPending(record)?failureStatusText('sync_pending'):
         record.status==='unresolved'&&!canSelectFailure(record)?'已过期或不可操作':failureStatusText(record.status));
   }
   function renderFailureRecords(data) {return visualCommit('renderFailureRecords',()=>renderFailureRecordsVisual(data));}
@@ -2247,12 +2587,12 @@
       if(item.empty)return makeElement('p','qc-empty','该范围暂无质检不合格记录。');
       const section=makeElement('div','qc-record'),header=makeElement('div','qc-record-head'),head=makeElement('div','hint'),
         badge=makeElement('span','qc-kind-badge'),label=makeElement('label'),actions=makeElement('div','qc-record-actions'),
-        select=makeElement('input'),selectLabel=makeElement('span'),sentence=makeElement('p'),cause=makeElement('p','hint'),
+        select=makeElement('input'),selectLabel=makeElement('span'),sentence=makeElement('p','qc-part-text'),partLabel=makeElement('div','qc-part-label'),context=makeElement('details','qc-original-context'),contextSummary=makeElement('summary',null,'查看完整原句'),contextText=makeElement('p'),cause=makeElement('p','hint'),stateLine=makeElement('p','qc-row-state'),
         details=makeElement('details'),summary=makeElement('summary',null,'详细诊断 / 定位章节'),
         info=makeElement('p','hint'),sync=makeElement('p','hint'),path=makeElement('p','hint'),locate=makeElement('button',null,'定位章节选择'),preview=makeElement('button',null,'试听'),compare=makeElement('button',null,'试听合格'),approve=makeElement('button',null,'标记为合格');
       compare.type='button';approve.type='button';
       select.type='checkbox';select.dataset.failureSelect=item.key;section.dataset.failureId=item.key;locate.type='button';preview.type='button';
-      header.append(badge,head);label.append(select,selectLabel);actions.append(label,preview,compare,approve);details.append(summary,info,sync,path,locate);section.append(header,actions,sentence,cause,details);
+      header.append(badge,head);label.append(select,selectLabel);actions.append(label,preview,compare,approve);context.append(contextSummary,contextText);details.append(summary,info,sync,path,locate);section.append(header,actions,stateLine,partLabel,sentence,context,cause,details);
       select.addEventListener('change',()=>{
         const record=section._record;if(!record)return;
         failureView.resultNote='';
@@ -2263,29 +2603,42 @@
       preview.addEventListener('click',()=>previewQualityRecord(section._record));
       compare.addEventListener('click',()=>previewQualityReference(section._record));
       approve.addEventListener('click',()=>approveQualityRecord(section._record));
-      section._parts={head,badge,select,selectLabel,sentence,cause,summary,info,sync,path,locate,preview,compare,approve};
+      section._parts={head,badge,select,selectLabel,sentence,partLabel,context,contextText,cause,stateLine,summary,info,sync,path,locate,preview,compare,approve};
       return section;
     },(section,item)=>{
       if(item.empty)return;
-      const record=item.record,{head,badge,select,selectLabel,sentence,cause,summary,info,sync,path,locate,preview,compare,approve}=section._parts;
+      const record=item.record,{head,badge,select,selectLabel,sentence,partLabel,context,contextText,cause,stateLine,summary,info,sync,path,locate,preview,compare,approve}=section._parts;
       section._record=record;
-      const heading=failureRecordHeading(record);
+      const heading=failureRecordHeading(record),part=qualityPartPresentation(record);
       stableText(head,heading);stableClass(summary,failureSyncPending(record)?'danger':'');
-      stableText(badge,record.label||'最终质检失败');
-      stableClass(badge,'qc-kind-badge'+(record.status==='resolved'?' resolved':record.kind==='slow_pending'?' slow':''));
+      const manual=isManualApproval(record);
+      stableText(badge,manual?'已标记合格':record.label||'最终质检失败');
+      stableClass(badge,'qc-kind-badge'+(manual||record.status==='resolved'?' resolved':record.kind==='slow_pending'?' slow':''));
       preview.disabled=record.audio_available!==true;
-      stableText(preview,record.audio_available===true?'试听':'无可试听音频');
-      stableAttr(preview,'title',record.audio_note||'仅试听实际保存的音频');
-      stableAttr(preview,'aria-label',(record.audio_available===true?'试听 ':'无可试听音频 ')+heading);
+      stableText(preview,record.audio_available===true?part.audioLabel:'无可试听音频');
+      stableAttr(preview,'title',[part.audioScope,record.audio_note].filter(Boolean).join(' '));
+      stableAttr(preview,'aria-label',(record.audio_available===true?part.audioLabel+' ':'无可试听音频 ')+heading);
       compare.disabled=!record.book_id||record.stale===true;
       stableAttr(compare,'title','随机抽取同配置、10字以上已合格真实语料作对照，不重新合成');
-      approve.disabled=record.approve_available!==true||failureTaskActive()||failureView.actionBusy;
-      stableAttr(approve,'title',record.approve_reason||'此版本不支持手工确认');
-      stableText(approve,record.resolution==='manual_approved'?'已手工合格':'标记为合格');
+      approve.disabled=!canApproveQuality(record)||failureView.actionBusy;
+      stableAttr(approve,'title',manual?'此句已确认合格，后续可单独预约重新生成':record.approve_reason||'此版本不支持手工确认');
+      if(manual)approve.setAttribute('data-qc-approved','');else approve.removeAttribute('data-qc-approved');
+      stableText(approve,manual?'已标记合格':'标记为合格');
       select.disabled=!canSelectFailure(record)||failureView.actionBusy;select.checked=failureView.selected.has(String(record.id));
       stableAttr(select,'aria-label','选择 '+heading);
-      stableText(selectLabel,record.kind&&record.kind!=='terminal'?' 等待自动处理（不可勾选）':failureSyncPending(record)?' 选择此待同步记录':' 选择此失败句');
-      stableText(sentence,record.raw_text||record.text||(record.stale?'原文或章节已变更，不能可靠定位':'—'));
+      stableText(selectLabel,manual?(canRegenerateQuality(record)?' 选择此已认可句':' '+qualityRegenerationLabel(record)+'（不可勾选）'):
+        record.kind&&record.kind!=='terminal'?' 等待自动处理（不可勾选）':failureSyncPending(record)?' 选择此待同步记录':' 选择此失败句');
+      let rowStatus='',tone='';
+      if(manual){
+        rowStatus=qualityRegenerationLabel(record)+(record.regenerate_reason?' · '+record.regenerate_reason:'');
+        tone=regenerationPending(record)?' waiting':record.regenerate_status==='failed'?' warning':' confirmed';
+      }else if(record.approve_reason){
+        rowStatus=(canApproveQuality(record)?'可人工确认：':'暂不能人工确认：')+record.approve_reason;tone=canApproveQuality(record)?'':' warning';
+      }
+      stableText(stateLine,rowStatus);stableClass(stateLine,'qc-row-state'+tone);stableHidden(stateLine,!rowStatus);
+      stableText(partLabel,part.textLabel);stableHidden(partLabel,!part.textLabel);
+      stableText(sentence,part.main||(record.stale?'原文或章节已变更，不能可靠定位':'—'));
+      stableText(contextText,part.raw);stableHidden(context,!part.showContext);
       stableText(cause,'原因：'+(record.reason||'—')+(record.message&&record.message!==record.reason?' · '+record.message:'')+' · 尝试次数：'+(record.attempts==null?'—':fmtInt(record.attempts))+(record.audio_available===false&&record.audio_note?' · '+record.audio_note:''));
       stableText(info,'块 '+displayIndex(record.chunk)+' · 分句片段 '+displayIndex(record.part_index)+' · 书籍 ID '+(record.book_id||'—')+
         ' · 记录 ID '+(record.id??'—')+(record.variant_id?' · 音色版本 '+record.variant_id:'')+(record.last_seen?' · 最近记录 '+record.last_seen:'')+(record.resolved_at?' · 解决时间 '+record.resolved_at:''));
@@ -2301,7 +2654,7 @@
     const counts=data.counts;
     stableText($('#qcFailureInfo'), '共 '+fmtInt(failureView.total)+' 条记录'+(failureView.bookId?' · 已筛选单本书':'')+
       (counts?' · 硬质检待重试 '+fmtInt(Number(counts.hard_pending)||0)+' · 语速待择优 '+fmtInt(Number(counts.slow_pending)||0)+
-        ' · 最终失败记录 '+fmtInt(Number(counts.terminal)||0):'')+'。');
+        ' · 最终失败记录 '+fmtInt(Number(counts.terminal)||0)+(counts.manual_approved!=null?' · 人工认可 '+fmtInt(Number(counts.manual_approved)||0):''):'')+'。');
     $('#qcFailureClearBook').hidden=!failureView.bookId;
     stableText($('#qcFailurePage'), records.length?(fmtInt(failureView.offset+1)+'–'+fmtInt(failureView.offset+records.length)+' / '+fmtInt(failureView.total)):'0 / '+fmtInt(failureView.total));
     $('#qcFailurePrev').disabled=failureView.offset===0;$('#qcFailureNext').disabled=!failureView.hasMore;
@@ -2311,13 +2664,13 @@
     const sameWindow=failureView.loadedOffset===failureView.offset;
     if(!stableSelected(box))box.scrollTop=sameWindow?previousTop:failureView.anchor==='bottom'?Math.max(0,box.scrollHeight-box.clientHeight):0;
     failureView.scrollTop=box.scrollTop;failureView.anchor='top';failureView.loadedOffset=failureView.offset;
-    renderFailureSelection();
+    renderFailureSelection();scheduleQualityRegeneratePoll();
   }
   function resetFailureWindow() {
     failureView.request++;failureView.controller?.abort();failureView.pending=null;
     failureView.offset=0;failureView.total=0;failureView.hasMore=false;failureView.loadedOffset=-1;
     failureView.signature='';failureView.lastAt=0;failureView.anchor='top';failureView.scrollTop=0;
-    failureView.page=[];failureView.actions={};
+    failureView.page=[];failureView.actions={};scheduleQualityRegeneratePoll();
     const box=$('#qcFailureRows');stableRows(box,[],()=>null,()=>{},{force:true});box.scrollTop=0;box.setAttribute('aria-busy','false');
     $('#qcFailureRange').value='0';$('#qcFailureRange').max='0';$('#qcFailureRange').disabled=true;
     stableText($('#qcFailurePage'), '—');$('#qcFailurePrev').disabled=true;$('#qcFailureNext').disabled=true;
@@ -2336,7 +2689,7 @@
     const signature=params.toString(),now=Date.now();
     if(failureView.pending===signature)return;
     if(!force && signature===failureView.signature &&
-      (failureView.source?.status!=='running' || now-failureView.lastAt<15000))return;
+      ((!failureTaskActive()&&!failureView.page.some(regenerationPending)) || now-failureView.lastAt<15000))return;
     failureView.controller?.abort();const controller=new AbortController();failureView.controller=controller;
     const req=++failureView.request;failureView.lastAt=now;failureView.pending=signature;
     visualCommit('failure-fetch-state',()=>{$('#qcFailureRefresh').disabled=true;$('#qcFailureRows').setAttribute('aria-busy','true');});
@@ -2350,6 +2703,10 @@
       failureView.signature=signature;renderFailureRecords(result);
     }catch(e){
       if(req!==failureView.request || e.name==='AbortError')return;
+      if(params.get('status')==='active_review'&&[400,422].includes(e.status)){
+        // Static assets may update while an older backend is still running.
+        $('#qcFailureStatus').value='all';failureView.pending=null;failureView.signature='';void maybeLoadFailures(true);return;
+      }
       failureView.signature='';stableText($('#qcFailureInfo'), '失败清单暂不可用：'+e.message+'。可刷新重试。');
     }finally{
       if(req===failureView.request){
@@ -2378,7 +2735,7 @@
   $('#qcFailureRange').addEventListener('change',event=>moveFailureWindow(Number(event.target.value)*failureView.limit));
   $('#qcFailurePanel').addEventListener('toggle',()=>{if($('#qcFailurePanel').open)maybeLoadFailures(true);else {
     failureView.request++;failureView.controller?.abort();failureView.pending=null;
-    $('#qcFailureRefresh').disabled=false;$('#qcFailureRows').setAttribute('aria-busy','false');stopQualityPreview();
+    $('#qcFailureRefresh').disabled=false;$('#qcFailureRows').setAttribute('aria-busy','false');stopQualityPreview();scheduleQualityRegeneratePoll();
   }});
   $('#qcPreviewClose').addEventListener('click',stopQualityPreview);
     $('#qcReferenceAgain')?.addEventListener('click',()=>previewQualityReference(failureView.referenceRecord,true));
@@ -2401,6 +2758,7 @@
   });
   $('#qcFailureClearSelection').addEventListener('click',()=>{failureView.resultNote='';clearFailureSelection();});
   $('#qcFailureRetry').addEventListener('click',retrySelectedFailures);
+  $('#qcFailureRegenerate').addEventListener('click',regenerateSelectedApprovals);
   $('#qcFailureSync').addEventListener('click',syncSelectedFailures);
   $('#qcFailureDelete').addEventListener('click',previewDeleteFailures);
   $('#qcDeleteAcknowledge').addEventListener('change',()=>{
@@ -2630,7 +2988,7 @@
     S.poll = null;
     if (!S.picked.size && !S.running) return;
     try {
-      const data = await api('/api/v1/reader/jobs/active');
+      const data = await observedActiveJobs();
       const job = data.job || null;
       const batch = data.batch || null;
       S.pollFailures = 0;
@@ -2715,6 +3073,7 @@
       }
       S.pollFailures = 0;
       S.running = false;
+      setFlagTask('unknown',true);
       updateStartButton();
       addLog('查询进度失败：' + err.message);
     }
@@ -2793,10 +3152,12 @@
   };
 
   async function startJob() {
-    if (S.running || S.uploading) return;
+    if (S.running || S.uploading || changingFlag) return;
+    if(pickedEntries().some(e=>!e.directoryReady||e.loading||e.error||e.revisionChanged||!e.registered)){addLog('请等待所选图书目录读取完成，或重试/取消异常图书。');return;}
     if (!S.voiceId) { addLog('请先选择音色'); return; }
     const items = selectedBooksForJob();
     if (!items.length) { addLog('请至少选择一章'); return; }
+    beginFlagStart();beginShutdownTransition();
     S.running = true;
     S.log = [];
     S.announced = '';
@@ -2819,6 +3180,7 @@
       S.batch = batch;
       S.job = null;
       S.running = batch.status === 'running';
+      finishFlagStart({batch});endShutdownTransition({batch});
       if (batch.already_running) {
         // 已有批量任务在跑：把页面所选书 / 章节同步成服务端实际在跑的那一批。
         await applyBatchVoiceProfile(batch);
@@ -2848,6 +3210,8 @@
       }
     } catch (err) {
       S.running = false;
+      finishFlagStart(null);endShutdownTransition(null);
+      void probeFlagJobs();
       updateStartButton();
       stableText($('#startState'), '任务创建失败');
       stableText($('#phaseLine'), '失败：' + err.message);
@@ -2857,7 +3221,10 @@
 
   async function stopJob() {
     if (!S.running) return;
+    flagStopInFlight=true;flagStopIntent=true;flagJobEpoch++;
+    beginShutdownTransition();setFlagTask('stopping',true);
     $('#stopBtn').disabled = true;
+    let requested=false;
     try {
       if (S.batch && S.batch.status === 'running') {
         const data = await api('/api/v1/reader/batch/job/stop', { method: 'POST' });
@@ -2866,7 +3233,7 @@
           renderJob(data.batch);
           renderBookProgress();
         }
-        addLog('已请求停止批量任务；当前块完成后停止');
+        requested=true;addLog('已请求停止批量任务；当前块完成后停止');
       } else {
         const job = S.job || {};
         const bookId = job.book_id ||
@@ -2878,19 +3245,24 @@
             method: 'POST'
           });
           if (stopped) { S.job = stopped; renderJob(stopped); }
-          addLog('已请求停止；当前块完成后停止');
+          requested=true;addLog('已请求停止；当前块完成后停止');
         }
       }
     } catch (err) {
       addLog('停止失败：' + err.message);
     } finally {
+      flagStopInFlight=false;
+      if(!requested){flagStopIntent=false;setFlagTask(S.running?'running':'unknown',true);}
+      else renderFlagControls();
+      endShutdownTransition({batch:S.batch,job:S.job});
       updateStartButton();
-      if (S.running) schedulePoll();
+      if (S.running) schedulePoll();else void probeFlagJobs(true);
     }
   }
 
   function markSelectionChanged() {
     if (S.running || S.uploading) return;
+    for(const entry of pickedEntries())queueCoverage(entry);
     S.batch = null;
     S.job = null;
     renderJob(null, true);
@@ -2900,7 +3272,7 @@
   $('#voice').addEventListener('change', async (e) => {
     if (S.running) return;
     S.voiceId = e.target.value;
-    for(const entry of pickedEntries()){entry.loading=true;entry.pendingStatusKnown=false;entry.error='';}
+    for(const entry of pickedEntries())invalidateCoverageScope(entry);
     updateBookPendingHeaders();
     storageSet(LAST_VOICE_KEY, S.voiceId);
     S.batch = null;
@@ -2913,7 +3285,7 @@
   $('#profile').addEventListener('change',async e=>{
     if(S.running||S.uploading)return;
     S.profileId=e.target.value;storageSet(LAST_PROFILE_KEY,S.profileId);
-    for(const entry of pickedEntries()){entry.loading=true;entry.pendingStatusKnown=false;entry.error='';}
+    for(const entry of pickedEntries())invalidateCoverageScope(entry);
     updateBookPendingHeaders();updateChapterProgressUI();
     S.batch=null;S.job=null;setOptionsUI();
     await refreshAllStatus({rebuild:true,quiet:true});renderJob(null,true);renderBookProgress();
@@ -2923,6 +3295,7 @@
     const checked = !!e.target.checked;
     pickedEntries().forEach(entry => {
       const set = writeSelected(entry.bookId);
+      if(!entry.directoryReady)entry.selectAllOnLoad=checked;
       set.clear();
       if (checked) {
         rowsOf(entry.bookId).forEach(row => set.add(Number(row.index)));
@@ -2958,6 +3331,13 @@
     markSelectionChanged();
   });
   $('#chapterList').addEventListener('click', (e) => {
+    const retry=e.target.closest('button[data-retry-chapter]');
+    if(retry){
+      const entry=S.picked.get(retry.dataset.retryChapter);if(!entry||entry.revisionChanged)return;
+      if(entry.directoryReady)queueCoverage(entry,{force:true});
+      else void requestChapterDirectory(entry,{retryDirectory:true,quiet:false});
+      renderChapterData(!entry.directoryReady);return;
+    }
     const toggle = e.target.closest('button[data-toggle-book]');
     if (toggle) {
       const id = toggle.dataset.toggleBook;
@@ -2967,6 +3347,7 @@
       else S.collapsedBooks.delete(id);
       toggle.setAttribute('aria-expanded', String(!body.hidden));
       stableText(toggle, body.hidden ? '展开' : '折叠');
+      const entry=S.picked.get(id);if(entry&&!body.hidden)queueCoverage(entry);pumpCoverage();
       return;
     }
     const btn = e.target.closest('button[data-pick-from]');
@@ -3069,12 +3450,17 @@
   });
   $('#startBtn').addEventListener('click', startJob);
   $('#stopBtn').addEventListener('click', stopJob);
+  $('#shutdownAfterBatch').addEventListener('change',changeShutdown);
   $('#savePausesBtn').addEventListener('click', savePauseSettings);
   $('#resetPausesBtn').addEventListener('click', resetPauseSettings);
 
   loadSynthStats();
   loadVram();
   setInterval(loadVram, 5000);
+  // Cheap control-plane read, never part of inference/coverage or copied diagnostics.
+  queueShutdownRead(0);
+  setInterval(()=>{if(shutdown.snapshot?.state==='countdown')renderShutdown();},1000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)queueShutdownRead(0);});
   loadPauseSettings();
   const initialBooks = loadLocalBooks();
 
@@ -3084,50 +3470,272 @@
   }
   bootstrap();
 
-  let changingFlag = false, flagRevision = 0;
-  const switches = $$('[data-perf]');
-  function announceFlagState() {document.dispatchEvent(new CustomEvent('batch:flags-rendered'));}
-  function applyFlagSnapshot(flags,editable,partial=false) {
-    for (const box of switches) {
-      const key=box.dataset.perf;
-      if(partial&&!Object.hasOwn(flags,key))continue;
-      const known=flags[key]!==null&&flags[key]!==undefined;
-      box.dataset.known=String(known);
-      box.dataset.flagEditable=String(known&&(editable===null?box.dataset.flagEditable==='true':Boolean(editable)));
-      box.checked=known&&Boolean(flags[key]);
-      box.dataset.confirmed=String(box.checked);
-      box.disabled=changingFlag||box.dataset.flagEditable!=='true';
-    }
-    announceFlagState();
+  /* BATCH_SHUTDOWN_BEGIN */
+  function shutdownSnapshot(data){
+    const states=['idle','armed','countdown','cancelled','failed','requested'];
+    if(!data||typeof data.editable!=='boolean'||typeof data.armed!=='boolean'||!states.includes(data.state)||
+       !(data.task_id===null||(typeof data.task_id==='string'&&data.task_id.length)))return null;
+    if(data.armed!==['armed','countdown'].includes(data.state))return null;
+    if(data.armed&&!data.task_id)return null;
+    return {editable:data.editable,task_id:data.task_id,armed:data.armed,state:data.state,
+      remaining_seconds:typeof data.remaining_seconds==='number'&&Number.isFinite(data.remaining_seconds)?Math.max(0,data.remaining_seconds):null,
+      reason:typeof data.reason==='string'?data.reason:''};
   }
-  for (const box of switches) box.addEventListener('change', async () => {
-    if(changingFlag||box.dataset.flagEditable!=='true') {
-      box.checked=box.dataset.confirmed==='true';announceFlagState();return;
+  function shutdownCanChange(){
+    const value=shutdown.snapshot;
+    if(shutdown.readState!=='ready'||shutdown.saving||shutdown.localTransition||!value?.editable)return false;
+    // A completed task can still be cancelled during its server-side grace period.
+    if(value.state==='countdown')return !shutdown.active||shutdown.active.id===value.task_id;
+    return !!shutdown.active?.eligible&&value.task_id===shutdown.active.id&&['idle','armed','cancelled'].includes(value.state);
+  }
+  function renderShutdown(){
+    const box=$('#shutdownAfterBatch'),option=$('#shutdownOption'),value=shutdown.snapshot;
+    const allowed=shutdownCanChange(),confirmed=shutdown.readState==='ready';
+    let state='checking',message='正在确认本机权限及当前任务…',remaining=null;
+    if(shutdown.localTransition){state='checking';message='任务状态正在变化，等待服务端确认…';}
+    else if(shutdown.saving){state='saving';message='正在提交设置，等待服务端确认…';}
+    else if(shutdown.readState==='unsupported'){state='locked';message='当前服务版本不支持完成后自动关机。';}
+    else if(shutdown.readState==='error'){state='error';message='未能确认自动关机状态，请勿将上次显示视为已设置。'+(shutdown.reason?' '+shutdown.reason:'');}
+    else if(confirmed&&value){
+      state=value.state;
+      if(value.state==='countdown'){
+        message=allowed?'任务已自然完成，即将关机；取消勾选可取消。':(value.reason||'任务已自然完成，当前无法在此页面取消关机。');
+        remaining=value.remaining_seconds===null?null:Math.max(0,Math.ceil(value.remaining_seconds-(performance.now()-shutdown.receivedAt)/1000));
+      }else if(value.state==='armed')message=allowed?(shutdown.receipt&&!shutdown.receiptError?'仅自然完成后执行；取消勾选可取消。':'已设置合成完成后关机；取消勾选可取消。'):(value.reason||'此设置已存在，当前任务或权限尚未确认。');
+      else if(value.state==='requested')message=value.reason||'服务端已发出系统关机请求。';
+      else if(value.state==='failed'){state='error';message=value.reason||'自动关机未执行。';}
+      else if(value.state==='cancelled')message=shutdown.receipt&&!shutdown.receiptError?(allowed?'本任务不会自动关机；可重新勾选。':'本任务不会自动关机。'):(value.reason||'已取消自动关机。');
+      else if(!allowed){state='locked';message=value.reason||'仅本机且当前批量合成正在运行时可设置。';}
+      else message='仅自然完成后关机；手动停止或任务失败不关机。';
     }
-    changingFlag=true;flagRevision+=1;
+    // During submission, preserve the last confirmed state; a request is not itself an acknowledgement.
+    const checked=!!value?.armed;
+    if(box.checked!==checked)box.checked=checked;
+    box.indeterminate=!!value?.armed&&!confirmed&&!shutdown.saving;
+    box.disabled=!allowed;
+    option.dataset.state=state;
+    stableText($('#shutdownState'),message);
+    stableHidden($('#shutdownCountdown'),remaining===null);
+    if(remaining!==null)stableText($('#shutdownCountdown'),remaining>0?remaining+' 秒':'等待服务端执行');
+    const receipt=$('#shutdownReceipt');stableHidden(receipt,!shutdown.receipt||(!confirmed&&!shutdown.receiptError));receipt.dataset.error=String(shutdown.receiptError);
+    stableText(receipt,shutdown.receipt);
+  }
+  function clearShutdownReceipt(){shutdown.receipt='';shutdown.receiptError=false;shutdown.receiptTask=null;shutdown.receiptArmed=null;}
+  function acceptShutdownSnapshot(value){
+    if(shutdown.receipt&&!shutdown.receiptError&&
+       (value.task_id!==shutdown.receiptTask||value.armed!==shutdown.receiptArmed||['failed','requested'].includes(value.state)))clearShutdownReceipt();
+    else if(shutdown.receiptError)shutdown.receipt=shutdown.receipt.replace('正在重新读取实际状态。','已重新读取实际状态，请以上方状态为准。');
+    shutdown.snapshot=value;shutdown.readState='ready';shutdown.reason='';shutdown.receivedAt=performance.now();
+  }
+  function queueShutdownRead(delay){
+    if(shutdown.poll!==null)clearTimeout(shutdown.poll);
+    shutdown.poll=setTimeout(()=>{shutdown.poll=null;void readShutdown();},delay);
+  }
+  function invalidateShutdown(clearReceipt=true){
+    shutdown.epoch++;shutdown.readState='checking';shutdown.reason='';shutdown.snapshot=null;
+    if(clearReceipt)clearShutdownReceipt();
+    if(shutdown.request){shutdown.request.abort();shutdown.request=null;}
+    renderShutdown();queueShutdownRead(0);
+  }
+  function observeShutdownJobs(data){
+    const batch=data?.batch;
+    // Only a verified, currently running batch can arm it. A standalone book job cannot.
+    const id=batch?.id?String(batch.id):null;
+    const running=id&&batch.status==='running';
+    const eligible=!!running&&!batch.stop_requested&&!flagStopIntent;
+    const next=running?{id,eligible}:null;
+    const key=next?next.id+':'+String(next.eligible):'';
+    if(shutdown.taskKey!==key){shutdown.active=next;shutdown.taskKey=key;invalidateShutdown();}
+    else{shutdown.active=next;renderShutdown();}
+  }
+  function beginShutdownTransition(){shutdown.localTransition=true;invalidateShutdown();}
+  function endShutdownTransition(data){
+    shutdown.localTransition=false;
+    if(data)observeShutdownJobs(data);else{shutdown.active=null;shutdown.taskKey=null;}
+    invalidateShutdown();
+  }
+  async function readShutdown(){
+    if(shutdown.saving||shutdown.localTransition||shutdown.request)return;
+    if(document.hidden&&!shutdown.snapshot?.armed){queueShutdownRead(10000);return;}
+    const epoch=shutdown.epoch,controller=new AbortController();shutdown.request=controller;
+    const timeout=setTimeout(()=>controller.abort(),5000);
+    const current=()=>epoch===shutdown.epoch&&shutdown.request===controller&&!shutdown.saving;
+    try{
+      const raw=await api(shutdownEndpoint,{signal:controller.signal});
+      if(!current())return;
+      const value=shutdownSnapshot(raw);
+      if(!value){shutdown.readState='unsupported';shutdown.snapshot=null;clearShutdownReceipt();}
+      else acceptShutdownSnapshot(value);
+    }catch(err){
+      if(!current())return;
+      if(err.status===404||err.status===405){shutdown.readState='unsupported';shutdown.snapshot=null;clearShutdownReceipt();}
+      else{shutdown.readState='error';shutdown.reason=String(err.message||err);}
+    }finally{
+      clearTimeout(timeout);
+      if(shutdown.request===controller){shutdown.request=null;renderShutdown();
+        queueShutdownRead(shutdown.snapshot?.armed||shutdown.active?4000:shutdown.readState==='unsupported'?15000:10000);}
+    }
+  }
+  async function changeShutdown(){
+    const box=$('#shutdownAfterBatch'),value=shutdown.snapshot,requested=box.checked;
+    if(!shutdownCanChange()||!value?.task_id||requested===value.armed){renderShutdown();return;}
+    const id=value.task_id;
+    shutdown.saving=true;clearShutdownReceipt();
+    if(shutdown.request){shutdown.request.abort();shutdown.request=null;}
+    if(shutdown.poll!==null){clearTimeout(shutdown.poll);shutdown.poll=null;}
+    const epoch=++shutdown.epoch,controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);
+    renderShutdown();
+    try{
+      const result=shutdownSnapshot(await api(shutdownEndpoint,{
+        method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,
+        body:JSON.stringify({task_id:id,armed:requested})
+      }));
+      if(epoch!==shutdown.epoch)return;
+      if(!result||result.task_id!==id||result.armed!==requested||
+         (requested?!['armed','countdown'].includes(result.state):!['idle','cancelled'].includes(result.state)))
+        throw new Error('服务端未确认本次任务的目标设置');
+      acceptShutdownSnapshot(result);
+      shutdown.receipt=requested?'已设置合成完成后关机。':'已取消自动关机。';
+      shutdown.receiptTask=id;shutdown.receiptArmed=requested;addLog(shutdown.receipt);
+    }catch(err){
+      if(epoch!==shutdown.epoch)return;
+      shutdown.receipt='未收到本次设置的成功确认：'+String(err.message||err)+'。正在重新读取实际状态。';
+      shutdown.receiptError=true;shutdown.readState='checking';
+    }finally{
+      clearTimeout(timeout);shutdown.saving=false;
+      // Always refresh the authoritative state, including if a task started/stopped mid-request.
+      renderShutdown();queueShutdownRead(0);
+    }
+  }
+  /* BATCH_SHUTDOWN_END */
+
+  /* FLAG_LOCK_BEGIN */
+  function announceFlagState() {document.dispatchEvent(new CustomEvent('batch:flags-rendered'));}
+  function flagLockPresentation() {
+    if(changingFlag)return {state:'saving',badge:'保存中',text:'正在确认优化配置，请稍候。'};
+    if(flagStartInFlight||flagTask==='starting')return {state:'locked',badge:'只读',text:'正在创建合成任务，停止或结束并完成收尾后可修改。'};
+    if(flagStopInFlight||flagTask==='stopping')return {state:'locked',badge:'只读',text:'任务停止收尾中，待服务端确认停止或结束后可修改。'};
+    if(flagTask==='running'||S.running)return {state:'locked',badge:'只读',text:'任务运行中，停止或结束并完成收尾后可修改。'};
+    if(flagTask!=='idle')return {state:'checking',badge:'只读',text:'正在确认任务状态，暂不能修改。'};
+    if(flagServerEditable===true)return {state:'editable',badge:'可修改',text:'服务空闲，且服务端已允许修改优化开关。'};
+    if(flagServerEditable===false)return {state:'locked',badge:'只读',text:flagServerReason||'服务端当前禁止修改；任务收尾或非本机权限时保持只读。'};
+    return {state:'checking',badge:'只读',text:flagServerReason||'正在确认服务端权限，暂不能修改。'};
+  }
+  function renderFlagControls(force=false){
+    const view=flagLockPresentation(),allowed=view.state==='editable';
+    let changed=force;
+    const banner=$('#flagAccess');
+    if(banner.dataset.state!==view.state){banner.dataset.state=view.state;changed=true;}
+    stableText($('#flagAccessBadge'),view.badge);stableText($('#flagAccessText'),view.text);
+    for(const box of switches){
+      const enabled=allowed&&box.dataset.known==='true';
+      const value=String(enabled);
+      if(box.dataset.flagEditable!==value||box.disabled===enabled)changed=true;
+      box.dataset.flagEditable=value;box.disabled=!enabled;
+      const reason=box.dataset.known!=='true'?'服务端未提供此开关的真实状态。':enabled?'点击修改实际服务配置。':view.text;
+      if(box.title!==reason)box.title=reason;
+    }
+    if(changed)announceFlagState();
+  }
+  function setFlagTask(next,force=false){
+    if(flagTask===next&&!force){renderFlagControls();return;}
+    flagTask=next;flagRevision++;flagServerEditable=null;flagServerReason='';
+    renderFlagControls(true);
+    if(next!=='unknown')queueFlagRefresh();
+  }
+  function taskStateFromJobs(data){
+    const statuses=[data?.batch,data?.job].filter(Boolean);
+    const finished=new Set(['done','completed_with_failures','stopped','interrupted','error','completed','failed','cancelled','canceled']);
+    const active=statuses.filter(job=>!finished.has(String(job.status||'').toLowerCase()));
+    if(!active.length)return 'idle';
+    return flagStopIntent||active.some(job=>job.stop_requested===true||['stopping','draining'].includes(job.status))?'stopping':'running';
+  }
+  function observeFlagJobs(data){
+    if(flagStartInFlight)return;
+    const next=taskStateFromJobs(data);
+    if(next==='idle'){
+      if(flagStopInFlight){setFlagTask('stopping');return;}
+      flagStopIntent=false;
+    }
+    setFlagTask(next);
+  }
+  async function observedActiveJobs(){
+    const epoch=flagJobEpoch,seq=++flagJobSeq;
+    flagJobsPending++;
+    try{
+      const data=await api('/api/v1/reader/jobs/active');
+      if(epoch===flagJobEpoch&&seq===flagJobSeq){observeFlagJobs(data);observeShutdownJobs(data);}
+      return data;
+    }catch(error){
+      if(epoch===flagJobEpoch&&seq===flagJobSeq&&!flagStartInFlight&&!flagStopInFlight&&flagTask==='idle')setFlagTask('unknown',true);
+      throw error;
+    }finally{flagJobsPending--;}
+  }
+  async function probeFlagJobs(force=false){
+    if(flagJobsPending||flagStartInFlight||flagStopInFlight||(!force&&flagTask!=='unknown'))return;
+    try{await observedActiveJobs();}catch{}
+  }
+  function beginFlagStart(){
+    flagStartInFlight=true;flagStopIntent=false;flagJobEpoch++;setFlagTask('starting',true);
+  }
+  function finishFlagStart(data){
+    flagStartInFlight=false;flagJobEpoch++;
+    if(data)observeFlagJobs(data);else setFlagTask('unknown',true);
+  }
+  function applyFlagValues(flags,partial=false){
+    const map=flags&&typeof flags==='object'?flags:{};
+    for(const box of switches){
+      const key=box.dataset.perf;
+      if(partial&&!Object.hasOwn(map,key))continue;
+      const known=typeof map[key]==='boolean';
+      box.dataset.known=String(known);box.checked=known&&map[key]===true;box.dataset.confirmed=String(box.checked);
+    }
+  }
+  function applyFlagSnapshot(data){
+    applyFlagValues(data?.flags);
+    const legacyBusy=!Object.hasOwn(data||{},'editable_reason')&&(data?.pipeline?.active===true||Number(data?.lifecycle?.active_scopes)>0);
+    flagServerEditable=legacyBusy?false:typeof data?.editable==='boolean'?data.editable:null;
+    flagServerReason=legacyBusy?'旧版服务仍报告活跃任务/引擎租约，停止或结束后可修改。':
+      typeof data?.editable_reason==='string'?data.editable_reason:'';
+    renderFlagControls(true);
+  }
+  function queueFlagRefresh(){
+    if(flagRefreshQueued)return;
+    flagRefreshQueued=true;
+    queueMicrotask(()=>{
+      flagRefreshQueued=false;
+      if(!changingFlag&&!document.hidden&&$('#diagnostics').open)void readPerformanceOnce(false,false);
+    });
+  }
+  for(const box of switches)box.addEventListener('change',async()=>{
+    if(changingFlag||flagLockPresentation().state!=='editable'||box.dataset.flagEditable!=='true'||box.disabled){
+      box.checked=box.dataset.confirmed==='true';renderFlagControls(true);return;
+    }
+    changingFlag=true;flagRevision++;flagServerEditable=null;flagServerReason='';
     box.dataset.saving='true';
     const key=box.dataset.perf,previous=box.dataset.confirmed==='true',requested=box.checked;
-    switches.forEach(el=>el.disabled=true);
-    announceFlagState();
-    try {
-      const returned=await api('/api/v1/system/performance', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({key, value:requested})
+    renderFlagControls(true);updateStartButton();
+    try{
+      const returned=await api('/api/v1/system/performance',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({key,value:requested})
       });
-      applyFlagSnapshot({[key]:requested,...returned},null,true);
-      stableText($('#flagNote'), '已更新，等待后续批次。');
-      stableHidden($('#perfBody'),true);
-      stableHidden($('#graphStats'),true);
-    } catch (err) {
+      if(typeof returned?.[key]!=='boolean')throw new Error('服务端未返回已确认的开关状态');
+      applyFlagValues(returned,true);
+      stableText($('#flagNote'),box.checked===previous?'服务端已确认配置保持不变。':'优化设置已保存，正在确认服务最新状态。');
+    }catch(err){
       box.checked=previous;box.dataset.confirmed=String(previous);
-      stableText($('#flagNote'), err.message);
-    } finally {
+      stableText($('#flagNote'),'未修改：'+String(err.message||err)+'。正在重新确认真实配置。');
+    }finally{
       delete box.dataset.saving;
-      changingFlag=false;
-      switches.forEach(el=>el.disabled=el.dataset.flagEditable!=='true');
-      announceFlagState();
+      changingFlag=false;flagRevision++;flagServerEditable=null;flagServerReason='';
+      renderFlagControls(true);updateStartButton();
+      // Both success and rejection require a fresh authoritative GET; never clear statistics on rejection.
+      await readPerformanceOnce(true,false);
     }
   });
+  renderFlagControls(true);
+  /* FLAG_LOCK_END */
 
   const measured = n => n !== null && n !== undefined && n !== '' && Number.isFinite(Number(n));
   const metric = (n, digits=0, unit='') => measured(n) ? Number(n).toFixed(digits) + unit : '—';
@@ -3579,41 +4187,81 @@
     const ms=n=>summaryNumber(n)?Number(n).toFixed(1)+' ms':'—';
     const seconds=n=>summaryNumber(n)?(Number(n)/1000).toFixed(3)+' s':'—';
     const count=n=>summaryNumber(n)?Number(n).toLocaleString('zh-CN'):'—';
-    const mb=n=>summaryNumber(n)?(Number(n)/1048576).toFixed(2)+' MiB':'—';
+    const mb=n=>!summaryNumber(n)?'—':Number(n)<1024?count(n)+' B':
+      Number(n)<1048576?(Number(n)/1024).toFixed(1)+' KiB':(Number(n)/1048576).toFixed(2)+' MiB';
     const valid=detail?.source==='host_exclusive_wall'&&detail.available===true;
     if(!valid)return {available:false,status:detail?.source==='host_exclusive_wall'?
       metricsFlag===false?'GPU分阶段统计开关关闭，暂无引擎内部采样。':'等待正式任务引擎调用样本。':
       '当前服务尚未提供独占宿主阶段明细（旧版本）；不使用其他阶段估算替代。'};
-    const current=detail.current||null,last=detail.last||null,observed=current||last||{};
-    const stageKeys=[...new Set([...Object.keys(last?.stages||{}),...Object.keys(detail.totals||{})])];
-    const stages=stageKeys.map(key=>({key,values:[name(key),count(last?.stages?.[key]?.calls),ms(last?.stages?.[key]?.elapsed_ms),
+    const current=detail.current||null,frozen=detail.unreturned||null,last=detail.last||null,observed=current||frozen||last||{};
+    const hasMap=value=>!!value&&typeof value==='object'&&!Array.isArray(value);
+    // The live map may be empty: that means no closed interval yet, not permission to show last-call data as current.
+    const currentStages=current&&hasMap(current.stages);
+    const frozenStages=!current&&frozen&&hasMap(frozen.stages);
+    const stageObserved=currentStages?current:frozenStages?frozen:last;
+    const liveTotals=detail.stage_totals_scope==='completed_intervals_including_current'||currentStages||frozenStages;
+    const stageKeys=[...new Set([...Object.keys(stageObserved?.stages||{}),...Object.keys(detail.totals||{})])];
+    const stages=stageKeys.map(key=>({key,values:[name(key),count(stageObserved?.stages?.[key]?.calls),ms(stageObserved?.stages?.[key]?.elapsed_ms),
        count(detail.totals?.[key]?.calls),ms(detail.totals?.[key]?.elapsed_ms)]}));
-    if(!stages.length)stages.push({key:'empty',colspan:5,values:['等待第一个引擎调用结束，当前阶段见上方。']});
+    if(!stages.length)stages.push({key:'empty',colspan:5,values:[currentStages?
+      '当前调用尚无已闭合宿主阶段；正在执行阶段及停留见上方。':frozenStages?
+      '未返回的冻结观测没有已闭合阶段。':liveTotals?'尚无已闭合引擎阶段。':'旧版等待第一个引擎调用结束，当前阶段见上方。']});
+    const stageSource=currentStages?'运行中 #'+count(current.id)+'：本窗只计当前调用已闭合阶段；当前未结束区间不加进表格。':
+      frozenStages?'未返回 · 冻结观测 #'+count(frozen.id)+'：本窗只计冻结前已闭合阶段，不计为返回调用。':
+      last?'最近已返回 #'+count(last.id)+(current?'；当前调用的已闭合阶段尚未由此版本提供。':'。'):
+      '暂无可观测的闭合阶段；当前宿主阶段见上方。';
+    const stageCounter=summaryNumber(stageObserved?.counters?.actual_cuda_cache_releases)?
+      ' 本窗已记录实际 CUDA 缓存释放 '+count(stageObserved.counters.actual_cuda_cache_releases)+' 次。':'';
+    const stageTotalsLabel=liveTotals?' 任务累计已包含已闭合的当前/冻结区间，不重复相加。':' 旧版任务累计仅含已返回调用。';
     const recent=(Array.isArray(detail.recent)?detail.recent.slice(-8):[]).map((r,i)=>({key:String(r.id??i),
       values:['#'+count(r.id),count(r.rows),r.status==='ok'?'正常返回':r.status==='error'?'异常返回':String(r.status||'—'),seconds(r.elapsed_ms),ms(r.gap_ms)]}));
-    if(!recent.length)recent.push({key:'empty',colspan:5,values:['暂无已结束窗口。']});
-    const codec=last?.codec||{};
-    const groupSizes=Object.entries(codec.group_sizes||{}).filter(([size,n])=>summaryNumber(n)&&Number(size)>0)
-      .sort((a,b)=>Number(a[0])-Number(b[0])).map(([size,n])=>size+'条/组 × '+count(n)+'组').join(' / ')||'—';
-    const ratio=summaryNumber(codec.valid_frames)&&summaryNumber(codec.padded_frames)&&codec.padded_frames>0
+    if(!recent.length)recent.push({key:'empty',colspan:5,values:['暂无已结束窗口；正在运行的调用不计入返回列表。']});
+    const padding=codec=>summaryNumber(codec?.valid_frames)&&summaryNumber(codec?.padded_frames)&&codec.padded_frames>0
       ?(100*Math.max(0,1-codec.valid_frames/codec.padded_frames)).toFixed(1)+'%':'—';
+    const groups=codec=>Object.entries(codec?.group_sizes||{}).filter(([size,n])=>summaryNumber(n)&&Number(size)>0)
+      .sort((a,b)=>Number(a[0])-Number(b[0])).map(([size,n])=>size+'条/组 × '+count(n)+'组').join(' / ')||'—';
+    const decodeEvents=Array.isArray(detail.codec_recent);
+    const decodeLast=decodeEvents?detail.codec_last||null:null;
+    const codec=decodeEvents?(decodeLast?.codec||{}):(stageObserved?.codec||last?.codec||{});
+    const codecScope=decodeEvents?(decodeLast?'最新解码交付 #'+count(decodeLast.id)+' · 调用 #'+count(decodeLast.call_id)+' · 调用内 +'+ms(decodeLast.at_ms):
+      '尚无已完成解码交付'):(currentStages||frozenStages?'当前/冻结调用累计解码统计（没有独立交付记录）':'最近已返回调用的解码统计（旧版）');
+    const codecRecent=decodeEvents?detail.codec_recent.slice(-8).map((r,i)=>{
+      const k=r.codec||{};
+      return {key:String(r.id??i),values:['#'+count(r.id),'#'+count(r.call_id)+' · +'+ms(r.at_ms),count(k.items),
+        count(k.groups)+' / '+count(k.max_batch),count(k.valid_frames)+' / '+count(k.padded_frames),padding(k),
+        count(k.d2h_copies)+' / '+mb(k.d2h_bytes),ms(k.model_host_ms)]};
+    }):[];
+    if(!codecRecent.length)codecRecent.push({key:'empty',colspan:8,values:['暂无已完成解码交付；引擎仍可处于推理等阶段。']});
+    const totalCodec=detail.codec_totals||{};
+    const codecTotals=decodeEvents&&summaryNumber(detail.codec_completed)&&detail.codec_completed>0?
+      '任务累计交付 '+count(detail.codec_completed)+' 次 · '+count(totalCodec.items)+' 条解码输入 / '+count(totalCodec.groups)+' 组 · 最大已观测批 '+count(totalCodec.max_batch)+
+      ' · 最大帧预算 '+count(totalCodec.frame_budget)+' · 有效/补齐帧 '+count(totalCodec.valid_frames)+' / '+count(totalCodec.padded_frames)+' · padding '+padding(totalCodec)+
+      ' · D2H '+count(totalCodec.d2h_copies)+' 次 / '+mb(totalCodec.d2h_bytes)+' · 模型宿主墙时 '+ms(totalCodec.model_host_ms)+
+      ' · tokenizer墙时 '+ms(totalCodec.tokenizer_wall_ms)+' · CUDA Event 样本 '+count(totalCodec.cuda_samples)+' / '+count(totalCodec.cuda_expected)+'（实际采样耗时 '+ms(totalCodec.cuda_ms)+'）':
+      '';
     const observedSamples=summaryNumber(codec.cuda_samples)&&summaryNumber(codec.cuda_expected)&&codec.cuda_expected>0?
       (100*codec.cuda_samples/codec.cuda_expected).toFixed(1)+'%':'—';
-    const phase=current?name(current.phase)+' · '+ms(current.phase_ms):active===true?'等待下一次调用':'无正在执行的引擎调用';
-    return {available:true,status:(active===true?'本次任务':'上次任务（已冻结）')+' · 已结束引擎调用 '+count(detail.completed)+' 次'+(metricsFlag===false?' · 统计开关已关闭，保留既有样本。':''),
-      phase,phaseLabel:current?'当前宿主执行阶段 / 停留时间':'当前宿主执行阶段',
+    const phase=current?name(current.phase)+' · '+ms(current.phase_ms):frozen?'冻结：'+name(frozen.phase)+' · '+ms(frozen.phase_ms):active===true?'等待下一次调用':'无正在执行的引擎调用';
+    return {available:true,status:(active===true?'本次任务':'上次任务（已冻结）')+' · 已结束引擎调用 '+count(detail.completed)+' 次'+
+      (decodeEvents?' · 已完成解码交付 '+count(detail.codec_completed)+' 次':'')+
+      (frozen&&!current?' · 有尚未返回的冻结观测':'')+(metricsFlag===false?' · 统计开关已关闭，保留既有样本。':''),
+      phase,phaseLabel:current?'当前宿主执行阶段 / 停留时间':frozen?'未返回调用的末次阶段 / 停留时间':'当前宿主执行阶段',
       window:(observed.id!=null?'#'+count(observed.id)+' · ':'')+count(observed.rows)+' 条 / '+seconds(observed.elapsed_ms),
       gap:ms(observed.gap_ms),last:last?'最近已结束 #'+count(last.id)+' · '+count(last.rows)+' 条 · '+seconds(last.elapsed_ms)+
         ' · '+(last.status==='ok'?'正常返回':last.status==='error'?'异常返回':String(last.status||'—'))+' · 已记录实际CUDA缓存释放 '+count(last.counters?.actual_cuda_cache_releases)+' 次':
-        '首个调用尚未结束；最近窗口子阶段和解码数据待返回。',
-      stages,recent,
-      codec:'解码分组 '+groupSizes+' · 组数 '+count(codec.groups)+' · 条目 '+count(codec.items)+' · 最大物理解码批 '+count(codec.max_batch)+
-        ' · 帧预算 '+count(codec.frame_budget)+' · 有效/补齐帧 '+count(codec.valid_frames)+' / '+count(codec.padded_frames)+' · padding '+ratio+
+        current?'尚无已返回引擎调用；当前 #'+count(current.id)+' 正在运行。':frozen?'尚无已返回引擎调用；保留未返回的冻结观测。':'尚无已返回引擎调用。',
+      stages,recent,stageSource:stageSource+stageCounter+stageTotalsLabel,stageCallsHeader:currentStages||frozenStages?'本窗次数':'最近次数',
+      stageTimeHeader:currentStages||frozenStages?'本窗墙时':'最近墙时',
+      decodeEvents,codecRecent,decodeInfo:'已完成解码交付 '+count(detail.codec_completed)+' 次 · 仅保留最近 8 次；时点相对于对应调用开始，与引擎是否返回无关。',
+      codecScope,codecTotals,
+      codec:'解码分组 '+groups(codec)+' · 组数 '+count(codec.groups)+' · 条目 '+count(codec.items)+' · 最大物理解码批 '+count(codec.max_batch)+
+        ' · 帧预算 '+count(codec.frame_budget)+' · 有效/补齐帧 '+count(codec.valid_frames)+' / '+count(codec.padded_frames)+' · padding '+padding(codec)+
         ' · D2H '+count(codec.d2h_copies)+' 次 / '+mb(codec.d2h_bytes),
       events:'解码模型宿主墙时 '+ms(codec.model_host_ms)+' · tokenizer整体墙时 '+ms(codec.tokenizer_wall_ms)+
         '；CUDA Event 已取得样本耗时 '+ms(codec.cuda_ms)+' · 样本 '+count(codec.cuda_samples)+' / '+count(codec.cuda_expected)+'（'+observedSamples+'）。',
       now:current&&active===true?'当前引擎内部：'+name(current.phase)+' · '+ms(current.phase_ms)+'；宿主墙时（可含GPU等待）':null,
       gpu:current?'引擎内部宿主阶段：'+name(current.phase)+' · '+ms(current.phase_ms)+'。前序间隔 '+ms(current.gap_ms)+'（独立于GPU硬件采样）':
+        frozen?'未返回引擎窗口 #'+count(frozen.id)+' 的冻结观测；不代表已返回。':
         last?'最近结束引擎窗口 #'+count(last.id)+' · '+seconds(last.elapsed_ms)+'；当前无内部阶段样本。':'引擎内部阶段 —'};
   }
   /* ENGINE_DETAIL_END */
@@ -3626,9 +4274,14 @@
     stableHidden($('#engineCurrentDetail'),!v.now);
     if(!v.available)return;
     for(const [id,value] of Object.entries({engineDetailPhase:v.phase,engineDetailPhaseLabel:v.phaseLabel,engineDetailWindow:v.window,
-      engineDetailGap:v.gap,engineDetailLast:v.last,engineDetailCodec:v.codec,engineDetailEvent:v.events}))stableText($('#'+id),value);
+      engineDetailGap:v.gap,engineDetailLast:v.last,engineDetailStageSource:v.stageSource,engineDetailStageCallsHeader:v.stageCallsHeader,
+      engineDetailStageTimeHeader:v.stageTimeHeader,engineDetailCodecScope:v.codecScope,engineDetailCodec:v.codec,
+      engineDetailEvent:v.events,engineDetailDecodeInfo:v.decodeInfo,engineDetailCodecTotals:v.codecTotals}))stableText($('#'+id),value);
+    stableHidden($('#engineDetailDecodeRecent'),!v.decodeEvents);
+    stableHidden($('#engineDetailCodecTotals'),!v.codecTotals);
     stableTable($('#engineDetailStageRows'),v.stages);
     stableTable($('#engineDetailRecentRows'),v.recent);
+    stableTable($('#engineDetailCodecRows'),v.codecRecent);
   }
 
   function describeBatchShape(d) {
@@ -3700,7 +4353,7 @@
   }
   /* MODEL_LIFECYCLE_END */
 
-  function renderDiagnosticsSnapshot(d,startingFlagRevision) {
+  function renderDiagnosticsSnapshot(d) {
     try {
       renderModelLifecycle(d);
       const gpu = d.gpu || {}, c = d.counts || {}, flags = d.flags || {};
@@ -3741,8 +4394,6 @@
         ' / 历史 ' + metric(c.reused_history) + ' / 断点 ' + metric(c.reused_checkpoint) + '） · 复用比例 ' +
         fraction(quotient(c.reused,Number(c.parts)+Number(c.reused))) + ' · 断点扫描 ' + metric(c.scan_sec,1,' s') +
         ' · 初检失败估算耗时 ' + metric(c.failed_sec,1,' s'));
-      // A GET issued before the last edit must not revert the confirmed toggle state.
-      if(startingFlagRevision===flagRevision)applyFlagSnapshot(flags,d.editable);
       renderPipeline(d);
       renderEngineDetail(d);
       renderBottleneck(d);
@@ -3841,16 +4492,31 @@
       stableHidden($('#perfBody'),true);
       stableHidden($('#graphStats'),true);
   }
-  async function refreshDiagnostics() {
-    try {
-      if(document.hidden||!$('#diagnostics').open||changingFlag)return;
-      const startingFlagRevision=flagRevision;
-      const d=await api('/api/v1/system/performance');
-      if(document.hidden||!$('#diagnostics').open||changingFlag)return;
+  async function readPerformanceOnce(force=false,renderFailure=true){
+    if(!force&&(document.hidden||!$('#diagnostics').open||changingFlag))return;
+    const revision=flagRevision,seq=++flagReadSeq;
+    const current=()=>revision===flagRevision&&seq===flagReadSeq&&!changingFlag;
+    try{
+      const data=await api('/api/v1/system/performance');
+      if(!current())return;
+      // Permission/config security state cannot be deferred by the copy/selection visual lock.
+      applyFlagSnapshot(data);
+      if(document.hidden||!$('#diagnostics').open)return;
       refreshSharedPoolStats();
-      visualCommit('diagnostics',()=>renderDiagnosticsSnapshot(d,startingFlagRevision));
-    } catch {visualCommit('diagnostics',renderDiagnosticsUnavailable);}
-    finally {setTimeout(refreshDiagnostics,4000);}
+      visualCommit('diagnostics',()=>{if(current())renderDiagnosticsSnapshot(data);});
+    }catch{
+      if(!current())return;
+      flagServerEditable=null;flagServerReason='无法确认服务端权限；保留上次已确认的开关状态，暂不能修改。';
+      renderFlagControls(true);
+      if(renderFailure&&!document.hidden&&$('#diagnostics').open)visualCommit('diagnostics',()=>{if(current())renderDiagnosticsUnavailable();});
+    }
+  }
+  async function refreshDiagnostics(){
+    try{
+      if(document.hidden||!$('#diagnostics').open||changingFlag)return;
+      if(flagTask==='unknown')void probeFlagJobs();
+      await readPerformanceOnce();
+    }finally{setTimeout(refreshDiagnostics,4000);}
   }
   refreshDiagnostics();
 })();

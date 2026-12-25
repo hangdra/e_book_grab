@@ -33,7 +33,11 @@ async def lifespan(_app: FastAPI):
     if preload not in {"none", "off", "0", ""} and engine_name in {"qwen3tts", "mlx"}:
         # 后台预加载模型，避免第一次试听再等
         threading.Thread(target=lambda name=engine_name: get_engine(name).warmup(), daemon=True).start()
-    yield
+    try:
+        yield
+    finally:
+        from ..services import batch_shutdown
+        batch_shutdown.plan.service_exit()
 
 
 app = FastAPI(

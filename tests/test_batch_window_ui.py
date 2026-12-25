@@ -41,14 +41,17 @@ const stableRows=(box,items,create,update)=>{
  box.replaceChildren(...next);return true;
 };
 const S={running:false,voiceId:'voice1',picked:new Map(),collapsedBooks:new Set()};
+const window={confirm:()=>true};const refreshAllStatus=async()=>{};const resumeActiveJob=async()=>{};let changingFlag=false;const beginFlagStart=()=>{},finishFlagStart=()=>{},probeFlagJobs=async()=>{};
 const fmtInt=n=>String(n);
 const readSelected=id=>new Set();
-let calls=[], delayed=null, delay=false, total=900;
+let calls=[], delayed=null, delay=false, total=900,qualityData=null,approveData=null,regenData=null;
 const records=(offset,limit,status)=>Array.from({length:Math.max(0,Math.min(total-offset,limit))},(_,i)=>({id:offset+i,book_id:'b',status,actionable:true,chapter:0,sentence_index:offset+i,raw_text:'synthetic'}));
 const api=async(path,opts)=>{
   const u=new URL(path,'https://mock'),o=Number(u.searchParams.get('offset')),l=Number(u.searchParams.get('limit')),status=u.searchParams.get('status');
-  calls.push({o,l,status,kind:u.searchParams.get('kind'),path:u.pathname});
-  const result={items:records(o,l,status),total,has_more:o+l<total,actions:{retry:true,delete:true,sync:true}};
+  calls.push({o,l,status,kind:u.searchParams.get('kind'),path:u.pathname,method:opts?.method,body:opts?.body});
+  if(opts?.method==='POST'&&u.pathname.endsWith('/approve')){qualityData=approveData;return {approved:true,message:'Approved'};}
+  if(opts?.method==='POST'&&u.pathname.endsWith('/regenerate')){qualityData=regenData;return {queued_count:1,message:'Queued'};}
+  const result=qualityData||{items:records(o,l,status),total,has_more:o+l<total,actions:{retry:true,delete:true,sync:true}};
   if(delay){delay=false;await new Promise(r=>delayed=r)}
   return result;
 };
@@ -100,6 +103,30 @@ $('#qcFailurePanel').open=true;$('#qcFailureScope').value='all';$('#qcFailureSta
  const before=box.children[1];renderFailureRecords({items:[hard,slow,terminal],total:3,actions:{retry:true,delete:true,sync:true}});
  assert.equal(box.children[1],before);assert.equal(plays,1,'refresh must not replay');
  $('#qcPreviewClose').fire('click');assert.equal($('#qcPreviewPanel').hidden,true);assert.equal(player.src,undefined);clearFailureSelection();
+ // Manual acceptance during a live batch must invalidate any already issued list
+ // GET. Simulate a slow stale response overtaken by the confirmed POST and new GET.
+ const candidate={...slow,approve_available:true,approve_token:'receipt',approve_reason:'captured audio'};
+ const accepted={...candidate,id:'approved-a',kind:'manual_approved',status:'manual_approved',resolution:'manual_approved',
+   approve_available:false,approve_token:null,regenerate_available:true,regenerate_token:'regen-token',regenerate_status:'idle'};
+ const queued={...accepted,regenerate_available:false,regenerate_token:null,regenerate_status:'queued'};
+ const resultFor=r=>({items:[r],total:1,counts:{manual_approved:r===candidate?0:1},actions:{retry:true,delete:true,sync:true,regenerate:true}});
+ qualityData=resultFor(candidate);approveData=resultFor(accepted);regenData=resultFor(queued);
+ $('#qcFailureKind').value='all';$('#qcFailureStatus').value='active_review';S.running=true;
+ await maybeLoadFailures(true);
+ assert.equal(box.children[0]._parts.select.disabled,true);assert.equal(box.children[0]._parts.approve.disabled,false);
+ delay=true;const stale=maybeLoadFailures(true);await new Promise(r=>setImmediate(r));
+ await approveQualityRecord(candidate);delayed();await stale;
+ assert.equal(failureView.page[0].id,'approved-a','pre-approval GET cannot overwrite authoritative history');
+ assert.equal(box.children[0]._parts.approve.textContent,'已标记合格');
+ assert.equal(box.children[0]._parts.approve.disabled,true);
+ assert.equal(box.children[0]._parts.select.disabled,false);
+ assert.equal(selectFailureRecord(failureView.page[0]),true);renderFailureSelection();
+ assert.equal($('#qcFailureRegenerate').disabled,false);assert.equal($('#qcFailureDelete').disabled,true);
+ await regenerateSelectedApprovals();
+ assert.deepEqual(JSON.parse(calls.find(x=>x.path.endsWith('/regenerate')).body),{items:[{id:'approved-a',token:'regen-token'}]});
+ assert.equal(failureView.page[0].regenerate_status,'queued');assert.equal(box.children[0]._parts.select.disabled,true);
+ assert.equal($('#qcFailureRegenerate').disabled,true);assert.equal($('#qcFailureStatus').value,'manual_approved');
+ S.running=false;qualityData=null;clearFailureSelection();
  const e={loading:false,pendingStatusKnown:true,statusVoice:'voice1',chapters:[{index:0,chars:100,done_chars:40,chunks_total:2,chunks_done:1},{index:1,chars:80,done_chars:80,chunks_total:1,chunks_done:1},{index:2,chars:20,done_chars:0,chunks_total:1,chunks_done:0}]};
  let pending=chapterPendingSummary(e,new Set([0,1]));assert.equal(pending.chapters,1);assert.equal(pending.chars,60);
  pending=chapterPendingSummary(e,new Set([1]));assert.equal(pending.chapters,0);assert.equal(pending.chars,0);

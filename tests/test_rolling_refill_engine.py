@@ -58,12 +58,34 @@ class RollingRefillEngineTests(unittest.TestCase):
         s.emitted_rows([x.ordinal for x in c])
         self.assertEqual(s.result(),self.w.StreamResult(6,6,True,"requested"))
 
-    def _run_mock(self,total=401,*,stop_after=False,refuse_at=None,fail_decode=False):
+    def _run_mock(self,total=401,*,stop_after=False,refuse_at=None,fail_decode=False,observe=False):
         # Actual _Roller Python orchestration and tensor copies on CPU; fake
         # deterministic talker/subtalker replace only original neural forwards.
         import torch
         import numpy as np
+        from contextlib import nullcontext
         from novel_tts.engines import qwen3tts_graph as g
+        if observe:
+            # Real HTTP system/performance route; hardware samplers are
+            # isolated. The actual rolling loop and _record remain in use.
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            from novel_tts.api import system
+            from novel_tts.engines import engine_observation as obs,lifecycle
+            from novel_tts import batch_tuning
+            self.enterContext(patch.dict(os.environ,NOVEL_TTS_GRAPH_METRICS="1"))
+            self.enterContext(patch.object(self.perf,"engine_codec",obs.codec))
+            self.enterContext(patch.object(self.perf,"gpu_sample",return_value={}))
+            self.enterContext(patch.object(system,"list_engines",return_value=[]))
+            self.enterContext(patch.object(lifecycle,"info",return_value={}))
+            self.enterContext(patch.object(batch_tuning,"latest",return_value=None))
+            self.enterContext(patch.object(torch.cuda,"synchronize",side_effect=AssertionError("no CUDA synchronize")))
+            self.enterContext(patch.object(torch.cuda,"is_initialized",return_value=False))
+            app=FastAPI();app.include_router(system.router)
+            client=self.enterContext(TestClient(app))
+            self.perf.reset_pipeline();self.addCleanup(self.perf.finish_pipeline)
+            seen_events=0;seen_rows=0;seen_frames=0
+            snapshot=lambda:client.get("/api/v1/system/performance").json()["pipeline"]["engine_detail"]
         width=4;cap=1024;eos=250;vocab=256
         prompts=(5,254,510,770)
         def pack_width(ordinal):return prompts[(ordinal//width)%len(prompts)]
@@ -164,6 +186,7 @@ class RollingRefillEngineTests(unittest.TestCase):
                                               torch.zeros((1,1,2)),dict(kwargs))
         q=N(_max_new_tokens=lambda _t:10)
         jobs=[(str(i),None) for i in range(total)]
+        seen_events=seen_rows=seen_frames=0
         received={};callback_order=[];reserves=[];cancellations=[];stop=[False];pending=[None]
         def before(ids):
             self.assertIsNone(pending[0])
@@ -173,6 +196,7 @@ class RollingRefillEngineTests(unittest.TestCase):
                 cancellations.append(tuple(ids));pending[0]=None
             return cancel
         def callback(rows,ms):
+            nonlocal seen_events,seen_rows,seen_frames
             self.assertLessEqual(len(rows),width)
             self.assertGreaterEqual(ms,0)
             actual={i for i,w,e in rows if w is not None}
@@ -181,11 +205,41 @@ class RollingRefillEngineTests(unittest.TestCase):
             for i,w,e in rows:
                 self.assertNotIn(i,received)
                 received[i]=(w,e);callback_order.append(i)
+            if observe:
+                actual_rows=[w for _,w,e in rows if w is not None and e is None]
+                if actual_rows:seen_events+=1;seen_rows+=len(actual_rows);seen_frames+=sum(len(w) for w in actual_rows)
+                d=snapshot()
+                self.assertEqual(d["completed"],0);self.assertEqual(d["recent"],[]);self.assertIsNone(d["last"])
+                self.assertEqual(d["current"]["rows"],total)
+                self.assertGreater(d["current"]["stages"]["autoregression"]["calls"],0)
+                self.assertEqual(d["totals"],d["current"]["stages"])
+                self.assertEqual(d["codec_completed"],seen_events)
+                self.assertEqual(d["codec_totals"].get("items",0),seen_rows)
+                self.assertEqual(d["codec_totals"].get("valid_frames",0),seen_frames)
+                self.assertEqual(d["codec_totals"].get("d2h_bytes",0),0)
+                if seen_events:
+                    self.assertEqual(d["codec_last"]["id"],seen_events)
+                    self.assertEqual(d["codec_last"]["call_id"],1)
+                    self.assertEqual(d["codec_recent"][0]["id"],max(1,seen_events-7))
             if stop_after:stop[0]=True
         def fake_decode(items):
             if fail_decode and items:raise MemoryError("forced decoder failure")
+            if observe and items:
+                # Actual fake CPU codes produce a completed decode packet;
+                # report its real group/shape counts, zero CUDA/D2H.
+                import time
+                tick=time.perf_counter()
+                with self.perf.engine_stage("codec_decode"):
+                    out={i:codes.numpy().copy() for i,codes in items}
+                n=len(items);frames=[len(x) for x in out.values()]
+                wall=(time.perf_counter()-tick)*1000
+                return out,dict(group_sizes={n:1},groups=1,items=n,valid_frames=sum(frames),
+                    padded_frames=max(frames)*n,frame_budget=320,max_batch=n,d2h_bytes=0,d2h_copies=0,
+                    model_host_ms=wall,tokenizer_wall_ms=wall,cuda_ms=0,cuda_samples=0,cuda_expected=0,
+                    audio_sec=sum(frames)/24000,rate=24000)
             return {i:codes.numpy().copy() for i,codes in items},{}
-        with patch.object(self.stream,"_room",return_value=True),patch.object(self.stream,"_prepare_pack",side_effect=prepare),patch.object(self.stream._Roller,"_decode",side_effect=fake_decode),patch.object(self.stream._Roller,"_record"):
+        recorder=nullcontext() if observe else patch.object(self.stream._Roller,"_record")
+        with patch.object(self.stream,"_room",return_value=True),patch.object(self.stream,"_prepare_pack",side_effect=prepare),patch.object(self.stream._Roller,"_decode",side_effect=fake_decode),recorder:
             roller=self.stream._Roller(q,g,torch,N(),runner,jobs,kwargs,FakeGraph(),FakeSub(),key,True,
                 prepare(q,g,N(),jobs,0,width,kwargs),1.,24000,lambda:stop[0],callback,before,width)
             if fail_decode:
@@ -194,7 +248,22 @@ class RollingRefillEngineTests(unittest.TestCase):
                 self.assertEqual(len(cancellations),1)
                 self.assertEqual(received,{})
                 return
-            result=roller.run(lambda w,sr,rate,speed:w)
+            if observe:
+                # Existing CUDA timing sampler is disabled for CPU fake only.
+                # Same profile decorator as Qwen3TTSEngine.synthesize_batch_stream.
+                roller.monitor=False
+                @obs.profile
+                def call(owner,arguments):return roller.run(lambda w,sr,rate,speed:w)
+                result=call(None,jobs)
+                d=snapshot()
+                self.assertEqual(d["completed"],1)
+                self.assertEqual(len(d["recent"]),1)
+                self.assertIsNone(d["current"])
+                self.assertEqual(d["totals"],d["last"]["stages"])
+                self.assertEqual(d["codec_totals"],d["last"]["codec"])
+                self.assertEqual(d["codec_completed"],seen_events)
+                self.assertGreater(seen_events,8);self.assertEqual(len(d["codec_recent"]),8)
+            else:result=roller.run(lambda w,sr,rate,speed:w)
         self.assertEqual(result.admitted,result.emitted)
         self.assertEqual(sorted(received),list(range(result.admitted)))
         self.assertIsNone(pending[0]);self.assertEqual(cancellations,[])
@@ -259,6 +328,7 @@ class RollingRefillEngineTests(unittest.TestCase):
         self.assertEqual(b.limit,8)
 
     def test_actual_401_loop_greedy_reference_variable_kv_and_errors(self):self._run_mock()
+    def test_live_rolling_observation_http_before_return(self):self._run_mock(total=64,observe=True)
     def test_actual_loop_stop_drain_prefix(self):self._run_mock(total=100,stop_after=True)
     def test_actual_loop_refused_ready_pack_drains_without_replay(self):self._run_mock(total=40,refuse_at=12)
     def test_actual_loop_decoder_error_releases_reservation(self):self._run_mock(total=40,fail_decode=True)

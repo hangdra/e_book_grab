@@ -2,6 +2,10 @@
 import os
 import sys
 import tempfile
+import sqlite3
+import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,9 +75,13 @@ class ChapterCheckpointCoverageTests(unittest.TestCase):
         self.assertEqual(row["checkpoint_partial_sentences"],1)
         self.assertTrue(row["coverage_known"]);self.assertFalse(row["ready"])
         self.assertNotIn("coverage_chars",self.lib.status("bookcover",self.variant)["chapters"][0])
-        with patch.object(self.cp.pool,"checkpoint_coverage_snapshot",wraps=self.cp.pool.checkpoint_coverage_snapshot) as query:
+        with patch.object(self.cp.pool,"checkpoint_coverage_exact_snapshot",wraps=self.cp.pool.checkpoint_coverage_exact_snapshot) as query, \
+             patch.object(self.cc,"_match_chunk",wraps=self.cc._match_chunk) as matching:
             self.assertEqual(self.status()["chapters"][0]["coverage_chars"],share)
-            self.assertEqual(query.call_count,0) # unchanged scope revision
+            # Native metadata check still observes external commits, but an
+            # unchanged token never causes Python matching or text rehashing.
+            self.assertEqual(query.call_count,1)
+            self.assertEqual(matching.call_count,0)
             for i in range(1,n):self.put(0,i)
             self.put(1,0);self.put(2,0)
             # Wrong key, correct generation/valid durable BLOB: cannot count.
@@ -82,7 +90,8 @@ class ChapterCheckpointCoverageTests(unittest.TestCase):
             self.assertEqual(row["coverage_chars"],sum(len(x) for x in self.lines[:3]))
             self.assertEqual(row["coverage_sentences"],3)
             self.assertEqual(row["checkpoint_parts"],n+2)
-            self.assertEqual(query.call_count,1)
+            self.assertEqual(query.call_count,2)
+            self.assertEqual(matching.call_count,1)
             # A different audio profile cannot inherit this pending scope.
             self.assertEqual(self.status(profile="opus-24")["chapters"][0]["coverage_chars"],0)
             missing=self.status(voice="v_other-s0100")
@@ -112,3 +121,93 @@ class ChapterCheckpointCoverageTests(unittest.TestCase):
         row=self.status()["chapters"][0]
         self.assertEqual(row["coverage_chars"],0)
         self.assertEqual(row["checkpoint_parts"],0)
+
+    def test_external_same_cardinality_replacement_invalid_asset_and_delete(self):
+        share,n=self.put(1,0)
+        def row():return self.status()["chapters"][0]
+        self.assertEqual(row()["coverage_chars"],share)
+        # Separate SQLite connection, bypassing in-process revision callbacks.
+        with closing(sqlite3.connect(self.cp.pool.db_path)) as db, db:
+            saved=db.execute("SELECT owner,generation,key,reuse_key,asset,count FROM pending_parts WHERE sentence=1").fetchone()
+            owner,gen,key,reuse,asset,count=saved
+            db.execute("UPDATE pending_parts SET key=? WHERE owner=? AND generation=? AND sentence=1",('bad'+chr(31)+'key\"',owner,gen))
+        self.assertEqual(row()["coverage_chars"],0)
+        with closing(sqlite3.connect(self.cp.pool.db_path)) as db, db:
+            db.execute("UPDATE pending_parts SET key=? WHERE owner=? AND generation=? AND sentence=1",(key,owner,gen))
+        self.assertEqual(row()["coverage_chars"],share)
+        # A stale/corrupt underlying asset slice must not appear as coverage.
+        with closing(sqlite3.connect(self.cp.pool.db_path)) as db, db:db.execute("UPDATE assets SET count=count+1 WHERE id=?",(asset,))
+        self.assertEqual(row()["coverage_chars"],0)
+        with closing(sqlite3.connect(self.cp.pool.db_path)) as db, db:db.execute("UPDATE assets SET count=? WHERE id=?",(count,asset))
+        self.assertEqual(row()["coverage_chars"],share)
+        # Same count and same key: provisional versus final is still distinct.
+        with closing(sqlite3.connect(self.cp.pool.db_path)) as db, db:
+            db.execute("INSERT INTO pending_slow(owner,generation,sentence,part,base_seed,budget,attempts,best_rate,state) VALUES(?,?,?,?,?,?,?,?,?)",(owner,gen,1,0,42,2,0,1.0,'pending'))
+        self.assertEqual(row()["checkpoint_soft_parts"],1)
+        with closing(sqlite3.connect(self.cp.pool.db_path)) as db, db:db.execute("UPDATE pending_slow SET state='final' WHERE owner=? AND generation=?",(owner,gen))
+        self.assertEqual(row()["checkpoint_soft_parts"],0)
+        with closing(sqlite3.connect(self.cp.pool.db_path)) as db, db:
+            db.execute("UPDATE pending_chunks SET group_hash='wrong' WHERE owner=? AND generation=?",(owner,gen))
+        self.assertEqual(row()["coverage_chars"],0)
+        with closing(sqlite3.connect(self.cp.pool.db_path)) as db, db:
+            db.execute("UPDATE pending_chunks SET group_hash=? WHERE owner=? AND generation=?",(self.lib._hash_sentences(self.lines),owner,gen))
+        self.assertEqual(row()["coverage_chars"],share)
+        with closing(sqlite3.connect(self.cp.pool.db_path)) as db, db:db.execute("DELETE FROM pending_parts WHERE owner=? AND generation=?",(owner,gen))
+        self.assertEqual(row()["checkpoint_parts"],0)
+
+    def test_legacy_header_update_and_concurrent_cache_rebuild(self):
+        share,n=self.put(0,0)
+        with self.cc._LOCK:self.cc._CACHE.clear()
+        with patch.object(self.cc,"_match_chunk",wraps=self.cc._match_chunk) as match:
+            with ThreadPoolExecutor(max_workers=3) as workers:
+                results=list(workers.map(lambda _:self.status()["chapters"][0]["coverage_chars"],range(3)))
+            self.assertEqual(results,[share]*3)
+            self.assertEqual(match.call_count,1) # only one cold match
+            # Legacy header may be replaced without changing SQLite row counts.
+            part=self.cc.partials.part_path(self.scope,0,0);part.parent.mkdir(parents=True,exist_ok=True)
+            part.write_text(json.dumps({'params':{}})+'\n',encoding='utf8')
+            self.status();self.assertEqual(match.call_count,2)
+            self.assertTrue(match.call_args.kwargs['legacy_override'])
+            part.write_text(json.dumps({'params':{'embedded_char_v2':True}})+'\n',encoding='utf8')
+            self.assertEqual(self.status()["chapters"][0]["coverage_chars"],share)
+            self.assertEqual(match.call_count,3)
+            self.assertFalse(match.call_args.kwargs['legacy_override'])
+            # Empty cache represents a restart, results remain externally exact.
+            with self.cc._LOCK:self.cc._CACHE.clear()
+            self.assertEqual(self.status()["chapters"][0]["coverage_chars"],share)
+            self.assertEqual(match.call_count,4)
+
+    def test_active_inactive_and_mutated_publication_ranges_are_exact(self):
+        share,n=self.put(1,0)
+        meta=self.lib._read_book("bookcover");published={}
+        def count():return self.cc.pending_counts(meta,self.entry,None,self.scope,self.profile,10,published,self.lib._hash_sentences).get(0,{}).get("checkpoint_chars",0)
+        with patch.object(self.lib,"generation_busy",return_value=True),patch.object(self.cc,"_match_chunk",wraps=self.cc._match_chunk) as match:
+            self.assertEqual(count(),share);self.assertEqual(match.call_count,1)
+            # Same Python map object, overlapping publication changed in place.
+            published[0]=[(1,2)];self.assertEqual(count(),0);self.assertEqual(match.call_count,1)
+            published.clear();self.assertEqual(count(),share);self.assertEqual(match.call_count,1)
+        with patch.object(self.lib,"generation_busy",return_value=False):
+            self.assertEqual(count(),share)
+        with self.cc._LOCK:self.cc._CACHE.clear()
+        with patch.object(self.cc,"_MAX_CACHE_BYTES",1):
+            self.assertEqual(count(),share)
+            self.assertFalse(self.cc._CACHE) # exact response, no unbounded retention
+
+    def test_same_key_new_asset_and_malformed_metadata_tokens(self):
+        share,n=self.put(1,0)
+        self.assertEqual(self.status()["chapters"][0]["coverage_chars"],share)
+        with patch.object(self.cc,"_match_chunk",wraps=self.cc._match_chunk) as match:
+            with closing(sqlite3.connect(self.cp.pool.db_path)) as db,db:
+                old=db.execute("SELECT asset,key FROM pending_parts WHERE sentence=1").fetchone()
+                db.execute("INSERT INTO assets SELECT 'replacement-asset',pack,start,count,raw_hash,decoded_hash,partial_hash FROM assets WHERE id=?",(old[0],))
+                db.execute("UPDATE pending_parts SET asset='replacement-asset' WHERE sentence=1")
+            self.assertEqual(self.status()["chapters"][0]["coverage_chars"],share)
+            self.assertEqual(match.call_count,1)
+            with closing(sqlite3.connect(self.cp.pool.db_path)) as db,db:
+                db.execute("UPDATE pending_parts SET key=? WHERE sentence=1",(sqlite3.Binary(b'opaque'),))
+            self.assertEqual(self.status()["chapters"][0]["coverage_chars"],0)
+            self.assertEqual(match.call_count,2)
+            with closing(sqlite3.connect(self.cp.pool.db_path)) as db,db:
+                db.execute("UPDATE pending_parts SET key=? WHERE sentence=1",(old[1],))
+            self.assertEqual(self.status()["chapters"][0]["coverage_chars"],share)
+            self.assertEqual(match.call_count,3)

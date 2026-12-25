@@ -9,6 +9,9 @@ from functools import wraps
 
 _log = logging.getLogger(__name__)
 _lock = threading.RLock()
+# Serialize task admission/reservation with service-wide flag changes. Unlike the
+# lifecycle lock, this lock is never held across model reclamation or inference.
+_configuration_lock = threading.RLock()
 _active = 0
 _epoch = 0
 _timer = None
@@ -54,10 +57,26 @@ def _expire(epoch):
         _last_release_at = time.time()
 
 @contextmanager
+def configuration_guard():
+    """One short critical section for generation admission and flag edits.
+
+    _active writes also hold this guard. Callers must not take the lifecycle
+    lock or any reader job/batch lock while holding the guard.
+    """
+    with _configuration_lock:
+        yield _active
+
+
+@contextmanager
 def task():
     global _active, _epoch, _timer, _deadline
     with _lock:
-        _active += 1
+        with configuration_guard():
+            _active += 1
+            # Any newly admitted work cancels a completed-batch countdown;
+            # nested work belonging to an armed running batch is unaffected.
+            from ..services import batch_shutdown
+            batch_shutdown.plan.new_work()
         _epoch += 1
         if _timer is not None:
             _timer.cancel()
@@ -67,7 +86,8 @@ def task():
         yield
     finally:
         with _lock:
-            _active -= 1
+            with configuration_guard():
+                _active -= 1
             if not _active and _callbacks and enabled():
                 delay = _delay()
                 _deadline = time.monotonic() + delay

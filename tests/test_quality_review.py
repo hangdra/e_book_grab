@@ -68,6 +68,44 @@ class ManualQualityTests(QualityIssueTests):
         self.assertTrue(capture.items==0)
         return ledger,record,chain,key,reuse,data
 
+    def test_verified_qc_part_display_and_preview_scope(self):
+        # Separate narration/dialogue parts, only the first is durably ready.
+        raw="\u5979\u4f4e\u5934\u8bf4\u9053\uff0c\u201c\u4eca\u5929\u4f60\u8981\u53bb\u54ea\u91cc\uff1f\u201d"
+        book="qualitymultipart";variant=self.variant
+        self.lib.register(book,"Multi part",[dict(index=0,title="Chapter",sentences=[raw])],total=1)
+        voices=self.lib._empty_voices();voices["voices"][variant]=self.lib._variant_meta("testvoice","Test",1.,"mock",3);voices["default"]=variant
+        self.lib._save_voices(book,voices)
+        config="0123456789abcdef";gh=self.lib._hash_sentences([raw]);scope=self.lib._variant_dir(book,variant)/"partial"
+        cp=self.pc.pending_chunk(scope,0,0,gh,config,24000,"wav",0)
+        text=self.synth._prepared_sentences([raw])[0][1]
+        unit=self.synth._unit_from_marked_sentence(text,split_markup=False,split_dialogue=True)
+        self.assertEqual(len(unit.parts),2);part=unit.parts[0]
+        base,spoken=self.synth.streaming_part_hashes(config,raw,part,0)
+        key=self.synth.streaming_variant_key(base,0);reuse=self.synth.streaming_reuse_key(spoken,0)
+        data=self.tone(1.6);cp.put((0,0),key,reuse,0,data,seed=43,soft=dict(rate=.44,budget=2))
+        page=self.client.get("/api/v1/reader/batch/quality-issues",params={"kind":"slow_pending","book_id":book}).json()
+        row=page["items"][0]
+        self.assertEqual(row["raw_text"],raw)
+        self.assertEqual((row["part_text"],row["part_index"],row["part_count"],row["preview_scope"],row["part_text_verified"]),(part.text,0,2,"part",True))
+        audio=self.client.get(row["audio_url"]);self.assertEqual(audio.status_code,200)
+        import wave
+        with wave.open(io.BytesIO(audio.content)) as w:self.assertEqual(w.getnframes(),len(data))
+        self.assertNotIn((0,1),cp.get_all())
+        old=self.row("terminal");self.assertEqual(old["preview_scope"],"unknown");self.assertFalse(old["part_text_verified"])
+        self.assertIsNone(old["part_text"]);self.assertIsNone(old["part_count"])
+        # The real one-part and hard-ledger plans also report precise scope.
+        one=next(r for r in self.client.get("/api/v1/reader/batch/quality-issues",params={"kind":"slow_pending","book_id":self.book}).json()["items"])
+        self.assertEqual((one["preview_scope"],one["part_count"],one["part_text"]),("sentence",1,self.softtext))
+        ledger,record,chain,_,_,_=self.hard();hard=self.row("hard_pending")
+        self.assertTrue(hard["part_text_verified"]);self.assertEqual(hard["preview_scope"],"sentence")
+        final=self.terminal_row(self.lines[0],0,str(self.log));final["detail"]={**record,"approval_identity":ledger};final["diagnostic_chain"]=chain
+        final_id=self.fs.record(self.lib._failure_file(),final)
+        terminal=self.row("terminal",final_id)
+        self.assertTrue(terminal["part_text_verified"]);self.assertEqual(terminal["preview_scope"],"sentence")
+        self.approve(one)
+        history=self.client.get("/api/v1/reader/batch/quality-issues",params={"kind":"manual_approved","status":"all","book_id":self.book}).json()["items"][0]
+        self.assertTrue(history["part_text_verified"]);self.assertEqual(history["preview_scope"],"sentence")
+
     def test_soft_stop_guard_atomic_approval_and_idempotent(self):
         row=self.row("slow_pending")
         self.assertTrue(row["approve_available"])
@@ -87,7 +125,9 @@ class ManualQualityTests(QualityIssueTests):
         self.assertEqual(persisted["asset_id"],self.soft["asset_id"])
         self.assertTrue(self.approve(row)["already_approved"]);self.assertEqual(self.count_audits(),1)
         self.assertFalse(self.client.get("/api/v1/reader/batch/quality-issues?kind=slow_pending").json()["items"])
-        with self.assertRaises(ValueError):self.cp.pool.advance_slow([dict(checkpoint=self.cp.info,ident=(1,0),meta=self.soft)],43)
+        after,improved=self.cp.pool.advance_slow([dict(checkpoint=self.cp.info,ident=(1,0),meta=self.soft)],43)
+        self.assertFalse(improved);self.assertEqual(after[0]["asset_id"],self.soft["asset_id"])
+        self.assertEqual(after[0]["soft_attempts"],0)
         with closing(sqlite3.connect(self.cp.pool.db_path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM keys WHERE key IN (?,?)",(self.softkey,self.softreuse)).fetchone()[0],0)
 
@@ -234,11 +274,341 @@ class ManualQualityTests(QualityIssueTests):
         self.assertEqual(reference["raw_text"],self.lines[2]);self.assertFalse(reference["exact_config"])
         self.assertEqual(self.client.get(reference["audio_url"]).status_code,200)
 
+    def test_active_hard_and_soft_approval_during_real_tail_gpu_call(self):
+        import threading
+        from types import SimpleNamespace
+        from dataclasses import replace
+        from novel_tts.assets.model import VoiceAsset
+        from novel_tts.services import review_coord
+        self.cp.release();self.hard_store.remove(self.hard_key)
+        calls=[];completed=[];units=[];gate=threading.Event();entered=threading.Event();tail=[False];errors=[]
+        self.addCleanup(gate.set)
+        voice=VoiceAsset("testvoice","Test","preset",engine_hint="mock")
+        def generate(jobs,**kw):
+            calls.extend((t,kw["sampling"].seed) for t,_ in jobs)
+            if tail[0]:
+                entered.set()
+                if not gate.wait(5):raise RuntimeError("test gate timeout")
+            return [self.tone(.4 if "First" in t else (.44 if "Slow" in t else .25)*self.quality.spoken_units(t)) for t,_ in jobs]
+        engine=SimpleNamespace(name="mock",version="active",synthesize_batch=generate)
+        checker=self.quality.check_audio
+        def qc(w,sr,t):return checker(w,sr,t,check_edges=False,check_repetition=False)
+        def slow(w,t,sr):return .44 if "Slow" in t else None
+        opts=dict(groups=[self.lines[:3]],voice=voice,partial_dir=self.scope,group_keys=[(0,0)],
+            checkpoint_factory=lambda *args:self.pc.pending_chunk(*args,fmt="wav",bitrate=0),
+            sampling={"seed":42},auto_markup=False,on_group=lambda i,r:completed.append(r),on_units=lambda rows:units.extend(rows),
+            on_failed_group=lambda i,d:self.fail("approval must prevent terminal"))
+        with (patch.object(self.synth,"_engine_for",return_value=engine),
+              patch.object(self.synth.quality,"check_audio",side_effect=qc),
+              patch.object(self.synth,"_slow_rate",side_effect=slow),
+              patch.object(self.synth,"settings",replace(self.synth.settings,batch_size=32)),
+              patch.dict("os.environ",NOVEL_TTS_SENTENCE_VARIANTS="1")):
+            first=self.fs.RetryFailures(self.lib._failure_file())
+            self.synth.synthesize_groups_streaming(**opts,retry_failures=first,retry_phase="first_pass")
+            first.close_audio_capture()
+            self.assertEqual(len(calls),3);self.assertFalse(completed)
+            hard_key=next(iter(first.rows));hard=self.row("hard_pending",self.q._hard_id(hard_key));soft=self.row("slow_pending")
+            self.assertTrue(self.lib.try_acquire_generation_slot())
+            review_coord.set_active(first)
+            tail[0]=True
+            def job():
+                try:self.synth.synthesize_groups_streaming(**opts,retry_failures=first,retry_phase="retry")
+                except BaseException as exc:errors.append(exc)
+            thread=threading.Thread(target=job);thread.start()
+            try:
+                self.assertTrue(entered.wait(4))
+                self.assertTrue(self.row("hard_pending",hard["id"])["approve_available"])
+                self.assertTrue(self.row("slow_pending",soft["id"])["approve_available"])
+                self.approve(hard);self.approve(soft)
+                history=self.client.get("/api/v1/reader/batch/quality-issues?status=active_review&kind=manual_approved").json()
+                self.assertEqual(history["total"],2)
+                for r in history["items"]:
+                    self.assertEqual(r["status"],"manual_approved");self.assertFalse(r["approve_available"])
+                    self.assertTrue(r["regenerate_available"]);self.assertEqual(self.client.get(r["audio_url"]).status_code,200)
+            finally:
+                gate.set();thread.join(10);review_coord.clear_active(first);self.lib.release_generation_slot()
+            self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
+            self.assertEqual(len(calls),4);self.assertEqual(len(completed),1)
+            self.assertEqual(len(units),3);self.assertFalse(first.rows);self.assertFalse(first.soft_pending_ids)
+            self.assertEqual([p.get("reuse_excluded") for p in completed[0].pool_recipe["parts"]],["manual_qc","manual_qc",None])
+
+    def test_inflight_soft_alias_independent_manual_winner(self):
+        import threading
+        from types import SimpleNamespace
+        from dataclasses import replace
+        from novel_tts.assets.model import VoiceAsset
+        from novel_tts.services import review_coord
+        text="Shared soft candidate for both books."
+        scopes=[]
+        for book in ("softaliasone","softaliastwo"):
+            self.lib.register(book,book,[dict(index=0,title="Chapter",sentences=[text])],total=1)
+            voices=self.lib._empty_voices();voices["voices"][self.variant]=self.lib._variant_meta("testvoice","Test",1.,"mock",1);voices["default"]=self.variant
+            self.lib._save_voices(book,voices);scopes.append(self.lib._variant_dir(book,self.variant)/"partial")
+        calls=[];completed=[];gate=threading.Event();entered=threading.Event();tail=[False];errors=[]
+        self.addCleanup(gate.set)
+        voice=VoiceAsset("testvoice","Test","preset",engine_hint="mock")
+        def generate(jobs,**kw):
+            calls.extend((t,kw["sampling"].seed) for t,_ in jobs)
+            if tail[0]:
+                entered.set()
+                if not gate.wait(5):raise RuntimeError("test gate timeout")
+            return [self.tone((.25 if tail[0] else .44)*self.quality.spoken_units(t)) for t,_ in jobs]
+        engine=SimpleNamespace(name="mock",version="soft-race",synthesize_batch=generate)
+        checker=self.quality.check_audio
+        def qc(w,sr,t):return checker(w,sr,t,check_edges=False,check_repetition=False)
+        opts=dict(groups=[[text],[text]],voice=voice,partial_dirs=scopes,group_keys=[(0,0),(0,0)],
+                  checkpoint_factory=lambda *args:self.pc.pending_chunk(*args,fmt="wav",bitrate=0),
+                  sampling={"seed":42},auto_markup=False,on_group=lambda i,r:completed.append((i,r)))
+        with (patch.object(self.synth,"_engine_for",return_value=engine),
+              patch.object(self.synth.quality,"check_audio",side_effect=qc),
+              patch.object(self.synth,"_slow_rate",side_effect=lambda *a:None if tail[0] else .44),
+              patch.object(self.synth,"settings",replace(self.synth.settings,batch_size=32)),
+              patch.dict("os.environ",NOVEL_TTS_SENTENCE_VARIANTS="1")):
+            first=self.fs.RetryFailures(self.lib._failure_file())
+            self.synth.synthesize_groups_streaming(**opts,retry_failures=first,retry_phase="first_pass")
+            self.assertEqual(len(calls),1);self.assertFalse(completed)
+            row=next(x for x in self.client.get("/api/v1/reader/batch/quality-issues?kind=slow_pending").json()["items"] if x["book_id"]=="softaliasone")
+            self.assertTrue(self.lib.try_acquire_generation_slot());review_coord.set_active(first);tail[0]=True
+            def job():
+                try:self.synth.synthesize_groups_streaming(**opts,retry_failures=first,retry_phase="retry")
+                except BaseException as exc:errors.append(exc)
+            th=threading.Thread(target=job);th.start()
+            try:
+                self.assertTrue(entered.wait(4));self.approve(row)
+            finally:
+                gate.set();th.join(10);review_coord.clear_active(first);self.lib.release_generation_slot()
+            self.assertFalse(th.is_alive());self.assertEqual(errors,[])
+            self.assertEqual(len(calls),2);self.assertEqual(len(completed),2)
+            result=dict(completed)
+            a=result[0].pool_recipe["parts"][0];b=result[1].pool_recipe["parts"][0]
+            self.assertEqual(a.get("reuse_excluded"),"manual_qc");self.assertNotEqual(a["asset_id"],b["asset_id"])
+            self.assertEqual(first.soft_attempted,1)
+            self.assertEqual(first.soft_finalized,1)
+
+
+    def test_regenerate_queue_failed_then_success_crash_replay_replaces_only_selected(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from novel_tts.assets import store
+        from novel_tts.assets.model import VoiceAsset
+        from novel_tts.platform import audio
+        from novel_tts.services import review_coord,quality_regen
+        self.cp.release();self.hard_store.remove(self.hard_key)
+        voice=VoiceAsset("testvoice","Test","preset",engine_hint="mock");store.save(voice);voice=store.load(voice.voice_id)
+        calls=[];completed=[];stage=["initial"]
+        def generate(jobs,**kw):
+            calls.extend((t,kw["sampling"].seed) for t,_ in jobs)
+            return [self.tone(.15 if stage[0]=="bad" else (.44 if stage[0]=="initial" and "Slow" in t else .25)*self.quality.spoken_units(t))
+                    *(.6 if stage[0]=="good" else 1) for t,_ in jobs]
+        engine=SimpleNamespace(name="mock",version="regen-test",synthesize_batch=generate)
+        checker=self.quality.check_audio
+        def qc(w,sr,t,*args,**kw):return checker(w,sr,t,check_edges=False,check_repetition=False)
+        opts=dict(groups=[self.lines[:3]],voice=voice,partial_dir=self.scope,group_keys=[(0,0)],
+             checkpoint_factory=lambda *args:self.pc.pending_chunk(*args,fmt="wav",bitrate=0),
+             sampling={"seed":42},auto_markup=False,on_group=lambda i,r:completed.append(r))
+        with (patch.object(self.synth,"_engine_for",return_value=engine),
+              patch.object(self.synth.quality,"check_audio",side_effect=qc),
+              patch.object(self.synth,"_slow_rate",side_effect=lambda w,t,sr:.44 if stage[0]=="initial" and "Slow" in t else None),
+              patch.object(self.synth,"settings",replace(self.synth.settings,batch_size=32)),
+              patch.object(self.lib,"_load_job_file",return_value=dict(voice_id=voice.voice_id,sampling={"seed":42},auto_markup=False,engine="mock")),
+              patch.dict("os.environ",NOVEL_TTS_SENTENCE_VARIANTS="1")):
+            ledger=self.fs.RetryFailures(self.lib._failure_file())
+            self.synth.synthesize_groups_streaming(**opts,retry_failures=ledger,retry_phase="first_pass")
+            self.approve(self.row("slow_pending"))
+            # Current selected manual candidate is durable; next scan should
+            # publish entire group using original asset and unchanged others.
+            calls.clear()
+            self.synth.synthesize_groups_streaming(**opts,retry_failures=self.fs.RetryFailures(self.lib._failure_file()),retry_phase="first_pass")
+            self.assertFalse(calls);self.assertEqual(len(completed),1)
+            profile=next(p for p in audio.reader_profiles() if p["format"]=="wav")
+            result=completed[0]
+            old=self.lib._save_chunk(self.book,self.variant,self.meta,0,0,0,self.lines[:3],result,voice,1.,3,profile)
+            pool=self.pc.get_pool();old_parts=[p["asset_id"] for p in old["pool"]["parts"]]
+            history=lambda:self.client.get("/api/v1/reader/batch/quality-issues?status=manual_approved").json()["items"][0]
+            self.assertTrue(self.lib.try_acquire_generation_slot());review_coord.set_active(ledger)
+            def enqueue():
+                row=history()
+                res=self.client.post("/api/v1/reader/batch/quality-issues/regenerate",json={"items":[dict(id=row["id"],token=row["regenerate_token"])]})
+                self.assertEqual(res.status_code,200,res.text);self.assertEqual(history()["regenerate_status"],"queued")
+                self.assertFalse(history()["regenerate_available"])
+                return row
+            try:
+                original=enqueue()
+                self.assertFalse(calls)
+                dup=self.client.post("/api/v1/reader/batch/quality-issues/regenerate",json={"items":[dict(id=original["id"],token=original["regenerate_token"])]})
+                self.assertEqual(dup.status_code,200,dup.text);self.assertEqual(dup.json()["queued_count"],0)
+                stage[0]="bad"
+                quality_regen.run_pending(self.lib)
+                self.assertEqual(history()["regenerate_status"],"failed")
+                self.assertTrue(calls);self.assertTrue(all("Slow" in text for text,seed in calls))
+                current=self.pc.read_manifest(self.lib.chunk_manifest_path(self.book,self.variant,0,0))
+                self.assertEqual(current["pool_generation"],old["pool_generation"])
+                self.assertEqual([p["asset_id"] for p in current["pool"]["parts"]],old_parts)
+                enqueue();stage[0]="good";calls.clear()
+                with patch.object(self.lib,"_write_summary",side_effect=OSError("injected publication crash")):
+                    quality_regen.run_pending(self.lib)
+                self.assertEqual(len(calls),1);self.assertEqual(history()["regenerate_status"],"running")
+                now=self.pc.read_manifest(self.lib.chunk_manifest_path(self.book,self.variant,0,0))
+                self.assertNotEqual(now["pool_generation"],old["pool_generation"])
+                new_parts=[p["asset_id"] for p in now["pool"]["parts"]]
+                self.assertEqual(new_parts[0],old_parts[0]);self.assertEqual(new_parts[2],old_parts[2]);self.assertNotEqual(new_parts[1],old_parts[1])
+                self.assertTrue(pool.has_owner(old["pool_owner"],old["pool_generation"]))
+                calls.clear()
+                quality_regen.run_pending(self.lib)
+                self.assertFalse(calls);self.assertEqual(history()["regenerate_status"],"succeeded")
+                self.assertFalse(pool.has_owner(old["pool_owner"],old["pool_generation"]))
+                self.assertTrue(pool.has_owner(now["pool_owner"],now["pool_generation"]))
+                self.assertEqual(self.client.get(history()["audio_url"]).status_code,200)
+                self.assertEqual(self.client.get("/api/v1/reader/batch/quality-issues/"+history()["id"]+"/reference").status_code,200)
+                self.assertEqual(len(self.lib._valid_chunks(self.meta["chapters"]["0"],self.lib._read_summary(self.book,self.variant,0))),1)
+                with closing(sqlite3.connect(pool.db_path)) as db:
+                    self.assertEqual(db.execute("SELECT asset FROM quality_approvals").fetchone()[0],new_parts[1])
+                    self.assertFalse(db.execute("SELECT 1 FROM keys WHERE asset=?",(new_parts[1],)).fetchone())
+            finally:
+                review_coord.clear_active(ledger);self.lib.release_generation_slot()
+
+
+    def test_real_batch_approves_and_regenerates_only_at_task_tail(self):
+        import threading
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from novel_tts.assets import store
+        from novel_tts.assets.model import VoiceAsset
+        from novel_tts.platform import audio
+        self.cp.release();self.hard_store.remove(self.hard_key)
+        voice=VoiceAsset("testvoice","Test","preset",engine_hint="mock");store.save(voice);voice=store.load(voice.voice_id)
+        gate=threading.Event();entered=threading.Event();self.addCleanup(gate.set)
+        calls=[];stage=["normal"];errors=[]
+        def generate(jobs,**kw):
+            calls.extend((stage[0],t,kw["sampling"].seed) for t,_ in jobs)
+            if stage[0]=="normal" and any("Other" in t for t,_ in jobs):
+                entered.set()
+                if not gate.wait(6):raise RuntimeError("test gate timeout")
+            return [self.tone((.44 if stage[0]=="normal" and "Slow" in t else .25)*self.quality.spoken_units(t))
+                     *(.6 if stage[0]=="regen" else 1) for t,_ in jobs]
+        engine=SimpleNamespace(name="mock",version="batch-tail",synthesize_batch=generate)
+        checker=self.quality.check_audio
+        def qc(w,sr,t,*args,**kw):return checker(w,sr,t,check_edges=False,check_repetition=False)
+        profile=next(p for p in audio.reader_profiles() if p["format"]=="wav")
+        from novel_tts.services import quality_regen
+        original_run=quality_regen.run_pending
+        def regen(*args,**kw):
+            stage[0]="regen";return original_run(*args,**kw)
+        with (patch.object(self.synth,"_engine_for",return_value=engine),
+              patch.object(self.synth.quality,"check_audio",side_effect=qc),
+              patch.object(self.synth,"_slow_rate",side_effect=lambda w,t,sr:.44 if stage[0]=="normal" and "Slow" in t else None),
+              patch.object(self.synth,"settings",replace(self.synth.settings,batch_size=32)),
+              patch.object(self.lib,"_reader_window_chars",return_value=1),
+              patch.object(self.lib.estimate_service,"ensure_calibration",return_value=None),
+              patch.object(self.lib.estimate_service,"record_manifest",return_value=None),
+              patch.object(self.lib,"_JOBS",{}),
+              patch.object(quality_regen,"run_pending",side_effect=regen),
+              patch.dict("os.environ",NOVEL_TTS_SENTENCE_VARIANTS="1")):
+            self.assertTrue(self.lib.try_acquire_generation_slot())
+            job,ctx=self.lib._prepare_book_job(self.book,[0,1],voice,1.,False,"mock",profile)
+            job["sampling"]={"seed":42};job["auto_markup"]=False
+            self.lib._save_job(self.book,self.variant,job)
+            batch=dict(id="active-tdd-batch",status="running",items=[dict(book_id=self.book,status="pending")])
+            stop=threading.Event()
+            def work():
+                try:self.lib._run_batch(batch,stop,[ctx],voice,1.,"mock",profile)
+                except BaseException as e:errors.append(e)
+            th=threading.Thread(target=work);th.start()
+            try:
+                self.assertTrue(entered.wait(8),(batch,calls))
+                row=self.row("slow_pending");self.assertTrue(row["approve_available"]);self.approve(row)
+                history=self.client.get("/api/v1/reader/batch/quality-issues?status=manual_approved").json()["items"][0]
+                self.assertTrue(history["regenerate_available"])
+                res=self.client.post("/api/v1/reader/batch/quality-issues/regenerate",
+                    json={"items":[dict(id=history["id"],token=history["regenerate_token"])]})
+                self.assertEqual(res.status_code,200,res.text)
+                self.assertTrue(all(label=="normal" for label,_,_ in calls))
+                self.assertEqual(self.client.get("/api/v1/reader/batch/quality-issues?status=manual_approved").json()["items"][0]["regenerate_status"],"queued")
+            finally:
+                gate.set();th.join(12)
+                if th.is_alive():stop.set();th.join(5)
+            self.assertFalse(th.is_alive());self.assertEqual(errors,[])
+            self.assertEqual(batch["status"],"done",batch)
+            self.assertEqual(len([x for x in calls if x[0]=="normal"]),4,calls)
+            self.assertEqual(len([x for x in calls if x[0]=="regen"]),1,calls)
+            self.assertIn("Slow",calls[-1][1])
+            self.assertEqual(job["task_sentences_done"],4)
+            history=self.client.get("/api/v1/reader/batch/quality-issues?status=manual_approved").json()["items"][0]
+            self.assertEqual(history["regenerate_status"],"succeeded",history)
+            self.assertEqual(batch["retry_soft_pending"],0)
+
+
+    def test_old_soft_token_rejected_if_candidate_changes_during_read(self):
+        row=self.row("slow_pending");pool=self.cp.pool
+        old=pool.checkpoint_get
+        changed=[]
+        def race(*args,**kwargs):
+            if not changed:
+                changed.append(True)
+                pool.advance_slow([dict(checkpoint=self.cp.info,ident=(1,0),meta=self.soft)],43,
+                    pcm=self.tone(.42*self.quality.spoken_units(self.softtext)),rate=.42)
+            return old(*args,**kwargs)
+        # advance_slow itself prepares via checkpoint_get; sentinel set first.
+        with patch.object(pool,"checkpoint_get",side_effect=race):
+            self.approve(row,409)
+        self.assertEqual(self.count_audits(),0)
+        current=self.row("slow_pending")
+        self.assertNotEqual(current["approve_token"],row["approve_token"])
+        self.approve(current)
+        self.assertEqual(self.cp.get_any((1,0))["seed"],43)
+
+    def test_queued_pending_regeneration_stops_and_resumes_new_seed(self):
+        import threading
+        from types import SimpleNamespace
+        from novel_tts.services import review_coord,quality_regen
+        from novel_tts.assets.model import VoiceAsset
+        self.approve(self.row("slow_pending"));old=self.cp.get_any((1,0))["asset_id"]
+        history=lambda:self.client.get("/api/v1/reader/batch/quality-issues?status=manual_approved").json()["items"][0]
+        self.assertTrue(self.lib.try_acquire_generation_slot())
+        ledger=self.fs.RetryFailures(self.lib._failure_file());review_coord.set_active(ledger)
+        stop=threading.Event();calls=[];pause=[True]
+        def generate(jobs,**kw):
+            calls.extend((t,kw["sampling"].seed) for t,_ in jobs)
+            if pause[0]:
+                stop.set()
+                return [self.tone(.15) for _ in jobs]
+            return [self.tone(.25*self.quality.spoken_units(t))*.6 for t,_ in jobs]
+        engine=SimpleNamespace(name="mock",synthesize_batch=generate)
+        checker=self.quality.check_audio
+        def qc(w,sr,t,*a,**kw):return checker(w,sr,t,check_edges=False,check_repetition=False)
+        voice=VoiceAsset("testvoice","Test","preset",engine_hint="mock")
+        with (patch.object(quality_regen,"_load_model",return_value=(engine,voice,1.,24000,self.synth.SamplingParams.coerce({"seed":42}))),
+              patch.object(self.synth.quality,"check_audio",side_effect=qc),
+              patch.object(self.synth,"_slow_rate",return_value=None)):
+            try:
+                row=history()
+                response=self.client.post("/api/v1/reader/batch/quality-issues/regenerate",
+                                         json={"items":[dict(id=row["id"],token=row["regenerate_token"])]})
+                self.assertEqual(response.status_code,200,response.text)
+                stop.set();quality_regen.run_pending(self.lib,stop.is_set)
+                self.assertEqual(calls,[]);self.assertEqual(history()["regenerate_status"],"queued")
+                stop.clear();quality_regen.run_pending(self.lib,stop.is_set)
+                self.assertTrue(stop.is_set());self.assertEqual(history()["regenerate_status"],"queued")
+                self.assertEqual(self.cp.get_any((1,0))["asset_id"],old)
+                pause[0]=False;stop.clear();quality_regen.run_pending(self.lib,stop.is_set)
+                self.assertEqual([seed for _,seed in calls],[43,44])
+                self.assertEqual(history()["regenerate_status"],"succeeded")
+                self.assertNotEqual(self.cp.get_any((1,0))["asset_id"],old)
+                self.assertEqual(self.cp.get_any((2,0))["asset_id"],self.good["asset_id"])
+                self.assertFalse(self.lib.chunk_manifest_path(self.book,self.variant,0,0).is_file())
+            finally:
+                review_coord.clear_active(ledger);self.lib.release_generation_slot()
+
+
 
 def load_tests(loader,tests,pattern):
     return unittest.TestSuite(ManualQualityTests(name) for name in (
         "test_soft_stop_guard_atomic_approval_and_idempotent","test_soft_alias_does_not_affect_other_book",
         "test_hard_exact_pcm_private_and_replay_after_retire_failure","test_hard_no_eos_old_diagnostic_and_silence_denied",
         "test_terminal_with_provenance_and_legacy_denial","test_reference_existing_exact_and_no_write_without_click",
-        "test_actual_stream_stop_approve_resume_publish_and_published_reference"))
+        "test_actual_stream_stop_approve_resume_publish_and_published_reference",
+         "test_active_hard_and_soft_approval_during_real_tail_gpu_call","test_inflight_soft_alias_independent_manual_winner",
+         "test_regenerate_queue_failed_then_success_crash_replay_replaces_only_selected",
+         "test_real_batch_approves_and_regenerates_only_at_task_tail","test_old_soft_token_rejected_if_candidate_changes_during_read",
+        "test_queued_pending_regeneration_stops_and_resumes_new_seed"))
 

@@ -135,6 +135,14 @@ class AssetPool:
                   asset TEXT NOT NULL, approved_at TEXT NOT NULL, detail TEXT NOT NULL,
                   PRIMARY KEY(issue_id,token));
                 CREATE INDEX IF NOT EXISTS quality_approval_occurrence ON quality_approvals(owner,generation,sentence,part,asset);
+                CREATE INDEX IF NOT EXISTS quality_approval_token ON quality_approvals(token);
+                CREATE TABLE IF NOT EXISTS quality_regenerations(
+                  token TEXT PRIMARY KEY, nonce TEXT NOT NULL, state TEXT NOT NULL, expected_asset TEXT NOT NULL,
+                  requested_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT,
+                  result_asset TEXT, seed INTEGER, plan TEXT,
+                  CHECK(state IN ('queued','running','prepared','succeeded','failed')));
+                CREATE INDEX IF NOT EXISTS quality_regeneration_state ON quality_regenerations(state,requested_at);
+
                 CREATE TABLE IF NOT EXISTS pending_slow_quality (
                   owner TEXT NOT NULL,generation TEXT NOT NULL,sentence INTEGER NOT NULL,part INTEGER NOT NULL,
                   assessment TEXT NOT NULL,
@@ -310,6 +318,7 @@ class AssetPool:
         meta=dict(asset_id=row["asset"],count=row["count"],raw_peak=row["raw_peak"],
                   seed=row["seed"],key=row["key"],reuse_key=row["reuse_key"],
                   variant_slot=row["slot"],sentence=row["sentence"],part=row["part"])
+        if "manual_approved" in row.keys() and row["manual_approved"]:meta["manual_approved"]=True
         if "slow_state" in row.keys() and row["slow_state"] is not None:
             meta.update(soft_pending=row["slow_state"]=="pending",soft_base_seed=row["slow_base_seed"],
                         soft_budget=int(row["slow_budget"]),soft_attempts=int(row["slow_attempts"]),
@@ -320,7 +329,9 @@ class AssetPool:
 
     _PENDING_META_SQL="""SELECT p.*,s.state AS slow_state,s.base_seed AS slow_base_seed,
             s.budget AS slow_budget,s.attempts AS slow_attempts,s.best_rate AS slow_best_rate,
-            s.reuse_excluded AS slow_reuse_excluded,z.assessment AS slow_assessment
+            s.reuse_excluded AS slow_reuse_excluded,z.assessment AS slow_assessment,
+            EXISTS(SELECT 1 FROM quality_approvals q WHERE q.owner=p.owner AND q.generation=p.generation
+                AND q.sentence=p.sentence AND q.part=p.part AND q.asset=p.asset) AS manual_approved
         FROM pending_parts p LEFT JOIN pending_slow s
         ON p.owner=s.owner AND p.generation=s.generation AND p.sentence=s.sentence AND p.part=s.part
         LEFT JOIN pending_slow_quality z ON p.owner=z.owner AND p.generation=z.generation AND p.sentence=z.sentence AND p.part=z.part"""
@@ -766,21 +777,38 @@ class AssetPool:
                 replace_existing=True)
             self._encode_checkpoint_single(prepared)
         with self._tx() as db:
-            current=[self._soft_check(db,row) for row in requests]
+            current=[];active=[]
+            for idx,req in enumerate(requests):
+                cp=req["checkpoint"];ident=req["ident"];expected=req["meta"]
+                args=(cp["owner"],cp["generation"],*ident)
+                now=self._checkpoint_metadata(db.execute(self._PENDING_META_SQL+
+                    " WHERE p.owner=? AND p.generation=? AND p.sentence=? AND p.part=?",args).fetchone())
+                if now and now.get("manual_approved") and not now.get("soft_pending"):
+                    # An explicit user accepted this exact original asset
+                    # during GPU emission. Return its durable winner unchanged;
+                    # no automatic attempt or keys for this occurrence.
+                    if (now["asset_id"]!=expected["asset_id"] or
+                        not self._same_pending(now,expected["key"],expected["reuse_key"],expected["variant_slot"])):
+                        raise ValueError("manual acceptance identity mismatch")
+                    current.append(now)
+                    continue
+                current.append(self._soft_check(db,req));active.append(idx)
             first_cp=requests[0]["checkpoint"]
-            if any(any(r["checkpoint"][k]!=first_cp[k] for k in ("config_key","rate","format","bitrate"))
-                   or any(m[k]!=current[0][k] for k in ("asset_id","reuse_key","variant_slot","soft_base_seed",
-                                                       "soft_attempts","soft_budget","soft_best_rate"))
-                   for r,m in zip(requests,current)):
-                raise ValueError("incompatible slow selection alias")
-            base=current[0]["soft_base_seed"]
-            next_seed=None if base is None else (int(base)+current[0]["soft_attempts"]+1)%(2**32)
-            if attempt_seed!=next_seed:
-                raise ValueError("slow retry seed/budget mismatch")
-            if prepared is not None:
-                self._insert_checkpoint_asset(db,prepared)
+            if active:
+                lead=current[active[0]]
+                if any(any(requests[k]["checkpoint"][f]!=first_cp[f] for f in ("config_key","rate","format","bitrate"))
+                       or any(current[k][f]!=lead[f] for f in ("asset_id","reuse_key","variant_slot","soft_base_seed",
+                                                           "soft_attempts","soft_budget","soft_best_rate")) for k in active):
+                    raise ValueError("incompatible slow selection alias")
+                base=lead["soft_base_seed"]
+                next_seed=None if base is None else (int(base)+lead["soft_attempts"]+1)%(2**32)
+                if attempt_seed!=next_seed:raise ValueError("slow retry seed/budget mismatch")
+                if prepared is not None:self._insert_checkpoint_asset(db,prepared)
+            else:improve=False
             results=[]
             for req,meta in zip(requests,current):
+                if meta.get("manual_approved"):
+                    results.append(meta);continue
                 cp=req["checkpoint"];sentence,part=req["ident"]
                 args=(cp["owner"],cp["generation"],sentence,part)
                 attempts=meta["soft_attempts"]+1
@@ -891,6 +919,64 @@ class AssetPool:
                 for row in db.execute(query,args):
                     refs[(row["owner"],row["generation"])].append(dict(row))
             return headers,refs
+
+    def checkpoint_coverage_exact_snapshot(self,scope,config_key,rate,fmt,bitrate,known_tokens=None):
+        """Exact *metadata-only* per-generation change detection for chapter progress.
+
+        The older count+soft-count fingerprint misses same-cardinality edits and
+        therefore needed a periodic full Python re-match. Build an unambiguous,
+        ordered content token in SQLite instead. Only changed generations cross
+        into Python row matching; ordinary external SQLite commits (including
+        deletes/replacements) are visible immediately in this single snapshot.
+        No schema change, BLOB read, Python UDF, or long-lived read transaction.
+        The separately used audio_metadata inventory path is unchanged.
+        """
+        known_tokens=known_tokens or {}
+        with closing(self._checkpoint_connection()) as db:
+            db.execute("BEGIN")
+            # The correlated, explicitly ordered inner query is intentional:
+            # works on SQLite versions before aggregate ORDER BY was added.
+            # JSON escapes literal U+001F, so group_concat's separator is never
+            # ambiguous, even for unusual strings, quotes or NULL values. Asset
+            # identity is part of the token (but not coverage's text matching).
+            sql="""SELECT c.owner,c.generation,c.chapter,c.chunk,c.group_hash,
+                       coalesce((SELECT group_concat(row_token,char(31)) FROM (
+                         SELECT json_array(p.sentence,p.part,
+                           CASE WHEN typeof(p.key)='text' THEN p.key ELSE NULL END,
+                           CASE WHEN typeof(p.reuse_key)='text' THEN p.reuse_key ELSE NULL END,
+                           p.slot,p.count,CASE WHEN s.state='pending' THEN 1 ELSE 0 END,
+                           typeof(p.asset),CASE WHEN typeof(p.asset)='text' THEN p.asset ELSE hex(p.asset) END
+                         ) AS row_token
+                         FROM pending_parts p JOIN assets a ON p.asset=a.id
+                         JOIN packs pack ON a.pack=pack.id
+                         LEFT JOIN pending_slow s ON p.owner=s.owner AND p.generation=s.generation
+                           AND p.sentence=s.sentence AND p.part=s.part
+                         WHERE p.owner=c.owner AND p.generation=c.generation
+                           AND p.count>0 AND p.count=a.count AND a.start>=0
+                           AND a.start+a.count<=pack.count AND pack.bytes>0
+                           AND pack.rate=c.rate AND pack.format=c.format AND pack.bitrate=c.bitrate
+                         ORDER BY p.sentence,p.part
+                       )), '') AS row_tokens
+                       FROM pending_chunks c WHERE c.scope=? AND c.config_key=? AND c.rate=?
+                         AND c.format=? AND c.bitrate=?
+                       ORDER BY c.chapter,c.chunk,c.owner,c.generation"""
+            headers=[dict(row) for row in db.execute(sql,(scope,config_key,rate,fmt,bitrate))]
+        # Do not retain a read transaction while interpreting the changed rows.
+        changed={}
+        fields=("sentence","part","key","reuse_key","slot","count","soft_pending")
+        for h in headers:
+            ident=h["owner"],h["generation"]
+            encoded=h.pop("row_tokens")
+            signature=(h["chapter"],h["chunk"],h["group_hash"],encoded)
+            h["coverage_token"]=signature
+            if known_tokens.get(ident)==signature:
+                continue
+            # The exact serialized metadata is the change token; never hash
+            # only cardinality or trust in-process revisions for external IO.
+            values=json.loads("["+encoded.replace(chr(31),",")+"]") if encoded else []
+            changed[ident]=[dict(zip(fields,value[:len(fields)]),owner=ident[0],generation=ident[1])
+                            for value in values]
+        return headers,changed
 
     def import_legacy(self, manifest, source_path):
         """Stage the original compressed bitstream unchanged, with exact slice refs.
