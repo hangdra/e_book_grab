@@ -86,6 +86,37 @@
       color:#f7f0e3;padding:10px 16px;border-radius:10px;font-size:13px;
       box-shadow:0 8px 28px rgba(0,0,0,.2);max-width:80vw;z-index:50}
     .toast.error{background:#8f2f25}
+    .corpus-data-dialog{width:min(1120px,calc(100vw - 28px));max-height:calc(100vh - 48px);
+      padding:0;border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--text);
+      box-shadow:0 18px 64px rgba(43,40,32,.28);overflow:auto}
+    .corpus-data-dialog::backdrop{background:rgba(43,40,32,.45)}
+    .data-dlg-head,.data-dlg-foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:14px 18px;
+      background:var(--panel);position:sticky;z-index:2}
+    .data-dlg-head{top:0;border-bottom:1px solid var(--line)}
+    .data-dlg-foot{bottom:0;border-top:1px solid var(--line)}
+    .data-dlg-head h2{margin:0;font-size:19px}
+    .data-dlg-body{padding:15px 18px}
+    .data-help{font-size:13px;color:var(--muted);margin:0 0 10px}
+    .data-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0 8px}
+    .data-table-scroll{max-height:46vh;overflow:auto;border:1px solid var(--line);border-radius:10px;background:#fff}
+    .data-table{border-collapse:collapse;min-width:770px;width:100%;font-size:12px}
+    .data-table th,.data-table td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top;text-align:left}
+    .data-table th{position:sticky;top:0;background:#f8f2e7;white-space:nowrap;z-index:1;font-weight:600}
+    .data-table th.data-num,.data-table td.data-num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+    .data-table tr:last-child td{border-bottom:0}
+    .data-table tr.data-picked{background:#fbf3e5}
+    .data-table tr.data-protected{color:var(--muted)}
+    .data-title{font-weight:600;font-size:13px;overflow-wrap:anywhere}
+    .data-id{font-size:11px;display:block;color:var(--muted);overflow-wrap:anywhere;max-width:330px}
+    .data-meta{display:block;font-size:11px;color:var(--muted);margin-top:2px}
+    .data-status{display:flex;gap:5px;flex-wrap:wrap}
+    .data-error{color:var(--danger);border:1px solid #e1aca4;background:#fff1ef;padding:10px;border-radius:8px;margin:8px 0;white-space:pre-line}
+    .data-preview{border:1px solid #e0c297;background:#fff8e9;border-radius:10px;padding:12px;margin:12px 0}
+    .data-preview h3{margin:0 0 6px;font-size:15px}
+    .data-preview-scroll{max-height:25vh;overflow:auto}
+    .data-preview-list{margin:8px 0;padding-left:21px;font-size:13px;overflow-wrap:anywhere}
+    .data-preview-list li{padding:3px 0}
+    .data-ok{color:var(--ok)} .data-bad{color:var(--danger)}
     @media(max-width:800px){
       .top{flex-direction:column}
       .cols{grid-template-columns:1fr}
@@ -113,6 +144,7 @@
       <label class="check"><input type="checkbox" id="allBooks"> 全选</label>
       <button type="button" class="small danger" id="deleteBooksBtn" disabled>删除所选电子书语料</button>
       <span class="spacer"></span>
+      <button type="button" class="small" id="viewCorpusDataBtn">查看数据</button>
       <button type="button" class="small" id="refreshBtn">刷新</button>
     </div>
     <div class="hint" id="overviewHint">正在读取…</div>
@@ -174,6 +206,47 @@
 </div>
 <div class="toast" id="toast" hidden></div>
 
+<dialog id="corpusDataDialog" class="corpus-data-dialog" aria-labelledby="corpusDataTitle">
+  <div class="data-dlg-head">
+    <h2 id="corpusDataTitle">数据库中的书籍与关联语料</h2>
+    <span class="spacer"></span>
+    <a class="btn" id="corpusDataReturnBatch" href="/tts/batch" hidden>返回批量合成</a>
+    <button type="button" class="small" id="corpusDataShowAll" hidden>查看全部数据</button>
+    <button type="button" class="small" id="corpusDataRefresh">重新读取</button>
+    <button type="button" id="corpusDataClose" aria-label="关闭数据库查看">关闭</button>
+  </div>
+  <div class="data-dlg-body">
+    <p class="data-help">先显示数据库书目，归属与语料数量由后台逐本核查，尚未核查的项目不可选。默认勾选<strong>当前已加载且服务端确认在阅读库、清洗库均无引用的可删除项</strong>；当前版本及归属待核查的记录不可删除；已确认可删除的同正文或独立同源旧分句登记可以手动选择，默认不勾选；当前书及共享语料引用始终保留。“直接引用”是该库实际指向此登记ID；“同正文旧ID”“同源旧分句”“历史关联”不表示直接引用。它们仍可能因数据保护而不可删除，删除资格以右侧服务端核查为准。关联数是书籍的实际语料引用次数，独立资产是去重后音频数量，不同书可能共享。</p>
+    <div class="notice" id="corpusDataTarget" hidden></div>
+    <div class="notice" id="corpusDataNotice" hidden role="status"></div>
+    <div class="data-error" id="corpusDataError" hidden role="alert"></div>
+    <div class="data-toolbar">
+      <label class="check"><input type="checkbox" id="corpusDataAll" disabled>全选已加载的可删除项（每次最多100本）</label>
+      <span class="spacer"></span>
+      <span class="hint" id="corpusDataCount" aria-live="polite">正在读取…</span>
+    </div>
+    <div class="data-table-scroll" tabindex="0" aria-label="数据库书籍列表">
+      <table class="data-table">
+        <thead><tr><th scope="col">选择</th><th scope="col">书籍 / 本书 MD5</th><th scope="col">清洗库 / 阅读库</th>
+          <th scope="col">状态 / 删除资格</th><th scope="col" class="data-num">关联语料</th>
+          <th scope="col" class="data-num">独立资产</th><th scope="col" class="data-num">共享/受保护资产</th></tr></thead>
+        <tbody id="corpusDataRows"><tr><td colspan="7" class="empty">正在读取数据库书目…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="data-toolbar">
+      <span class="hint" id="corpusDataPageInfo"></span><span class="spacer"></span>
+      <button type="button" class="small" id="corpusDataMore" hidden>加载更多</button>
+    </div>
+    <section class="data-preview" id="corpusDataPreview" hidden aria-live="polite"></section>
+    <section class="data-preview" id="corpusDataResult" hidden role="status"></section>
+  </div>
+  <div class="data-dlg-foot">
+    <span class="hint" id="corpusDataSelection">未选择</span><span class="spacer"></span>
+    <button type="button" class="danger" id="corpusDataPrepare" disabled>删除预览</button>
+    <button type="button" class="danger" id="corpusDataConfirm" hidden disabled>确认删除</button>
+  </div>
+</dialog>
+
 <script>
 (function () {
   'use strict';
@@ -187,6 +260,8 @@
     activeBookId: '',
     detail: null,
     detailToken: 0,
+    overviewToken: 0,
+    statQueue: Promise.resolve(),
     selectedVoices: new Set(),
     selectedChapters: new Set(),
     deleting: false,
@@ -251,9 +326,429 @@
     if (!res.ok) {
       let detail = data.detail || data.error || data.message || (res.status + ' ' + res.statusText);
       if (typeof detail !== 'string') detail = JSON.stringify(detail);
-      throw new Error(detail);
+      const error=new Error(detail);error.status=res.status;error.data=data;throw error;
     }
     return data;
+  }
+
+  /* ---------------- 数据库孤立书籍查看/精确确认 ---------------- */
+  const DATA_URL='/api/local-books/corpus-data', DATA_SELECTION_LIMIT=100;
+  const cleanupQuery=new URLSearchParams(location.search);
+  const initialCleanupTarget=cleanupQuery.has('cleanup_book_id')?cleanupQuery.get('cleanup_book_id'):null;
+  const D={
+    rows:[],selected:new Set(),choices:new Map(),page:0,total:null,pageSize:50,
+    loading:false,previewBusy:false,executing:false,preview:null,result:null,
+    activeBlocked:true,unknownOutcome:false,defaultNew:true,epoch:0,request:null,
+    opened:false,verifyEpoch:0,verifyRunning:null,
+    targetId:initialCleanupTarget,fromBatch:cleanupQuery.get('from')==='batch'
+  };
+  const dataOpen=()=>$('#corpusDataDialog').open;
+  const dataBusy=()=>D.loading||D.previewBusy||D.executing;
+  function rowDataSafe(row) {
+    // Frontend never infers an orphan from names/zero counts or missing keys.
+    if(!row || dataNeedsVerification(row) || row._verifyError || row.eligible!==true || typeof row.reader_reference!=='boolean' ||
+        typeof row.cleaning_reference!=='boolean' || typeof row.book_id!=='string' || !/^bk_[a-f0-9]{32}$/.test(row.book_id) ||
+        typeof row.book_md5!=='string' || !/^[a-f0-9]{32}$/i.test(row.book_md5))return false;
+    // A same-content historical registration may be specifically verified
+    // safe to delete without deleting its current sibling. Manual only on
+    // the all-books view; the backend, not a matching name, decides.
+    const relations=[row.cleaning_relation,row.reader_relation];
+    if(relations.includes('direct'))return false;
+    // A same-source/different-geometry registration is a separately
+    // verified old scope, not an orphan. Never extend its eligibility from
+    // zero assets or a relationship label alone.
+    if(row.reference_status==='same_source')return !row.reader_reference&&!row.cleaning_reference&&
+      row.default_selected===false&&relations.includes('same_source')&&
+      relations.every(r=>r==='none'||r==='same_source');
+    return row.reference_status==='same_content' ||
+      (row.reference_status==='orphan' && !row.reader_reference && !row.cleaning_reference &&
+        relations.every(r=>r===undefined||r==='none'));
+  }
+  function rowDataDefault(row){
+    return rowDataSafe(row)&&row.default_selected===true&&row.reference_status==='orphan'&&
+      row.reader_reference===false&&row.cleaning_reference===false;
+  }
+  function dataNeedsVerification(row){
+    return row?.verification_pending===true||row?.counts_pending===true;
+  }
+  function applyDataChoice(row){
+    const id=row.book_id,identity=dataIdentity(row),old=D.choices.get(id),same=old?.identity===identity;
+    const allowDefault=same?old.auto===true:!old&&D.defaultNew;
+    // Directory metadata is not deletion proof. Retain the user's intent
+    // across a refresh, but never select until verified and identity agrees.
+    if(dataNeedsVerification(row)||row._verifyError){
+      D.selected.delete(id);
+      if(!same)D.choices.set(id,{identity,checked:null,auto:allowDefault});
+      return;
+    }
+    const wants=same&&typeof old.checked==='boolean'?old.checked:
+      allowDefault&&(D.targetId!==null?id===D.targetId&&row.reference_status!=='same_source':rowDataDefault(row));
+    const picked=rowDataSafe(row)&&wants&&(D.selected.has(id)||D.selected.size<DATA_SELECTION_LIMIT);
+    if(picked)D.selected.add(id);else D.selected.delete(id);
+    D.choices.set(id,{identity,checked:!!picked});
+  }
+  function dataNumber(v){
+    return Number.isSafeInteger(v)&&v>=0?fmtInt(v):'—';
+  }
+  function dataCount(v){return Number.isSafeInteger(v)&&v>=0?v:null;}
+  function dataSum(rows,key){
+    const values=rows.map(r=>dataCount(r[key]));
+    return values.some(v=>v===null)?null:values.reduce((a,b)=>a+b,0);
+  }
+  function dataIdentity(row){return JSON.stringify([row.book_id,row.book_md5,row.work_id??null]);}
+  function dataStatus(row){
+    if(row._verifyError&&row.verification_pending===true)return '核查失败';
+    if(row.verification_pending===true)return '待核查 · 后台加载';
+    if(row.reference_status==='same_source')return rowDataSafe(row)?'同源旧分句登记 · 可手动清理':'同源旧分句登记 · 暂不可删';
+    return {current:'当前书目',same_content:'同正文旧登记',historical:'历史版本',
+      orphan:'未引用 · 孤立记录',verifying:'待核查 · 后台加载',unknown:'待核查'}[row.reference_status]||'待核查';
+  }
+  function dataReason(value){
+    const text=String(value||'');
+    return ({
+      'current authority or reader source protected':'当前清洗/阅读书目仍引用，不能删除',
+      'current authority or reader source directly referenced':'此登记ID或源路径被清洗/阅读书目直接引用，不能删除',
+      'exact source bytes match current SQL, but ordered chapter prose/split geometry differs; retained pending review':'原始源文件与当前SQL正文逐字节一致，但旧章节正文或分句结果不同；非直接引用，暂保留保护',
+      'authority fingerprint match without exact ordered prose proof; not a direct reference':'身份指纹匹配，但章节正文未能确切验证；非直接引用，暂保留保护',
+      'exact ordered chapter prose preserved in SQL; no direct reference; only explicit old-scope removal':'相同章节正文在当前SQL书中保留，此旧登记无直接引用，仅可手动清理',
+      'authority changed during verification; refresh required':'核验期间书库归属变化，请重新读取',
+      'registration changed during verification; refresh required':'核验期间旧登记发生变化，请重新读取',
+
+      'current authority registration':'当前规范书籍登记受保护',
+      'current SQL book; no exact registered corpus':'当前SQL书籍，尚无对应的合成语料登记',
+      'authority fingerprint match without exact ordered prose proof':'存在身份指纹匹配，但无法准确核对章节正文，不能删除',
+      'current work still exists; historical relationship needs review':'当前书目仍存在，历史关联待核查',
+      'authority work still exists; historical relation requires review':'当前书目仍存在，历史关联待核查',
+      'exact ordered chapter prose preserved in SQL; only explicit old-scope removal':'相同章节正文在当前SQL书中保留，仅可手动清理此旧登记',
+      'exact owned scope verified':'已核对本登记归属及删除范围',
+      'no authority content match':'未发现清洗/阅读书目内容匹配',
+      'authority fingerprint match requires exact proof':'存在身份指纹匹配，需准确证明独立旧登记',
+      'worker active; preview unavailable':'合成/维护正在运行，暂无法预览删除',
+      'registration changed during list':'登记在读取期间发生变化，请刷新核对',
+      'registration identity changed; preview again':'书籍登记身份已变化，请重新预览',
+      'historical reader view changed; preview again':'历史阅读引用已变化，请重新预览',
+      'current canonical content protected':'当前规范内容受保护',
+      'registration not found':'未找到登记记录',
+      'registered metadata unavailable':'登记信息不完整，暂不能删除',
+      'local worker unavailable':'本地语料服务不可用'
+    })[text]||text;
+  }
+  function tagReference(value,relation,name){
+    // Older API conflated fingerprint/prose matches with direct pointers.
+    // Never upgrade that legacy boolean into a claim of exact reference.
+    let label,state;
+    const mapped={direct:'直接引用',same_content:'同正文旧ID（非直接引用）',
+      same_source:'同源旧分句（非直接引用）',historical:'历史关联（非直接引用）',
+      unknown:'待核实',none:'无引用'};
+    if(relation===undefined){
+      label=value===true?'有匹配（旧接口未区分直接引用）':value===false?'未发现引用（旧接口）':'待核实';
+      state=value===false?'':' accent';
+    }else if((relation==='direct'&&value!==true)||(relation!=='direct'&&value===true)||
+      !Object.hasOwn(mapped,relation)){
+      label='待核实';state=' accent';
+    }else{
+      label=mapped[relation];state=relation==='direct'?' ok':relation==='none'?'':' accent';
+    }
+    return '<span class="tag'+state+'">'+esc(name+'：'+label)+'</span>';
+  }
+  function dataSelectedRows(){return D.rows.filter(r=>D.selected.has(r.book_id)&&rowDataSafe(r));}
+  function dataInvalidatePreview(){
+    D.preview=null;
+    $('#corpusDataPreview').hidden=true;
+    $('#corpusDataConfirm').hidden=true;
+    $('#corpusDataConfirm').disabled=true;
+  }
+  function dataSetError(message){
+    $('#corpusDataError').hidden=!message;
+    $('#corpusDataError').textContent=message||'';
+  }
+  function renderCorpusData(){
+    const rows=D.rows,selected=dataSelectedRows(),safe=rows.filter(rowDataSafe);
+    const busy=dataBusy();
+    const allowed=!busy&&!S.deleting&&!D.activeBlocked&&!D.unknownOutcome;
+    const all=$('#corpusDataAll');
+    all.checked=safe.length>0 && safe.every(r=>D.selected.has(r.book_id));
+    all.indeterminate=selected.length>0&&!all.checked;
+    all.disabled=busy||D.unknownOutcome||!safe.length;
+    $('#corpusDataClose').disabled=D.executing;
+    $('#corpusDataShowAll').hidden=D.targetId===null;$('#corpusDataShowAll').disabled=busy;
+    $('#corpusDataReturnBatch').hidden=!D.fromBatch||D.executing;
+    $('#corpusDataTarget').hidden=D.targetId===null;
+    $('#corpusDataTarget').textContent=D.targetId===null?'':'只查看批量合成页指定的历史登记：'+D.targetId+
+      '。必须取得该精确ID的可删证明才能确认删除；同源旧分句须手动勾选，不会勾选其他书籍。';
+    $('#corpusDataRefresh').disabled=busy;
+    $('#corpusDataMore').hidden=!(D.total!==null&&rows.length<D.total);
+    $('#corpusDataMore').disabled=busy;
+    $('#corpusDataMore').textContent=D.loading?'读取中…':'加载更多（'+Math.max(0,(D.total||0)-rows.length)+' 条未加载）';
+    const pending=rows.filter(r=>dataNeedsVerification(r)&&!r._verifyError).length;
+    const errors=rows.filter(r=>r._verifyError).length;
+    $('#corpusDataCount').textContent='已加载 '+fmtInt(rows.length)+' / '+(D.total===null?'—':fmtInt(D.total))+' 条 · 可选 '+fmtInt(safe.length)+' 条'+
+      (pending?' · 后台核查 '+fmtInt(pending)+' 条':'')+(errors?' · 核查未完成 '+fmtInt(errors)+' 条':'');
+    $('#corpusDataPageInfo').textContent=D.total===null?'正在核对数据库书目':
+      (rows.length<D.total?'还有 '+fmtInt(D.total-rows.length)+' 条尚未加载，未加入本次选择。':'书目已全部加载。')+
+      (pending?(D.preview||D.previewBusy?' 预览期间暂停新核查，确认范围不会扩大。':' 后台逐书核查，已核实项目可操作。'):'')+
+      (errors?' 核查未完成项不可选，请重新读取。':'');
+    $('#corpusDataSelection').textContent=(D.executing?'正在处理已确认 ':'已选 ')+fmtInt(selected.length)+' / '+DATA_SELECTION_LIMIT+' 本 · 关联语料 '+dataNumber(dataSum(selected,'associated_parts'))+' 条（资产按书显示，不直接累加）';
+    $('#corpusDataPrepare').disabled=!allowed||!selected.length||selected.length>DATA_SELECTION_LIMIT||!!D.preview;
+    $('#corpusDataConfirm').hidden=!D.preview;
+    $('#corpusDataConfirm').disabled=!allowed||!D.preview?.valid;
+    const notice=D.executing?'正在执行已确认的删除，服务器会重新校验实际书库归属与共享引用。请勿关闭电脑或重复提交。':
+      (D.unknownOutcome?'删除请求结果未确认；请先重新读取真实数据库状态，不能重复提交。':
+       (D.activeBlocked?'当前任务未确认空闲（合成或维护可能正在进行），暂不能删除；结束后重新读取。':''));
+    $('#corpusDataNotice').hidden=!notice;
+    $('#corpusDataNotice').textContent=notice;
+    const focusId=document.activeElement?.dataset?.corpusDataBook;
+    const scrollEl=$('.data-table-scroll');const scrollTop=scrollEl.scrollTop;
+    $('#corpusDataRows').innerHTML=rows.length?rows.map(row=>{
+      const ok=rowDataSafe(row),checked=ok&&D.selected.has(row.book_id);
+      const attrs=(checked?' checked':'')+(busy||D.unknownOutcome||!ok?' disabled':'');
+      const id=esc(row.book_id||'');
+      const refs=tagReference(row.cleaning_reference,row.cleaning_relation,'清洗库')+
+        tagReference(row.reader_reference,row.reader_relation,'阅读库');
+      const reason=row._verifyError?'核查未完成：'+row._verifyError+'。请重新读取。':
+        row.verification_pending===true?'归属和引用核查中，尚不可勾选':
+        row.counts_pending===true?(dataReason(row.reason)||'归属已读取')+'；语料数量后台统计中':
+        row.reference_status==='same_source'&&ok?'已确切核验原始源与当前SQL正文一致、旧登记无直接引用且清理范围安全。只允许手动勾选。':
+        dataReason(row.reason)||(!ok?'未获得确切的可删证明':'经服务端确认可删除');
+      const published=dataCount(row.published_parts),pending=dataCount(row.pending_parts),legacy=dataCount(row.legacy_parts);
+      return '<tr class="'+(checked?'data-picked':!ok?'data-protected':'')+'">'+
+        '<td><input type="checkbox" data-corpus-data-book="'+id+'" aria-label="选择 '+esc(row.name||row.book_id)+'"'+attrs+'></td>'+
+        '<td><span class="data-title">'+esc(row.name||row.book_id||'未知书籍')+'</span>'+
+          '<code class="data-id">MD5 '+esc(row.book_md5||'待核查')+'</code>'+
+          '<code class="data-id">ID '+id+'</code></td>'+
+        '<td><div class="data-status">'+refs+'</div></td>'+
+        '<td><span class="tag'+(ok?' ok':' accent')+'">'+esc(dataStatus(row))+'</span><span class="data-meta">'+esc(reason)+'</span></td>'+
+        '<td class="data-num">'+dataNumber(row.associated_parts)+
+          (published!==null||pending!==null||legacy!==null?'<span class="data-meta">发布 '+dataNumber(published)+' / 断点 '+dataNumber(pending)+(legacy!==null?' / 传统 '+dataNumber(legacy):'')+'</span>':'')+'</td>'+
+        '<td class="data-num">'+dataNumber(row.associated_assets)+'</td>'+
+        '<td class="data-num">'+dataNumber(row.protected_assets)+'</td></tr>';
+    }).join(''):'<tr><td colspan="7" class="empty">'+(D.loading?'正在读取数据库书目…':D.total===0?(D.targetId!==null?'未找到这条历史登记；可能已移除，请返回批量合成刷新':'没有数据库书籍记录'):'暂无已确认数据，请重新读取')+'</td></tr>';
+    if(focusId){const input=$$('[data-corpus-data-book]').find(n=>n.dataset.corpusDataBook===focusId);if(input&&!input.disabled)input.focus({preventScroll:true});}
+    scrollEl.scrollTop=scrollTop;
+  }
+  // Only one expensive read is in flight per page, including across
+  // close/reopen. Cancelling a browser fetch cannot cancel a server's
+  // already-started SQL/proof scan, so let that read finish and ignore
+  // its obsolete generation, rather than start a storm of replacement reads.
+  async function verifyNextCorpusData(){
+    if(!dataOpen()||D.verifyRunning||dataBusy()||D.preview||D.unknownOutcome)return;
+    const waiting=D.rows.filter(r=>dataNeedsVerification(r)&&!r._verifyError);
+    const row=waiting.find(r=>r.verification_pending===true)||waiting[0];
+    if(!row)return;
+    const request={epoch:D.verifyEpoch,id:row.book_id,identity:dataIdentity(row)};
+    D.verifyRunning=request;
+    try{
+      const data=await api(DATA_URL+'?book_id='+encodeURIComponent(request.id)+'&verify=1');
+      if(request.epoch!==D.verifyEpoch||!dataOpen())return;
+      const index=D.rows.findIndex(r=>r.book_id===request.id);
+      if(index<0||dataIdentity(D.rows[index])!==request.identity)return;
+      const verified=Array.isArray(data.books)&&data.books.length===1?data.books[0]:null;
+      if(data.total!==1||!verified||verified.book_id!==request.id||dataIdentity(verified)!==request.identity||
+          typeof data.active_blocked!=='boolean')
+        throw new Error('登记已变化或无法核对精确书籍身份');
+      if(dataNeedsVerification(verified))verified._verifyError=dataReason(verified.reason)||'服务端未完成核查';
+      D.rows[index]=verified;
+      D.activeBlocked=data.active_blocked;
+      applyDataChoice(verified);
+    }catch(err){
+      if(request.epoch!==D.verifyEpoch||!dataOpen())return;
+      const current=D.rows.find(r=>r.book_id===request.id&&dataIdentity(r)===request.identity);
+      if(current){current._verifyError=err.message||'读取失败';D.selected.delete(current.book_id);}
+    }finally{
+      if(D.verifyRunning===request)D.verifyRunning=null;
+      if(dataOpen()){renderCorpusData();void verifyNextCorpusData();}
+    }
+  }
+  function closeCorpusDataRead(){
+    ++D.epoch;++D.verifyEpoch;
+    D.request?.abort();D.request=null;D.loading=false;D.previewBusy=false;dataInvalidatePreview();
+  }
+  async function loadCorpusData({reset=false,fresh=false}={}){
+    if(D.executing||D.previewBusy||D.loading)return;
+    if(reset){
+      ++D.verifyEpoch;
+      D.rows=[];D.selected.clear();D.page=0;D.total=null;D.activeBlocked=true;
+      if(fresh){D.choices.clear();D.defaultNew=!D.unknownOutcome;D.result=null;$('#corpusDataResult').hidden=true;}
+      else D.defaultNew=false;
+    }
+    dataInvalidatePreview();
+    const epoch=++D.epoch;D.loading=true;
+    const controller=new AbortController();D.request=controller;
+    if(!D.unknownOutcome)dataSetError('');
+    renderCorpusData();
+    try {
+      const page=D.page+1;
+      if(D.targetId!==null && (!D.targetId || D.targetId.length>160))throw new Error('指定的历史书目ID无效');
+      const data=await api(DATA_URL+'?page='+page+'&page_size='+D.pageSize+
+          (D.targetId===null?'':'&book_id='+encodeURIComponent(D.targetId)),{signal:controller.signal});
+      if(epoch!==D.epoch||!dataOpen())return;
+      if(!Array.isArray(data.books)||!Number.isSafeInteger(data.total)||data.total<0||
+          !Number.isSafeInteger(data.page)||data.page!==page||(typeof data.active_blocked!=='boolean'&&data.active_blocked!==null))
+        throw new Error('服务端未提供完整、可核查的书目状态');
+      if(D.targetId!==null && (data.total>1 || data.books.some(r=>r?.book_id!==D.targetId)))
+        throw new Error('返回的书籍与指定历史版本不一致，拒绝选择');
+      D.activeBlocked=data.active_blocked!==false;
+      D.total=data.total;D.page=data.page;
+      if(Number.isSafeInteger(data.page_size)&&data.page_size>0)D.pageSize=data.page_size;
+      const byId=new Map(D.rows.map(r=>[r.book_id,r]));
+      for(const row of data.books){
+        if(!row||typeof row.book_id!=='string'||!row.book_id)continue;
+        byId.set(row.book_id,row);
+        applyDataChoice(row);
+      }
+      D.rows=Array.from(byId.values());
+      if(reset&&D.unknownOutcome){
+        D.unknownOutcome=false;
+        if(D.result){D.result.message+=' 当前清单已重新核对；请根据现状重新选择，不会自动重发。';renderDataResult();}
+      }
+      dataSetError('');
+    }catch(err){
+      if(epoch!==D.epoch||!dataOpen())return;
+      dataSetError((D.unknownOutcome?'执行状态仍未知；':'')+'读取数据库书籍失败：'+err.message+'。请重新读取。');
+    }finally{
+      if(epoch===D.epoch){D.loading=false;D.request=null;renderCorpusData();void verifyNextCorpusData();}
+    }
+  }
+  function openCorpusData(){
+    if(dataOpen())return;
+    $('#corpusDataDialog').showModal();
+    if(D.executing){renderCorpusData();return;}
+    const fresh=!D.opened;D.opened=true;
+    loadCorpusData({reset:true,fresh});
+  }
+  function dataToggleRow(id,checked){
+    if(dataBusy()||D.unknownOutcome)return;
+    const row=D.rows.find(r=>r.book_id===id);
+    if(!rowDataSafe(row))return;
+    if(checked && !D.selected.has(id) && D.selected.size>=DATA_SELECTION_LIMIT){
+      dataSetError('一次最多确认删除100本，请分批处理。');renderCorpusData();return;
+    }
+    if(checked)D.selected.add(id);else D.selected.delete(id);
+    dataSetError('');
+    D.choices.set(id,{identity:dataIdentity(row),checked:!!checked});
+    dataInvalidatePreview();renderCorpusData();void verifyNextCorpusData();
+  }
+  function dataToggleAll(checked){
+    if(dataBusy()||D.unknownOutcome)return;
+    const safe=D.rows.filter(rowDataSafe);
+    for(const row of safe){
+      if(checked && D.selected.size<DATA_SELECTION_LIMIT)D.selected.add(row.book_id);
+      else if(!checked)D.selected.delete(row.book_id);
+      D.choices.set(row.book_id,{identity:dataIdentity(row),checked:D.selected.has(row.book_id)});
+    }
+    // A user explicitly clearing the whole loaded list must not have
+    // a late verification silently reselect a still-pending row.
+    if(!checked)for(const row of D.rows.filter(dataNeedsVerification)){
+      D.selected.delete(row.book_id);
+      D.choices.set(row.book_id,{identity:dataIdentity(row),checked:false});
+    }
+    dataSetError(checked&&safe.length>DATA_SELECTION_LIMIT?'已选中最多100本；其余已加载项未选中，请分批处理。':'');
+    dataInvalidatePreview();renderCorpusData();void verifyNextCorpusData();
+  }
+  function dataExactPreview(data,selected){
+    const items=data?.items;
+    if(!Array.isArray(items)||items.length!==selected.length||data.eligible!==true)return false;
+    const ids=new Set();
+    for(const item of items){
+      const row=selected.find(r=>r.book_id===item?.book_id);
+      if(!row||ids.has(row.book_id)||dataIdentity(row)!==dataIdentity(item)||
+         typeof item.token!=='string'||!item.token||typeof item.reader_token!=='string'||!item.reader_token||
+         item.eligible!==true)return false;
+      ids.add(row.book_id);
+    }
+    return ids.size===selected.length;
+  }
+  function renderDataPreview(){
+    const p=D.preview;
+    const el=$('#corpusDataPreview');el.hidden=!p;
+    if(!p)return;
+    const info=p.response,items=Array.isArray(info.items)?info.items:[];
+    const total=info.totals||(items.length===1?items[0]:{});
+    const refCount=dataCount(total.associated_parts)??dataSum(items,'associated_parts');
+    const lines=items.map(r=>'<li><strong>'+esc(r.name||D.rows.find(x=>x.book_id===r.book_id)?.name||r.book_id)+'</strong> · MD5 '+esc(r.book_md5||'待核查')+
+      ' · 关联 '+dataNumber(r.associated_parts)+' 条 · 独立资产 '+dataNumber(r.associated_assets)+
+      ' · 共享/受保护 '+dataNumber(r.protected_assets)+
+      ' · 预估可回收 '+dataNumber(r.removable_assets)+' 个'+
+      (dataCount(r.old_body_bytes)!==null?' · 历史正文 '+esc(fmtBytes(r.old_body_bytes)):'')+
+      (dataCount(r.old_files)!==null?' · 历史文件 '+dataNumber(r.old_files)+' 个':'')+
+      (r.reason?' · '+esc(dataReason(r.reason)):'')+'</li>').join('');
+    el.innerHTML='<h3>'+(p.valid?'删除前确认（尚未删除）':'预览未通过，不能确认删除')+'</h3>'+
+      '<p class="data-help">将处理 '+fmtInt(p.selected.length)+' 本数据库书籍及其关联语料。已存在其他书籍或维护任务引用的共享资产保留，独立资产数量由服务器按实际引用核验。</p>'+
+      '<p class="data-help">关联总条数 '+dataNumber(refCount)+
+        (dataCount(total.associated_assets)!==null?'；去重独立资产 '+dataNumber(total.associated_assets)+
+        '；共享/受保护资产 '+dataNumber(total.protected_assets)+'；预计可回收资产 '+dataNumber(total.removable_assets):
+        '；各书独立资产/保护资产可能交叉共享，服务端未提供跨书去重合计，不直接相加。')+'</p>'+
+      '<div class="data-preview-scroll"><ol class="data-preview-list">'+lines+'</ol></div>'+
+      (p.valid?'<p class="data-bad">确认后将删除这些数据库书籍登记与其不再被引用的关联语料。此操作不能撤销。</p>':
+        '<p class="data-bad">服务端没有确认全部所选项安全、身份一致，请重新读取后调整选择。</p>')+
+      '<button type="button" class="small" id="corpusDataCancelPreview">取消预览，返回选择</button>';
+    $('#corpusDataCancelPreview').disabled=D.executing;
+    $('#corpusDataCancelPreview').addEventListener('click',()=>{if(!D.executing){dataInvalidatePreview();renderCorpusData();void verifyNextCorpusData();}});
+  }
+  async function previewCorpusDataDelete(){
+    const selected=dataSelectedRows();
+    if(dataBusy()||S.deleting||D.activeBlocked||D.unknownOutcome||D.preview||!selected.length||selected.length>DATA_SELECTION_LIMIT)return;
+    const epoch=++D.epoch;++D.verifyEpoch;
+    D.previewBusy=true;dataSetError('');renderCorpusData();
+    try{
+      const response=await api(DATA_URL+'/preview',{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({book_ids:selected.map(r=>r.book_id)})});
+      if(epoch!==D.epoch||!dataOpen())return;
+      D.preview={selected,response,valid:dataExactPreview(response,selected)};
+      renderDataPreview();
+    }catch(err){
+      if(epoch===D.epoch&&dataOpen())dataSetError('删除预览未完成：'+err.message+'。尚未发送删除请求。');
+    }finally{
+      if(epoch===D.epoch){D.previewBusy=false;renderCorpusData();void verifyNextCorpusData();}
+    }
+  }
+  function renderDataResult(){
+    const r=D.result,box=$('#corpusDataResult');
+    box.hidden=!r;if(!r)return;
+    const items=r.items||[];
+    box.innerHTML='<h3>'+(r.unknown?'删除请求结果未确认':r.completed?'删除完成':'部分完成或存在失败')+'</h3>'+
+      '<p class="data-help">'+esc(r.message||'')+'</p>'+
+      (items.length?'<div class="data-preview-scroll"><ul class="data-preview-list">'+items.map(item=>
+        '<li><span class="'+(item.completed===true?'data-ok':'data-bad')+'">'+(item.completed===true?'已完成':'未确认完成')+'</span> · '+
+        esc(item.name||item.book_id)+' · '+esc(dataReason(item.reason))+
+        (dataCount(item.removed_keys)!==null?' · 移除索引键 '+dataNumber(item.removed_keys):'')+
+        (dataCount(item.removed_assets)!==null?' · 回收资产 '+dataNumber(item.removed_assets):'')+
+        (dataCount(item.retained_assets)!==null?' · 保留共享/受保护资产 '+dataNumber(item.retained_assets):'')+
+        (dataCount(item.removed_packs)!==null?' · 回收音频包 '+dataNumber(item.removed_packs):'')+
+        (dataCount(item.removed_bytes)!==null?' · 回收语料字节 '+esc(fmtBytes(item.removed_bytes))+'（数据库内）':'')+
+        (dataCount(item.preserved_quality_records)!==null?' · 保留质检记录 '+dataNumber(item.preserved_quality_records):'')+
+        '</li>').join('')+'</ul></div>':'');
+  }
+  async function executeCorpusDataDelete(){
+    const p=D.preview;
+    if(dataBusy()||S.deleting||D.activeBlocked||D.unknownOutcome||!p?.valid||
+       !dataExactPreview(p.response,dataSelectedRows()))return;
+    // The only write path; neither opening, checking rows, nor preview calls it.
+    const items=p.response.items.map(r=>({book_id:r.book_id,work_id:r.work_id,book_md5:r.book_md5,token:r.token,reader_token:r.reader_token}));
+    D.executing=true;dataSetError('');renderDataPreview();renderCorpusData();stopPreview();
+    try{
+      const response=await api(DATA_URL+'/delete',{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({confirm:true,items})});
+      const returned=Array.isArray(response.items)?response.items:[];
+      const expected=new Set(items.map(r=>r.book_id));
+      const exact=returned.length===items.length&&new Set(returned.map(r=>r.book_id)).size===items.length&&
+        returned.every(r=>expected.has(r.book_id)&&typeof r.completed==='boolean');
+      const done=returned.filter(r=>r.completed===true).length;
+      D.result={items:returned,completed:exact&&response.completed===true&&done===items.length,
+        unknown:!exact,message:exact?'服务器确认 '+done+'/'+items.length+' 本完成；共享引用按服务器校验保护。':'服务器未完整确认每个书籍，请先重新读取核实。'};
+      D.unknownOutcome=!exact;
+    }catch(err){
+      D.result={unknown:true,items:[],message:'未获得完整删除结果：'+err.message+'。后台可能已经处理部分记录，必须重新读取核实，不能重发原请求。'};
+      D.unknownOutcome=true;
+    }finally{
+      // Never quietly select a failed/unknown occurrence again after a write.
+      for(const r of p.selected){D.selected.delete(r.book_id);D.choices.set(r.book_id,{identity:dataIdentity(r),checked:false});}
+      D.defaultNew=false;D.executing=false;dataInvalidatePreview();renderDataResult();renderCorpusData();
+      if(!D.unknownOutcome){
+        if(D.result?.items.some(r=>r.completed===true))window.notifyBookCatalogChanged?.();
+        await loadCorpusData({reset:true});void loadOverview();
+      }
+    }
   }
 
   /* ---------------- 电子书列表 ---------------- */
@@ -262,16 +757,42 @@
     const n=Number(r.checkpoint_parts||0), soft=Number(r.checkpoint_soft||0);
     return '已持久 '+fmtInt(n)+' 片（可试听 '+fmtInt(n-soft)+'，待择优 '+fmtInt(soft)+'）';
   }
-  function blocked(row){return !!(row.generating || row.deletion_busy);}
+  function blocked(row){return !!(row.generating || row.deletion_busy || row.stats_known===false);}
+  // All expensive statistics requests are serial, even if selection changes
+  // while a previous server-side scan is in flight. Cheap directories separate.
+  function queueStats(fn) {
+    const run=S.statQueue.catch(()=>{}).then(fn);
+    S.statQueue=run.catch(()=>{});
+    return run;
+  }
+  function mergeBookStats(id,data) {
+    const pos=S.books.findIndex(b=>b.book_id===id);
+    if(pos<0)return;
+    const book=S.books[pos];
+    const voices=data.voices || [];
+    const sums={};
+    for(const k of ['chunks_done','bytes','duration_ms','checkpoint_parts','checkpoint_soft','checkpoint_ms','checkpoint_bytes'])
+      sums[k]=voices.reduce((n,v)=>n+Number(v[k]||0),0);
+    S.books[pos]=Object.assign({},book,sums,{
+      voices:voices.map(v=>{const out=Object.assign({},v);delete out.chapters;return out;}),
+      voice_count:voices.length,generating:!!data.generating,deletion_busy:!!data.deletion_busy,stats_known:true});
+    S.selectedBooks=new Set(Array.from(S.selectedBooks).filter(v=>S.books.some(b=>b.book_id===v && !blocked(b))));
+    renderTotals();renderBooks();
+  }
   function renderTotals() {
-    const t = S.totals || {};
+    const known=S.books.filter(b=>b.stats_known!==false);
+    const incomplete=known.length!==S.books.length;
+    const t={book_count:S.books.length,voice_count:S.books.reduce((n,b)=>n+Number(b.voice_count||0),0)};
+    for(const k of ['chunks_done','bytes','duration_ms','checkpoint_parts','checkpoint_soft','checkpoint_ms','checkpoint_bytes'])
+      t[k]=known.reduce((n,b)=>n+Number(b[k]||0),0);
     $('#totalSummary').innerHTML =
       '<span class="pill">电子书 <b>' + fmtInt(t.book_count || S.books.length) + '</b></span>' +
       '<span class="pill">音色 <b>' + fmtInt(t.voice_count) + '</b></span>' +
-      '<span class="pill">已生成 <b>' + fmtInt(t.chunks_done) + '</b> 个已发布块</span>' +
-      '<span class="pill">'+checkpointLabel(t)+'</span>' +
-      '<span class="pill">逻辑语料量 <b>' + esc(fmtBytes(Number(t.bytes||0)+Number(t.checkpoint_bytes||0))) + '</b></span>' +
-      '<span class="pill">总朗读时间 <b>' + esc(fmtDuration(Number(t.duration_ms||0)+Number(t.checkpoint_ms||0))) + '</b></span>';
+      (incomplete?'<span class="pill">语料统计 <b>'+known.length+'/'+S.books.length+'</b> 本已核对（汇总尚未完整）</span>':
+       '<span class="pill">已生成 <b>' + fmtInt(t.chunks_done) + '</b> 个已发布块</span>' +
+       '<span class="pill">'+checkpointLabel(t)+'</span>' +
+       '<span class="pill">逻辑语料量 <b>' + esc(fmtBytes(Number(t.bytes||0)+Number(t.checkpoint_bytes||0))) + '</b></span>' +
+       '<span class="pill">总朗读时间 <b>' + esc(fmtDuration(Number(t.duration_ms||0)+Number(t.checkpoint_ms||0))) + '</b></span>');
     $('#overviewHint').textContent = S.books.length
       ? '已登记音色的电子书共 ' + S.books.length + ' 本。已发布块与未发布的已持久片段分列；字节按引用估算，不是物理占盘。勾选后可批量删除整本语料（只删朗读语料，保留电子书登记，仍可在「批量合成」页选择）；点击书名查看章节列表与 AI 音色明细。'
       : '还没有已生成的朗读语料。先去「批量合成」生成一套，或从 ebook-library 触发合成。';
@@ -313,9 +834,10 @@
             '<span>book_id：' + esc(book.book_id) + '</span>' +
             '<span>' + fmtInt(book.total) + ' 章</span>' +
             '<span>' + fmtInt(book.voice_count) + ' 个音色</span>' +
-            '<span>' + fmtInt(book.chunks_done) + ' 个已发布块</span><span>' + checkpointLabel(book) + '</span>' +
-            '<span>' + esc(fmtBytes(Number(book.bytes||0)+Number(book.checkpoint_bytes||0))) + '</span>' +
-            '<span>' + esc(fmtDuration(Number(book.duration_ms||0)+Number(book.checkpoint_ms||0))) + '</span>' +
+            (book.stats_known===false?'<span class="tag">'+(book.stats_error?'统计失败 · 可刷新':'后台核对语料…')+'</span>':
+             '<span>' + fmtInt(book.chunks_done) + ' 个已发布块</span><span>' + checkpointLabel(book) + '</span>' +
+             '<span>' + esc(fmtBytes(Number(book.bytes||0)+Number(book.checkpoint_bytes||0))) + '</span>' +
+             '<span>' + esc(fmtDuration(Number(book.duration_ms||0)+Number(book.checkpoint_ms||0))) + '</span>') +
             (book.updated_at ? '<span>更新 ' + esc(dateLabel(book.updated_at)) + '</span>' : '') +
           '</div>' +
         '</div>' +
@@ -675,9 +1197,21 @@
 
   /* ---------------- 加载 / 切换电子书 ---------------- */
 
+  function renderDirectory(detail) {
+    $('#detailTitle').textContent='《'+(detail.name||detail.book_id)+'》';
+    $('#detailDir').textContent=detail.storage_dir?'目录：'+detail.storage_dir:'';
+    $('#voiceCount').textContent=(detail.voices||[]).length+' 个音色';
+    $('#chapterCount').textContent=(detail.chapters||[]).length+' 章';
+    $('#voiceList').innerHTML=(detail.voices||[]).map(v=>'<div class="pick-row"><div class="info"><div class="row-title">'+esc(voiceLabel(v))+'</div><div class="sub-line">覆盖率读取中…</div></div></div>').join('')||'<div class="empty">暂无登记音色</div>';
+    $('#chapterList').innerHTML=(detail.chapters||[]).map(c=>'<div class="pick-row"><div class="info"><div class="row-title">'+esc(chapterLabel(c))+'</div><div class="sub-line">'+fmtInt(c.chars)+' 字 · 语料状态待核对</div></div></div>').join('')||'<div class="empty">暂无章节目录</div>';
+    $('#selectionSummary').textContent='目录已读取；正在后台核对已发布块及句级持久数据';
+  }
   async function loadDetail(id) {
     const token = ++S.detailToken;
+    const overviewToken=S.overviewToken;
+    const current=()=>token===S.detailToken && S.activeBookId===id && overviewToken===S.overviewToken;
     stopPreview();
+    S.detail=null;
     const card = $('#detailCard');
     card.hidden = false;
     $('#detailTitle').textContent = '读取中…';
@@ -698,10 +1232,22 @@
       el.indeterminate = false;
       el.disabled = true;
     });
+    let directory=null;
+    const path='/api/v1/reader/books/'+encodeURIComponent(id)+'/corpus';
     try {
-      const detail = await api('/api/v1/reader/books/' + encodeURIComponent(id) + '/corpus');
-      if (token !== S.detailToken || S.activeBookId !== id) return;
+      try{
+        const result=await api(path+'?directory_only=true');
+        if(!current())return;
+        if(result.directory_only){directory=result;renderDirectory(directory);}
+        else directory=result; // Old server ignores query; already exact.
+      }catch(err){if(!current())return;}
+      const detail=directory && !directory.directory_only ? directory : await queueStats(()=>{
+        if(!current())return null;
+        return api(path);
+      });
+      if(!detail || !current())return;
       S.detail = detail;
+      mergeBookStats(id,detail);
       const voiceIds = new Set(detail.voices.map(v => v.variant_id));
       S.selectedVoices = new Set(Array.from(S.selectedVoices).filter(v => voiceIds.has(v)));
       const chapterIds = new Set(detail.chapters.map(c => Number(c.index)));
@@ -710,8 +1256,11 @@
       );
       renderDetail();
     } catch (err) {
-      if (token !== S.detailToken) return;
-      renderDetailError('读取语料明细失败：' + err.message);
+      if(!current())return;
+      if(directory && directory.directory_only){
+        $('#selectionSummary').textContent='目录已读取，但精确语料统计失败：'+err.message+' · 请刷新';
+        toast('读取语料明细失败：'+err.message,true);
+      }else renderDetailError('读取语料明细失败：' + err.message);
     }
   }
 
@@ -725,10 +1274,15 @@
   }
 
   async function loadOverview() {
+    const epoch=++S.overviewToken;
+    ++S.detailToken;
     $('#overviewHint').textContent = '正在读取语料列表…';
     $('#refreshBtn').disabled = true;
     try {
-      const data = await api('/api/v1/reader/corpus');
+      let data;
+      try{data=await api('/api/v1/reader/corpus?directory_only=true');}
+      catch(err){if(epoch!==S.overviewToken)return;data=await queueStats(()=>api('/api/v1/reader/corpus'));}
+      if(epoch!==S.overviewToken)return;
       S.books = data.books || [];
       S.totals = data;
       const byId = new Map(S.books.map(book => [book.book_id, book]));
@@ -741,13 +1295,34 @@
       }
       renderTotals();
       renderBooks();
+      // The list and count are already rendered. Prioritize the active
+      // book's directory/detail, then fetch other summaries one at a time.
       if (S.activeBookId) {
         await loadDetail(S.activeBookId);
       } else {
         stopPreview();
         hideDetail();
       }
+      for(const book of S.books.slice()){
+        if(epoch!==S.overviewToken || S.deleting)return;
+        const live=S.books.find(b=>b.book_id===book.book_id);
+        if(!live || live.stats_known!==false)continue;
+        try{
+          const summary=await queueStats(()=>{
+            if(epoch!==S.overviewToken || S.deleting)return null;
+            const now=S.books.find(b=>b.book_id===book.book_id);
+            if(!now || now.stats_known!==false)return null;
+            return api('/api/v1/reader/books/'+encodeURIComponent(book.book_id)+'/corpus?summary_only=true');
+          });
+          if(epoch===S.overviewToken && summary && !S.deleting)mergeBookStats(book.book_id,summary);
+        }catch(err){
+          if(epoch!==S.overviewToken)return;
+          const row=S.books.find(b=>b.book_id===book.book_id);
+          if(row){row.stats_error=true;renderBooks();}
+        }
+      }
     } catch (err) {
+      if(epoch!==S.overviewToken)return;
       $('#overviewHint').textContent = '';
       $('#totalSummary').innerHTML = '';
       $('#bookList').innerHTML = '<div class="empty">读取语料列表失败：' + esc(err.message) + '</div>';
@@ -760,7 +1335,7 @@
       hideDetail();
       toast('读取语料列表失败：' + err.message, true);
     } finally {
-      $('#refreshBtn').disabled = false;
+      if(epoch===S.overviewToken)$('#refreshBtn').disabled = false;
     }
   }
 
@@ -783,6 +1358,7 @@
       '删除后这些电子书仍会出现在「批量合成」页的已收录列表里，需要重新合成才能恢复语料。';
     if (!confirm(message)) return;
     S.deleting = true;
+    ++S.overviewToken;++S.detailToken;
     stopPreview();
     renderBooks();
     if (S.detail) renderDetail();
@@ -942,6 +1518,24 @@
   $('#deleteDetailBtn').addEventListener('click', deleteSelectedCorpus);
   $('#deletePartialBtn').addEventListener('click', deleteBookPartials);
   $('#refreshBtn').addEventListener('click', () => { if (!S.deleting) loadOverview(); });
+  $('#viewCorpusDataBtn').addEventListener('click',openCorpusData);
+  $('#corpusDataClose').addEventListener('click',()=>{if(!D.executing){closeCorpusDataRead();$('#corpusDataDialog').close();}});
+  $('#corpusDataDialog').addEventListener('cancel',e=>{if(D.executing)e.preventDefault();else closeCorpusDataRead();});
+  $('#corpusDataDialog').addEventListener('close',()=>{if(!D.executing&&!dataOpen())closeCorpusDataRead();});
+  $('#corpusDataRefresh').addEventListener('click',()=>loadCorpusData({reset:true}));
+  $('#corpusDataShowAll').addEventListener('click',()=>{
+    if(dataBusy())return;
+    D.targetId=null;D.choices.clear();D.selected.clear();
+    const url=new URL(location.href);url.searchParams.delete('cleanup_book_id');history.replaceState(null,'',url);
+    loadCorpusData({reset:true,fresh:true});
+  });
+  $('#corpusDataMore').addEventListener('click',()=>loadCorpusData());
+  $('#corpusDataAll').addEventListener('change',e=>dataToggleAll(e.target.checked));
+  $('#corpusDataRows').addEventListener('change',e=>{
+    const cb=e.target.closest('[data-corpus-data-book]');if(cb)dataToggleRow(cb.dataset.corpusDataBook,cb.checked);
+  });
+  $('#corpusDataPrepare').addEventListener('click',previewCorpusDataDelete);
+  $('#corpusDataConfirm').addEventListener('click',executeCorpusDataDelete);
 
   $('#allVoices').addEventListener('change', e => {
     const d = S.detail;
@@ -1056,7 +1650,9 @@
   });
 
   loadOverview();
+  if(initialCleanupTarget!==null)openCorpusData();
 })();
 </script>
+<script src="/static/local-books.js" defer></script>
 </body>
 </html>

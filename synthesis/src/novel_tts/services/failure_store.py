@@ -90,6 +90,19 @@ def record(path: Path, row: dict, *, retry_identity: str | None = None) -> str:
             detail["approval_identity"]=retry_identity
             if actual.get("approval_context"):detail["approval_context"]=actual["approval_context"]
             if actual.get("audio_capture_status"):detail["audio_capture_status"]=actual["audio_capture_status"]
+            # Snapshot exhaustion evidence from the actual durable ledger in
+            # the same transaction that retires it. Never infer from a UI
+            # reason string or the number of failed callbacks.
+            if (actual.get("seeds")==detail.get("seeds")
+                    and ", ".join(actual.get("issues") or [])==row.get("reason")
+                    and actual.get("engine_error")==detail.get("engine_error")
+                    and actual.get("metrics")==json.loads(json.dumps(detail.get("metrics"),default=str))):
+                detail["terminal_retry_proof"]={
+                    "budget":actual.get("budget"),
+                    "full_budget_recovery_attempts":actual.get("full_budget_recovery_attempts",0),
+                    "full_budget_recovery_pending":actual.get("full_budget_recovery_pending",False),
+                    "failure_source":actual.get("failure_source"),"engine_name":actual.get("engine_name"),
+                    "rescue_required":actual.get("rescue_required",False),"rescue":actual.get("rescue")}
             data["detail"]=json.dumps(detail,ensure_ascii=False,default=str)
         db.execute(f"""INSERT INTO failures({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})
         ON CONFLICT(id) DO UPDATE SET {','.join(k+'=excluded.'+k for k in updates)},occurrences=failures.occurrences+1,
@@ -312,6 +325,19 @@ class RetryFailures:
             self.by_group.setdefault(self.group_id(key),set()).add(key)
         if self.on_change is not None:
             self.on_change()
+
+    def record_rescue_success(self,key,receipt,asset_id,seed):
+        """Bounded completion audit: only called after the exact checkpoint commits.
+
+        The original deferred row still exists until its normal retirement;
+        a crash between audit and retirement replays this identical receipt.
+        """
+        if receipt.get("status")!="hard_pass_pending_commit" or receipt.get("seed")!=seed:
+            raise ValueError("rescue checkpoint does not match recorded physical attempt")
+        payload=dict(receipt,status="hard_pass",asset_id=asset_id)
+        with closing(_connect(self.path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS retry_rescue_success(identity TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            db.execute("INSERT OR REPLACE INTO retry_rescue_success VALUES (?,?)",(key,json.dumps(payload,ensure_ascii=False)))
 
     def remove(self, key):
         if key not in self.rows:

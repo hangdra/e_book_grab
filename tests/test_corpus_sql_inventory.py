@@ -44,6 +44,52 @@ class CorpusSQLTests(unittest.TestCase):
     def listen(self,item,book="sqlbooka",ch=0):
         return self.client.get(f"/api/v1/reader/books/{book}/corpus/chapters/{ch}/parts/{item['first']}/{item['part']}/audio",
              params=dict(voice=self.var,generation=item["generation"],asset=item["asset"]))
+    def test_directory_routes_do_not_audit_and_single_book_summary_matches_detail(self):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for obj,name in ((self.lib,"_ensure_identity"),(self.lib,"variant_stats"),
+                    (self.lib,"_partial_stats"),(self.lib.corpus_inventory,"state"),(self.pc,"get_pool")):
+                stack.enter_context(patch.object(obj,name,side_effect=AssertionError("directory touched "+name)))
+            catalog=self.client.get("/api/v1/reader/corpus",params={"directory_only":True})
+            self.assertEqual(catalog.status_code,200,catalog.text)
+            self.assertEqual(catalog.json()["book_count"],2)
+            self.assertFalse(catalog.json()["stats_known"])
+            self.assertTrue(all("chunks_done" not in row for row in catalog.json()["books"]))
+            detail=self.client.get(self.base,params={"directory_only":True})
+            self.assertEqual(detail.status_code,200,detail.text)
+            self.assertEqual(len(detail.json()["chapters"]),2)
+            self.assertFalse(detail.json()["stats_known"])
+            self.assertNotIn("checkpoint_parts",detail.json()["voices"][0])
+        summary=self.client.get(self.base,params={"summary_only":True}).json()
+        full=self.client.get(self.base).json()
+        self.assertEqual(summary["checkpoint_parts"],2)
+        for k in ("checkpoint_parts","checkpoint_soft","checkpoint_ms","checkpoint_bytes","covered_chars","chunks_done"):
+            self.assertEqual(summary["voices"][0][k],full["voices"][0][k])
+
+    def test_bulk_published_recipe_verification_same_as_old(self):
+        import copy,time
+        pool=self.a.pool;asset=self.one["asset_id"]
+        recipe=dict(version=1,sample_rate=24000,gain=1.,count=2400*10,
+                    parts=[dict(asset_id=asset,start=2400*i,count=2400) for i in range(10)])
+        manifests=[dict(storage_kind=self.pc.KIND,pool_owner="owner-"+str(i),pool_generation="g",pool=recipe)
+                   for i in range(513)]
+        with pool._tx() as db:
+            db.executemany("INSERT INTO refs(owner,generation,position,asset) VALUES (?,?,?,?)",
+                           [(m["pool_owner"],"g",j,asset) for m in manifests for j in range(10)])
+        invalid=copy.deepcopy(manifests[-1]);invalid["pool_owner"]="missing";manifests.append(invalid)
+        invalid=copy.deepcopy(manifests[-2]);invalid["pool"]["parts"][1]["count"]+=1;manifests.append(invalid)
+        invalid=copy.deepcopy(manifests[-3]);invalid["pool"]["sample_rate"]=48000;manifests.append(invalid)
+        start=time.perf_counter()
+        old=[pool.has_owner(m["pool_owner"],m["pool_generation"]) and pool.validate(m["pool"]) for m in manifests]
+        old_ms=(time.perf_counter()-start)*1000;start=time.perf_counter()
+        new=self.pc.valid_many(manifests,cached=False);new_ms=(time.perf_counter()-start)*1000
+        self.assertEqual(new,old);self.assertEqual(sum(new),513)
+        print("isolated published validation",len(manifests),"old/new ms",round(old_ms,2),round(new_ms,2))
+        # Corrupt length metadata in isolated DB, old and new both reject.
+        with pool._tx() as db:db.execute("UPDATE packs SET bytes=bytes+1")
+        self.assertEqual(self.pc.valid_many(manifests[:3],cached=False),[False]*3)
+        self.assertFalse(pool.validate(recipe))
+
     def test_mixed_inventory_list_without_blob_and_preview(self):
         self.put(self.a,2,wrong=True);self.put(self.checkpoint("sqlbooka",1,group="wrong-group"),0)
         old=self.a.pool._checkpoint_connection
@@ -111,6 +157,14 @@ class CorpusSQLTests(unittest.TestCase):
         import uvicorn
         @self.app.get("/tts/corpus")
         def page():return FileResponse(ROOT/"synthesis/web/corpus.html",media_type="text/html")
+        gate=threading.Event();heavy_entered=threading.Event()
+        actual=self.lib.corpus_detail
+        def delayed(book_id,*,directory_only=False):
+            if not directory_only:
+                heavy_entered.set()
+                if not gate.wait(12):raise RuntimeError("fixture statistics gate timeout")
+            return actual(book_id,directory_only=directory_only)
+        self.enterContext(patch.object(self.lib,"corpus_detail",side_effect=delayed))
         sk=socket.socket();sk.bind(("127.0.0.1",0))
         server=uvicorn.Server(uvicorn.Config(self.app,lifespan="off",log_level="error",access_log=False))
         th=threading.Thread(target=lambda:server.run(sockets=[sk]),daemon=True);th.start()
@@ -124,8 +178,15 @@ class CorpusSQLTests(unittest.TestCase):
             tab=next(v for v in json.load(op.open("http://127.0.0.1:"+port+"/json/list",timeout=5)) if v["type"]=="page")
             with connect(tab["webSocketDebuggerUrl"],proxy=None) as ws:
                 c=CDP(ws);c.call("Runtime.enable");c.call("Page.enable");c.call("Page.navigate",url=host+"/tts/corpus")
+                tick=time.perf_counter()
                 c.until("document.querySelectorAll('[data-book-open]').length===2")
+                c.until("document.querySelector('#chapterList').innerText.includes('语料状态待核对')")
+                self.assertTrue(heavy_entered.wait(2))
+                self.assertTrue(c.js("document.querySelector('#deleteDetailBtn').disabled && document.querySelector('#deleteBooksBtn').disabled"))
+                self.assertIn("汇总尚未完整",c.js("document.querySelector('#totalSummary').innerText"))
+                print("corpus actual Chromium directory before delayed exact stats ms",round((time.perf_counter()-tick)*1000,2))
                 c.js("Array.from(document.querySelectorAll('[data-book-row]')).find(r=>r.innerText.includes('sqlbooka')).querySelector('button').click()")
+                gate.set()
                 c.until("document.querySelector('#chapterList').innerText.includes('待择优 1')")
                 c.js("document.querySelector('[data-preview-chapter]').click()")
                 try:c.until("document.querySelector('#previewAudio').readyState>=2")
@@ -141,4 +202,4 @@ class CorpusSQLTests(unittest.TestCase):
                 self.assertEqual(self.menu("sqlbookb").json()["total"],1)
                 self.assertFalse(c.errors,c.errors)
         finally:
-            proc.terminate();proc.wait(timeout=12);server.should_exit=True;th.join(10)
+            gate.set();proc.terminate();proc.wait(timeout=12);server.should_exit=True;th.join(10)

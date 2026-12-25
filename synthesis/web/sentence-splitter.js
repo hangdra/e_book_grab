@@ -23,6 +23,8 @@
   'use strict';
 
   var DEFAULT_MAX = 160;
+  var MD5_VERSION = 4;
+  var SPLITTER_VERSION = 5;
   var OPEN_TO_CLOSE = {
     '“': '”',
     '‘': '’',
@@ -363,6 +365,15 @@
       .filter(function (row) { return row.length; });
   }
 
+  // Offline reader identity mirrors the backend identity.book_id_from_md5
+  // compact JSON v2 contract. Managed books always use the backend ID.
+  function bookIdFromMd5(digest) {
+    digest = String(digest || '').toLowerCase();
+    if (!/^[a-f0-9]{32}$/.test(digest)) throw new Error('无效的书本内容MD5');
+    return 'bk_' + md5Hex(JSON.stringify(['book-id-v2', digest, MD5_VERSION, SPLITTER_VERSION,
+      {max_segment_chars: DEFAULT_MAX}]));
+  }
+
   return {
     splitTextToSegments: splitTextToSegments,
     chapterSentenceLines: chapterSentenceLines,
@@ -372,7 +383,9 @@
     normalizeCacheText: normalizeCacheText,
     sentenceCacheMd5: sentenceCacheMd5,
     md5Hex: md5Hex,
-    SPLITTER_VERSION: 5,
+    bookIdFromMd5: bookIdFromMd5,
+    MD5_VERSION: MD5_VERSION,
+    SPLITTER_VERSION: SPLITTER_VERSION,
     DEFAULT_MAX_SEGMENT_CHARS: DEFAULT_MAX
   };
 });

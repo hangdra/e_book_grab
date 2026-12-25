@@ -43,7 +43,7 @@ flowchart TD
 | --- | --- |
 | `work_id` / 内部 `id` | 稳定权威SQL books.id，所有界面共用内部键；书签、进度和关联状态依赖它，不作为展示的内容书目ID。旧reader ID迁移为legacy alias并后端重映射。 |
 | `book_md5` | 各章规范分句用换行、各章之间双换行连接后取UTF-8 MD5，独立内容摘要；不是原文件字节或书名。实际分句边界变化会影响它。 |
-| `book_id` / `tts_book_id` | 当前版本内容地址：由唯一共享 `identity.book_id_from_md5` 以book_md5和规则版本/默认分句阈值的签名计算 `bk_...`。书籍正文或分句规则变化产生新ID；仅书名不参与。从authority/API读取，不在前端另算。旧 `bk_<book_md5>` 仅为历史兼容别名。 |
+| `book_id` / `tts_book_id` | 当前版本内容地址：由唯一共享 `identity.book_id_from_md5` 以book_md5和规则版本/默认分句阈值的签名计算 `bk_...`。书籍正文或分句规则变化产生新ID；仅书名不参与。托管书从authority/API读取，不在前端另算；临时文件预览仅使用与后端相同契约的离线v2镜像。旧 `bk_<book_md5>` 仅为经核验的历史兼容身份。 |
 | `chapter_md5` / `sentence_md5` | 章规范句或trim句文本摘要；用于跨版本精确定位，不等价声学缓存键。 |
 | `file_md5` / `text_md5` | 当前可导出UTF-8规范正文的字节摘要 / 统一换行、去首尾空白后全文摘要（含章卷标题）。旧原始文件字节MD5仅作为迁移证据。 |
 | `revision` | 当前权威正文revision，编辑/逐句取音频必须核验；失效409后重新载入，禁止旧请求覆写新版本。 |
@@ -51,6 +51,8 @@ flowchart TD
 | TTS数据 | 按当前内容ID生成派生章节/任务、共享压缩音频及manifest；旧音频可复用，不能把旧内容ID对到新正文。 |
 
 权威函数 `synthesis/src/novel_tts/services/identity.py:104 book_id_from_md5`、`:124 splitter_signature`。卷章解析防止漏缩进、以句末标点结束的普通正文误判卷/章；后端与浏览器回退规则同步，MD5_VERSION=4后重验，普通书实际未变的book_md5不变。后台权威分句 `synthesis/src/novel_tts/frontend/segment.py:245 split_text_to_segments` 与 `services/book_import.py:270 chapter_sentence_lines`。不得用前端独立正则改变边界或时间轴。
+
+**现行登记入口（2026-12-26）**：本机托管书通过 [ds2V2.html L3467 ensureRegistered](../reader_app/ds2V2.html#L3467) 持久合成时，走同一规范正文网关空POST（`canonical_ref`、`expected_md5`、`expected_book_id`），回读核验SQL修订、v2 ID和完整章节；不再使用浏览器章节PUT作为本机托管书兜底。直接打开的临时TXT保留预览/即时朗读，持久语料先加入书库。明确远端旧API兼容使用当前v2 ID及已核实句列表，返回ID/MD5失配拒绝。详细契约、历史同正文证明、实际浏览器及17项联合回归见 [统一书籍规约 §3.2](canonical-books.md#32-旧格式同正文证明及登记入口一致性现行2026-12-26)。
 
 ## 4. 修订、迁移和安全清理
 

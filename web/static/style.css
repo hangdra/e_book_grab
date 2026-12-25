@@ -5949,6 +5949,24 @@ input[type="checkbox"] {
 [data-local-books] p {font-size: 13px; margin: 8px 0;}
 .shared-row {display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 6px 0; overflow-wrap: anywhere;}
 .shared-row button {flex-shrink: 0;}
+[data-local-books="clean"] .shared-row{padding:10px 8px;border-bottom:1px solid var(--line,#ded8cb)}
+[data-local-books="clean"] .shared-row:last-child{border-bottom:0}
+[data-local-books="clean"] .shared-row>:is(button,a){flex:0 0 auto}
+.shared-book-main{flex:1;min-width:0;overflow-wrap:anywhere}
+.shared-book-heading{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:3px;font-size:13px}
+.shared-book-id{display:block;font-size:11px;color:var(--muted,#726b61);user-select:all;overflow-wrap:anywhere}
+.shared-book-membership,.shared-book-history{display:inline-flex;border-radius:999px;padding:2px 7px;font-size:11px;font-weight:650;white-space:nowrap;background:#f1ede5;color:#706450}
+.shared-book-membership[data-clean-membership="present"]{background:#e5f1e5;color:#286344}
+.shared-book-membership[data-clean-membership="absent"]{background:#fff0d7;color:#8b561b}
+.shared-book-history{background:#f4e9e1;color:#9a533a}
+.shared-book-alias-tag{display:inline-flex;border-radius:999px;padding:2px 7px;font-size:11px;font-weight:650;background:#e7edf5;color:#355979}
+.shared-book-legacy-id{font-size:11px;color:#526982;margin-top:4px;overflow-wrap:anywhere;user-select:all}
+.library-focus-status{margin:0 0 10px;background:#e8f4ea;border:1px solid #9ec7a8;border-radius:9px;padding:9px 12px;color:#286344;font-size:13px;overflow-wrap:anywhere}
+.library-focus-status[data-kind="warning"],.library-focus-status[data-kind="waiting"]{background:#fff4df;border-color:#e9c98e;color:#8b561b}
+.book-card.is-library-target,.book-card.is-library-target:hover{border-color:#378161;background:#f0faef;outline:2px solid #378161;outline-offset:2px;box-shadow:0 9px 24px #28634428;scroll-margin-block:20px}
+.book-card.is-library-target:focus{outline:3px solid #378161;outline-offset:2px}
+@media(max-width:560px){[data-local-books="clean"] .shared-row{flex-wrap:wrap;gap:6px}.shared-book-main{flex-basis:100%}}
+
 
 /* Full content fingerprint is selectable and wraps on narrow screens. */
 .book-md5-tag {font-family: ui-monospace, Consolas, monospace; height: auto; min-height: 22px;

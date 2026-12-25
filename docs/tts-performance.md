@@ -233,7 +233,7 @@ flowchart TD
 
 - **总览分母不同**：大百分比按任务已合格字数 / 目标字数；旁列保留句数、字数两种计量。端到端 RTF 用任务已执行秒数 × 1000 / `rtf_audio_ms`；推理 RTF 优先用本任务 `rtf`，无可用任务记录时明确注明「最近记录」。两者都是比值，越小越快，不是播放倍率。无有效音频分母不显示伪零。预计总时间、每千字耗时与重试明细可展开。
 - **操作日志位置（2026-12-25）**：在开始合成/停止合成/语句预切分/完成后关机复选框所在操作行正下方放置唯一操作日志折叠卡，位于速度和断点明细之前。保留原 `#log`、最多80行缓存、190px内部滚动、跟随底部/用户停留与选区保护；日志区可键盘聚焦，默认折叠。实际 DOM [batch.html L340 operationLog](../synthesis/web/batch.html#L340)、[L904 addLog](../synthesis/web/batch.html#L904)；隔离真实 Chromium 检查紧邻按钮组、无重复ID及长日志局部滚动，截图已核查。
-- **完成后自动关机复选框（2026-12-25）**：`#shutdownAfterBatch` 位于停止合成按钮后，操作日志紧邻整个操作行下方；桌面同行、窄屏独立整行，原生键盘/触摸可用，倒计时以橙色强调。仅服务端 `GET /api/v1/reader/batch/shutdown` 明确 `editable=true`、返回身份与当前已确认的运行中 `batch.id` 完全一致时可首次勾选；不为单书即时合成、远程访问、未知/旧 API 或停止收尾开放。自然成功且全部语料持久保存后，服务端进入60秒可取消倒计时，允许取消原任务设置，即使主合成已结束或页面重载；手动停止、异常或最终质检失败不会关机。新任务不继承；无本地存储恢复或默认勾选。
+- **完成后自动关机复选框（2026-12-25）**：`#shutdownAfterBatch` 位于停止合成按钮后，操作日志紧邻整个操作行下方；桌面同行、窄屏独立整行，原生键盘/触摸可用，倒计时以橙色强调。仅服务端 `GET /api/v1/reader/batch/shutdown` 明确 `editable=true`、返回身份与当前已确认的运行中 `batch.id` 完全一致时可首次勾选；不为单书即时合成、远程访问、未知/旧 API 或停止收尾开放。自然完成且重试、质检清单和有效语料持久保存、任务收尾均结束后，由服务端判定能否进入60秒可取消倒计时；仅已核实并保存的正常最终质检跳过不阻止关机，手动停止、真实异常、写入失败或未知缺失不触发。即使主合成已结束或页面重载，也可取消服务端已确认的倒计时。新任务不继承；无本地存储恢复或默认勾选。
 
   ```mermaid
   flowchart TD
@@ -251,9 +251,9 @@ flowchart TD
     R --> S
   ```
 
-  前端实现 [batch.html L333 shutdownOption](../synthesis/web/batch.html#L333)、[L3474 shutdownSnapshot / L3484 shutdownCanChange](../synthesis/web/batch.html#L3474)、[L3491 renderShutdown / L3524 acceptShutdownSnapshot](../synthesis/web/batch.html#L3491)、[L3540 observeShutdownJobs](../synthesis/web/batch.html#L3540)、[L3557 readShutdown / L3579 changeShutdown](../synthesis/web/batch.html#L3557)、[batch-progress.css L32–45](../synthesis/web/batch-progress.css#L32)。开始/停止任务同步设置本地锁，丢弃过时的 GET/POST 响应；服务端仍为最终权威。提交中不乐观勾选，成功后才在行内和日志给出“已设置合成完成后关机”/“已取消自动关机”。请求失败不自动重发 POST；读回状态且标明未确认。其他标签页改动时清除过期确认提示；读取断连会锁定并隐藏旧成功回执。独立控制面轮询：任务运行/已设置约4秒、空闲约10秒、旧接口约15秒，单在途 GET；倒计时每秒仅本地显示由服务端返回的剩余时间计算，不增加推理、SQL/覆盖率读取或GPU同步；GET/POST 超时5/8秒。最终关机只由服务端行为决定，前端计时不触发关机。
+  前端实现 [batch.html L333 shutdownOption](../synthesis/web/batch.html#L333)、[L3474 shutdownSnapshot / L3484 shutdownCanChange](../synthesis/web/batch.html#L3474)、[L3491 shutdownCancelableReason / L3495 renderShutdown / L3528 acceptShutdownSnapshot](../synthesis/web/batch.html#L3491)、[L3544 observeShutdownJobs](../synthesis/web/batch.html#L3544)、[L3561 readShutdown / L3583 changeShutdown](../synthesis/web/batch.html#L3561)、[batch-progress.css L32–45](../synthesis/web/batch-progress.css#L32)。开始/停止任务同步设置本地锁，丢弃过时的 GET/POST 响应；服务端仍为最终权威。提交中不乐观勾选，成功后才在行内和日志给出“已设置合成完成后关机”/“已取消自动关机”。请求失败不自动重发 POST；读回状态且标明未确认。其他标签页改动时清除过期确认提示；读取断连会锁定并隐藏旧成功回执。独立控制面轮询：任务运行/已设置约4秒、空闲约10秒、旧接口约15秒，单在途 GET；倒计时每秒仅本地显示由服务端返回的剩余时间计算，不增加推理、SQL/覆盖率读取或GPU同步；GET/POST 超时5/8秒。最终关机只由服务端行为决定，前端计时不触发关机。可编辑空闲、已设置、倒计时状态优先显示服务端原始 `reason`，其中最终跳过数量只采用服务端真实确认值，不从页面质检计数推断；补充反选取消提示。旧后端未返回新说明时使用保守通用文案，绝不擅自承诺质检跳过后仍会关机。
 
-  验证：[test_batch_shutdown_ui.py](../tests/test_batch_shutdown_ui.py) `BatchShutdownBrowserTest.test_browser` 真实 Windows Chromium 随机端口模拟服务（20.793秒），通过桌面1280×960及390×844窄屏截图、键盘原生勾选、保存期间防重复、成功日志、拒绝与错误任务响应、停止竞态、其他标签变化与临时读取失败、自然完成后重载/倒计时取消、新任务及重启不继承、远程/旧接口/单书锁。原看板、底端切换28次零跳动、目录及操作日志4项联合隔离回归通过（77.417秒，首25章68.8ms，六书包含错误重试1061.2ms，慢覆盖10秒不阻塞目录）。所有关机变更请求仅命中模拟数据，未执行真实系统关机或正式合成操作。
+  验证：[test_batch_shutdown_ui.py](../tests/test_batch_shutdown_ui.py) `BatchShutdownBrowserTest.test_browser` 真实 Windows Chromium 随机端口模拟服务（本次20.768秒），通过桌面1280×960及390×844窄屏截图、键盘原生勾选、保存期间防重复、成功日志、拒绝与错误任务响应、停止竞态、其他标签变化与临时读取失败、自然完成且服务端确认最终质检跳过10条的真实原因展示、旧后端无原因通用回退、写盘异常或未知缺失禁止操作、自然完成后重载/倒计时取消、新任务及重启不继承、远程/旧接口/单书锁。原看板、底端切换28次零跳动、目录及操作日志4项联合隔离回归通过（77.417秒，首25章68.8ms，六书包含错误重试1061.2ms，慢覆盖10秒不阻塞目录）。所有关机变更请求仅命中模拟数据，未执行真实系统关机或正式合成操作。
 - **一次看一个问题**：性能诊断的六个页签共享现有快照，点击或方向键切换都不发请求；收起整个诊断或页面不可见时继续沿用原有性能请求门控（4 秒定时检查）。编辑优化开关仍由原服务权限控制；质检清单维持原来的窗口与操作规则。鼠标悬停整行高亮并显示列名与值，数字/表头右对齐；窄屏每张长表可独立横向滚动，首列固定。
 - **标签稳定浏览（2026-12-25，现行）**：原来各页签按内容自然增高，切换长、短页签会改变整页高度，浏览器在页面底端被迫重新定位。现在诊断六项统一高度：桌面 `clamp(168px,100svh - 320px,620px)`（6等宽标签），窄屏 ≤680px 为 `clamp(168px,100svh - 360px,550px)`（3列两行，均兼容 `vh`）；预算包含顶部粘性复制工具栏及页底安全空间，避免标签被挡。面板本身上下滚动，长表格仍在各自容器内横向滚动、首列固定，稳定滚动条槽位。首次进入页签从顶部开始；切出记录该页签的 `scrollTop`，再返回恢复其位置（内容变短时由浏览器按可滚范围限制）。同页重复点击不重置位置，方向键/Home/End 使用 `preventScroll`，不会主动调用整页滚动；快照不重建面板或请求新接口。实现 [batch-progress.css L64–80](../synthesis/web/batch-progress.css#L64)、[移动版 L127–132](../synthesis/web/batch-progress.css#L127)、[batch-progress.js L8 activate](../synthesis/web/batch-progress.js#L8)，[batch-optimization.js L75 hide / L94 position / L117 show](../synthesis/web/batch-optimization.js#L75) 随可见滚动边界定位浮层，滚出锚点时关闭，Escape 明确关闭后不会因指针未移动而立即重新打开。
 - **质检清单归组（2026-12-25）**：上方慢速合格候选/尾部择优与质检不合格清单是同一个 `#qcReviewCard` 外框内的先后两块，而非“质量与复用”指标页签的一部分。后端缺少慢速统计时只隐藏 `#softRetryPanel` 指标区，历史清单仍可展开。原有失败清单每窗最多 100 条（低于500条显示上限）、跨窗选中最多200条，保留高度限额与分页/滑条、试听、标合格以及原有重试、删除、预约再生授权路径。分书进度保留在共享卡片下方；“质量与复用”页签只展示指标并提示上方清单。定位 [batch.html L346 qcReviewCard](../synthesis/web/batch.html#L346)、[renderSoftRetry L2788](../synthesis/web/batch.html#L2788)、[batch-progress.css L239](../synthesis/web/batch-progress.css#L239)。
@@ -1711,7 +1711,7 @@ flowchart TD
 
 ## 批量合成自然完成后正常关机（2026-12-25）
 
-**现行实现 / 隔离真实HTTP与虚拟计时器已验证：** 第5节合成进度只在用户主动勾选「合成任务完成后关机」并且后端确认时启用。默认不勾选，不落盘，不跨批次、不跨服务重启；Windows 专用，其他系统禁用。只有该任务真实自然成功结束、普通/重试/QC/压缩/持久化/发布及尾部处理全部成功并退出相关任务范围，才开启应用层60秒可取消倒计时。用户停止、异常、终态有未通过质检的句子或仍存在未完成的人工再生时不关机。
+**现行实现 / 隔离真实HTTP与虚拟计时器已验证：** 第5节合成进度只在用户主动勾选「合成任务完成后关机」并且后端确认时启用。默认不勾选，不落盘，不跨批次、不跨服务重启；Windows 专用，其他系统禁用。只有该任务真实自然处理完毕、所有可合格的语料和最终失败清单均已持久保存、尾部处理全部结束且相关任务退出，才开启应用层60秒可取消倒计时。已耗尽实际重试及适用最后救援的已知单句质检不合格（包括真实生成上限无EOS）允许作为最终跳过，不等同于运行异常；用户停止、未知遗漏、系统/写入异常、待处理重试或人工再生仍禁止关机。计划不追溯重新触发已经结束的旧任务。
 
 ```mermaid
 flowchart TD
@@ -1721,10 +1721,15 @@ flowchart TD
     B -- "是，反选" --> E["cancelled；应用内取消"]
     D --> F{"真正的批量工作线程已返回且作用域退出？"}
     F -- "尚未" --> D
-    F -- "人工停/失败/不同ID或持久记录未知" --> E
-    F -- "自然成功完成" --> G{"逐书任务记录、尾部再生与任务槽/模型作用域均确认？"}
+    F -- "人工停/系统异常/不同ID" --> E
+    F -- "自然处理结束" --> G{"批及子任务持久记录、尾部再生与任务槽/模型作用域均确认？"}
     G -- "否" --> E
-    G -- "是" --> H["countdown：60秒，本地进程单调计时"]
+    G -- "是，全部done" --> H["countdown：60秒，本地进程单调计时"]
+    G -- "是，completed_with_failures" --> Q{"全部计划块 = 已发布块 + 存在确切终态QC跳过块？"}
+    Q -- "否 / 缺失或未知" --> E
+    Q -- "是" --> V{"真实耗尽预算及救援；失败记录和本块其余句片引用已保存，无待重试/择优？"}
+    V -- "否" --> E
+    V -- "是" --> H
     H --> I{"反选、服务退出、新合成/朗读/维护？"}
     I -- "是" --> E
     I -- "否，时间未到" --> H
@@ -1738,10 +1743,18 @@ flowchart TD
 
 | 分支/状态 | 实际规则 |
 |---|---|
-| `idle` / `armed` | 只有当前内存中拥有批量任务槽、未请求停止、所有已知子任务未停止/失败的运行中批次可勾选。后端返回精确 task_id+armed+state+reason，重复勾选不新建计划；用户反选收到 `cancelled,armed=false` 的同任务确认。 |
-| `countdown` | 原始 `_run_batch` 已返回（包括其模型生命周期退出），不是按99.9%或页面状态估算。原任务必须 `status=done`、所有书done、无 stop_event/stop_requested/shared_error/待硬重试/待软择优；逐书已完成块数及本次task_id、status经持久记录回读核验，批终态ID/finished_at也需匹配；共享语料池必须可检查，人工定向再生 queued/running/prepared 或本次期间 failed 则否决。通过后60秒应用层倒计时仍armed、可取消。 |
-| `cancelled` | 批停止、单书停止、任务异常、`completed_with_failures`（即使其余语料已保存）、未确认终态保存、尾部失败或待发布、任务开始/结束竞态与服务退出均采取安全分支，不执行系统命令；新工作包括新批/单书、维护槽预约及独立朗读/预览/预热生命周期入口。仅当前仍可正常运行且未停的任务可再次主动勾选。 |
+| `idle` / `armed` | 只有当前内存中拥有批量任务槽、未请求停止、所有已知子任务未停止/异常中断的运行中批次可勾选；已自然处理完但存在最终QC失败的书不阻止其他尚在运行书籍勾选，最终仍需严格检查。后端返回精确 task_id+armed+state+reason，重复勾选不新建计划；用户反选收到 `cancelled,armed=false` 的同任务确认。 |
+| `countdown` | 原始 `_run_batch` 已返回（包括其模型生命周期退出），不是按99.9%或页面状态估算。原任务必须自然 `done` 或确切QC跳过的 `completed_with_failures`，无 stop_event/stop_requested/shared_error/待硬重试/待软择优。逐书本次task_id、status、总数与已完成块数、失败数、finished_at经持久记录回读核验，批终态ID、items、finished_at也需匹配；若有QC跳过还要逐块证明。共享语料池必须可检查，人工定向再生 queued/running/prepared 或本次期间 failed 则否决。通过后60秒应用层倒计时仍armed、可取消，reason 中包含实际最终跳过片段数，并明确失败清单已保存。 |
+| `cancelled` | 批停止、单书停止、任务异常、未确认终态或缺失语料、任意未知引擎错误、部分定向重试未选中缺失句片、尾部失败或待发布、任务开始/结束竞态与服务退出均采取安全分支，不执行系统命令；新工作包括新批/单书、维护槽预约及独立朗读/预览/预热生命周期入口。仅当前仍可正常运行且未停的任务可再次主动勾选。 |
 | `requested` / `failed` | 计时真正到期后再在共享准入锁内检查空闲并领取单次执行权；不会因为同一回调重复、旧计时器届时触发、刷新页面或失败而再次执行。系统命令失败/超时结果未知，提示手工检查，不自动重试；请求已发出后组件不尝试撤销系统中其他人的关机任务。 |
+
+**正常终态质检跳过的持久证据（仅武装且发生最终失败才执行额外检查）：**
+1. 每次真实分块发布、解决旧错误、释放断点、更新章节状态均完成后，在原写入锁中记录一次 `ctx.published_chunks` 的实际块编号。只存小的编号集合，不新增每帧、每句数据库查询。最终按每本书固定 `ctx.tasks` 校验：发布集合和实际 `failed_chunks` 互斥，其并集必须等于精确任务集合；发布数等于已保存job.done，失败ID集合与持久失败数、正式批ID/子task_id/书及音色版本完全一致。仅有失败数量相加、界面进度或字符串提示并不足够。
+2. 终态失败SQL事务一起发布 `failures`、退休实际 `retry_failures` 行。复用实际尝试seed历史、预算、同seed官方全预算恢复和最后B1救援完成记录，新增 `detail.terminal_retry_proof`（来源引擎、实际QC类别、预算和救援信息）；按计划记录 `detail.terminal_group_parts` 精确句片键与变体。终态缺证据、未耗尽、救援待处理、仅短Graph容量不足、非可归属实际QC、任意系统错误均不得关机。旧行不造证据，无法核对时保守取消。
+3. 每个失败块的全部预期句片必须恰好分为真实终态失败片段与持久引用片段。核对正文/章节/句/块hash、原scope/config/profile、part键/复用键/slot、owner/generation，以及SQL中现存引用对应资产/pack的实际采样数、范围和格式；成功块使用真实写入收据，不额外检查整库音频；只通过索引和必要的元数据读取，不读音频BLOB、不重新解码合成。真实失败记录仍保留可查看、可手动重试；并不删除语料或清空质检清单。选中任务仍有待硬重试或待软择优记录（即使内存计数错误为零）或人工再生失败/未发布均否决。
+4. 整个判断在实际任务线程返回后，与新任务的统一准入锁序列化；状态异常、读取/SQL超时或未知均取消。此读回只发生一次，不随页面轮询；普通未武装合成不做终态审计，正常全成功沿用已有轻量读回。
+
+**历史排查（已替代的旧规则）**：实际批次 `batch-1798184046240` 于2026-12-25 18:10:39自然结束，6本书中4本done，另2本确切最终QC失败共10片（9次终态时长不合格、1片真实1024帧无EOS），其余成功句片已保存，无剩余硬/软重试和人工再生。旧版一律拒绝 completed_with_failures，API明确返回 cancelled，故未请求Windows关机；不是操作系统命令失败。用户随后确认正常终态质检跳过也应关机，旧任务仍保持已取消。
 
 **关机接口/安全：** `GET /api/v1/reader/batch/shutdown` 只返回进程内 `{editable,task_id,armed,state,remaining_seconds,reason}`，非本机只返回禁用状态。POST 同路径严格 JSON `{task_id:string,armed:boolean}`（拒绝额外字段）；本机直接或正式回环代理（真实转发IP整链都需为回环）、可信 Host、与实际外层页面完全一致的 Origin（协议、主机和端口）、浏览器 `Sec-Fetch-Site: same-origin` 均需满足，缺少安全头/非JSON/跨站/远端403，不匹配批ID或不合法当前态409，参数无效422。浏览器同源fetch正常自动带安全头；不开放局域网远程关机。服务确认和每次取消写普通日志（仅任务ID/原因，不记录敏感IP），保证显示不是点击即假成功。历史公共ID仍是 `batch-数字`，同毫秒/时钟回拨也在BATCH锁中递增避碰；同时以实际内存批对象和计时器epoch核对，启动新任务默认未武装，旧页面和取消的旧timer不能重绑新计划。
 
@@ -1750,6 +1763,42 @@ flowchart TD
 **代码定位（2026-12-25）**：
 - [api/reader.py L325–400](../synthesis/src/novel_tts/api/reader.py#L325-L400) `BatchShutdownRequest/_shutdown_local/get_batch_shutdown/set_batch_shutdown` 严格权限和真实确认。
 - [services/batch_shutdown.py L28](../synthesis/src/novel_tts/services/batch_shutdown.py#L28) `_request_windows_shutdown` 唯一固定命令；[L52–229](../synthesis/src/novel_tts/services/batch_shutdown.py#L52-L229) `ShutdownPlan`、`configure`、`start_countdown`、`_fire`、`new_work/service_exit` 单次计划状态机。
-- [services/library.py:_new_batch_id L2178](../synthesis/src/novel_tts/services/library.py#L2178) 公共ID保留数字格式，[_shutdown_batch_eligibility/configure_batch_shutdown/_shutdown_final_reason/_shutdown_tail_reason/_run_batch_worker L2992–3111](../synthesis/src/novel_tts/services/library.py#L2992-L3111) 真实任务与收尾、持久终态检查；`start_batch_job` L3113 传入真实线程，`stop_batch_job` L3289、`stop_job` L1655 自动反选。统一预约 `try_acquire_generation_slot` L1346 与 [engines/lifecycle.py:task L71](../synthesis/src/novel_tts/engines/lifecycle.py#L71) 进入工作时取消倒计时；[api/app.py:lifespan L24–40](../synthesis/src/novel_tts/api/app.py#L24-L40) 服务退出取消。
+- [services/library.py:_new_batch_id L2178](../synthesis/src/novel_tts/services/library.py#L2178) 公共ID保留数字格式，[_shutdown_batch_eligibility/configure_batch_shutdown/_shutdown_final_reason/_shutdown_tail_reason/_run_batch_worker L2992–3125](../synthesis/src/novel_tts/services/library.py#L2992-L3125) 真实任务与收尾、持久终态检查；`start_batch_job` L3127 传入真实线程，`stop_batch_job` L3303、`stop_job` L1655 自动反选。统一预约 `try_acquire_generation_slot` L1346 与 [engines/lifecycle.py:task L71](../synthesis/src/novel_tts/engines/lifecycle.py#L71) 进入工作时取消倒计时；[api/app.py:lifespan L24–40](../synthesis/src/novel_tts/api/app.py#L24-L40) 服务退出取消。
 
-**隔离验收：** Windows 低优先级CPU、独立系统TEMP、Mock合成、真实FastAPI TestClient和真实批后台线程；绝不执行系统关机。虚拟monotonic时钟/可强制触发旧回调的fake timer/注入runner验证60秒、提前触发延期、单次命令、失败不重试、新工作及服务退出、重复请求、同源/跨站/远程/伪造转发头、多任务ID和时钟回拨。真实mock批次经实际QC、压缩、持久化、写块，受控门控验证停止合成/单书停止/写盘阶段/单书停止与arm竞态、正常尾部延迟、最终QC失败/后台写盘异常/批或子任务终态文件未保存/人工再生失败及未发布时不关机。固定OS命令参数测试完全patch subprocess，显式禁用测试环境的真实关机。最终下面组合 **66/66通过，11.981s**：`python -m unittest tests.test_batch_shutdown tests.test_performance_flag_lock tests.test_gpu_lifecycle tests.test_reader_failures tests.test_quality_review tests.test_chapter_catalog tests.test_tts_canonical_snapshot tests.test_engine_observation -v`。20项新关机安全测试，其余验证旧任务代际、停止恢复、性能锁、人工认可尾部再生、章节目录和实时统计。此处证据是模拟操作系统调用与真实Mock业务链路，通过后方可部署；未在生产执行关机、勾选关机或变更实时合成任务。
+- [library.py:_run_contexts/_save_worker 已发布收据 L4113](../synthesis/src/novel_tts/services/library.py#L4113)、[shutdown_completion.py:_valid_exhaustion L27 / _failed_chunk_plan L94 / verify_qc_skips L129](../synthesis/src/novel_tts/services/shutdown_completion.py#L27) 是新增的终态QC资格核验；[failure_store.py:record L100](../synthesis/src/novel_tts/services/failure_store.py#L100) 同事务复制实际重试证据，[synth.py:_report_terminal L2958 / _defer_hard_locked L3018](../synthesis/src/novel_tts/services/synth.py#L2958) 提供实际计划和QC来源；[batch_shutdown.py:start_countdown L170](../synthesis/src/novel_tts/services/batch_shutdown.py#L170) 返回实际跳过数。
+
+**隔离验收（初版历史记录）**：Windows 低优先级CPU、独立系统TEMP、Mock合成、真实FastAPI TestClient和真实批后台线程；绝不执行系统关机。虚拟monotonic时钟/可强制触发旧回调的fake timer/注入runner验证60秒、提前触发延期、单次命令、失败不重试、新工作及服务退出、重复请求、同源/跨站/远程/伪造转发头、多任务ID和时钟回拨。真实mock批次经实际QC、压缩、持久化、写块，受控门控验证停止合成/单书停止/写盘阶段/单书停止与arm竞态、正常尾部延迟、最终QC失败/后台写盘异常/批或子任务终态文件未保存/人工再生失败及未发布时不关机。固定OS命令参数测试完全patch subprocess，显式禁用测试环境的真实关机。最终下面组合 **66/66通过，11.981s**：`python -m unittest tests.test_batch_shutdown tests.test_performance_flag_lock tests.test_gpu_lifecycle tests.test_reader_failures tests.test_quality_review tests.test_chapter_catalog tests.test_tts_canonical_snapshot tests.test_engine_observation -v`。20项新关机安全测试，其余验证旧任务代际、停止恢复、性能锁、人工认可尾部再生、章节目录和实时统计。此处证据是模拟操作系统调用与真实Mock业务链路，通过后方可部署；未在生产执行关机、勾选关机或变更实时合成任务。
+
+**更新后验证（2026-12-25）**：实际FastAPI TestClient两书混合10条最终失败和正常发布分块，计时器从实际工作线程结束才开始，虚拟60秒单次调用；模拟新服务进程清空内存、保持真实隔离SQLite，原批不能重新设置关机，真实质量清单API仍返回10条；真实重试入口重试其中一条成功解决，剩余9条。另验证实际noEOS、源引擎系统错误、未知缺失块、失败块缺失成功句片、终态证明丢失、硬/软待重试数据存在但内存计数为0、最终SQL提交/批保存/子任务保存失败、停止/重启/尾部工作等均正确处理。针对最终B1救援证明测试其实际唯一seed、同seed全预算恢复及普通预算完整，待提交/未执行/错误B/未知来源不能通过。另以Qwen3TTS名称的CPU假引擎（模型调用及显存探测均被替换）通过真实批量API验证2条失败耗尽额外B1 full-budget救援后，真实终态证明才满足关闭资格。最终实测组合79/79（14.450秒），其中33项关机专项；此轮未执行真实系统关机或正式服务操作。
+
+
+## 批量合成无待处理数据的快速返回（2026-12-26；现行）
+
+```mermaid
+flowchart TD
+    A["POST /api/v1/reader/batch/job"] --> B{"没有勾选 / 明确空章节列表？"}
+    B -- 是 --> N["no_op: empty_selection"]
+    B -- 否 --> C{"正在运行或手动指定重试 / 覆盖？"}
+    C -- 是 --> D["保持原任务互斥、接续、重试或覆盖逻辑"]
+    C -- 否 --> E["只读锁内按当前书目与音色语速版本检查正式发布凭证"]
+    E --> F{"章块范围、正文 hash、真实索引和资产引用全部吻合？"}
+    F -- 否 --> D
+    F -- 是 --> G{"本次范围还有待处理质检/断点/定向再生，或结果未知？"}
+    G -- 是 --> D
+    G -- 否 --> H["no_op: already_complete"]
+    H --> I["保留上次任务/统计，不取生成槽，不开模型，不建立关机计划"]
+    N --> I
+```
+
+| 条件 | 判定及边界 |
+|---|---|
+| 空选 | `books=[]` 或批任务项明确 `chapters=[]` 是未选择；省略/null 仍表示整本。不创建任务。页面未勾选时按钮继续禁用。 |
+| 整批已发布 | 不采信 UI 100% 或总句数。精准校验当前书籍/章节/voice+speed variant、原分块范围和组 hash；原始版 chapter summary 写在 manifest 后，是已发布凭证；检查 manifest 实际存在和异常更新，旧物理块检查实体文件，虚拟块以 SQLite owner+generation 的全部 position/资产和 pack 样本边界/格式/实际长度核验。不会解码、读取音频 BLOB 或调用模型。 |
+| 已有语料配置 | 沿用原业务：同一音色+语速的已合格发布音频不会因切换输出格式或默认采样设置而自动覆盖。不把其他音色/语速、另一书相同文本的全局可复用资产、不曾发布的持久断点当作已完成。明确覆盖或精准重试必须走原入口。 |
+| 未完成/未知 | 发现缺块、引用缺损、未解决质检、硬/软待处理断点或人工定向再生，不返回 no_op；保留原处理流程。已确认损坏的正式块强制纳入原计划，防止旧 TTL 覆盖真实缺损。 |
+| 缓存 | 仅缓存一个已成功验证的范围（最多 65536 块）；长连接 SQLite `PRAGMA data_version` 核实实际外部提交版本 + 当前书/章块读取与 summary/manifest stat 凭证。真实 SQL 修改即失效，不能仅凭计数不变判断；首次或库变更进行完整冷校验。待处理状态每次重新核实。 |
+| 返回与关机 | 200 JSON `status:"noop",no_op:true,reason,message,book_count,chapter_count,published_chunks,running:false`，没有新任务 ID。此前任务记录、统计、关机计划保持原状态。前端真实请求期间显示“正在检查已有语料”；无任务则显示“无需合成”，不清空上次日志、不进入轮询或关机流程。 |
+
+实现定位（2026-12-26）：`synthesis/src/novel_tts/api/reader.py` `BatchJobRequest/start_batch_job`；`synthesis/src/novel_tts/services/library.py:3154 start_batch_job` 在显存查询/任务准备前，通过注册与生命周期的只读互斥调用 `services/batch_admission.py:inspect`，`_published_refs/_scan_refs` 只读批量验证。原 `_batch_plan_item/_prepare_book_job/_build_tasks` 接收明确损坏块以确保其进入正常处理。页面 `synthesis/web/batch.html:3208 startJob` 识别 no_op 回执。
+
+**隔离实测**：Windows，mock 引擎实际发布共享池资产及真实 FastAPI/Chromium，`tests.test_batch_noop`、`tests.test_batch_noop_ui` 等；包含已发布2书2章（约6.6ms，不进入前端/模型/显存查询/保存任务路径）、前端显示覆盖率未知仍由后端正确判定、另一书同句未发布不跳过、不同音色、显式覆盖和精准重试、同一数据量下替换 refs position 后热缓存失效、manifest 丢失、待处理状态、关机保护。生产仅只读抽查：《听雪楼》109章/2937块约1.206s首次核验；《遮天》1821章/20778块冷校验7.742s，连续复查489.2ms，两次共一次完整 SQL 引用扫描。超大书首次或实际库变更仍有元数据核验成本，不承诺首次瞬时完成；不执行合成、不修改生产语料、不触发关机。

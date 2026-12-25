@@ -202,6 +202,38 @@ def valid(manifest, cached=False):
                 _VALID_CACHE.popitem(last=False)
     return yes
 
+def valid_many(manifests, *, cached=True):
+    """Reuse existing per-generation TTL and batch only actual cold misses."""
+    manifests=list(manifests)
+    results=[False]*len(manifests);misses=[]
+    root_key=str(root());now=time.monotonic()
+    with _VALID_LOCK:
+        for i,m in enumerate(manifests):
+            if not is_virtual(m):continue
+            key=(root_key,m.get("pool_owner"),m.get("pool_generation"))
+            prior=_VALID_CACHE.get(key) if cached else None
+            if prior and now-prior[0]<120:
+                results[i]=prior[1];_VALID_CACHE.move_to_end(key)
+            else:misses.append((i,key,m))
+    if len(misses)==1:
+        i,_,m=misses[0];results[i]=valid(m,cached=cached)
+        return results
+    if not misses:return results
+    try:pool=get_pool()
+    except (OSError,ValueError,sqlite3.Error):pool=None
+    for start in range(0,len(misses),128):
+        block=misses[start:start+128]
+        values=pool.validate_manifests([m for _,_,m in block]) if pool else [False]*len(block)
+        for (i,_,_),value in zip(block,values):results[i]=value
+        if cached:
+            with _VALID_LOCK:
+                tick=time.monotonic()
+                for (_,key,_),value in zip(block,values):
+                    _VALID_CACHE[key]=(tick,value);_VALID_CACHE.move_to_end(key)
+                while len(_VALID_CACHE)>8192:_VALID_CACHE.popitem(last=False)
+    return results
+
+
 def release(manifest, path):
     # Only release refs of a real manifest that belonged to this exact path.
     # Archived manifests retain their original refs; never infer from book title.

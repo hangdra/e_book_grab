@@ -88,7 +88,7 @@ class ReaderDBBridgeTests(ApiTestBase):
         old_id=snap["book_id"]
         new=self.service.canonical_commit(snap["work_id"],snap["revision"],snap["text"].replace("第一句","新句"))
         rows=[{"book_id":old_id,"md5":snap["book_md5"],"name":"旧版"},
-              {"book_id":new["book_id"],"md5":new["book_md5"],"variants":2,"name":"合成显示名","canonical_ref":new["work_id"],"canonical_revision":new["revision"]}]
+              {"book_id":new["book_id"],"md5":new["book_md5"],"variants":2,"name":"合成显示名","canonical_ref":new["work_id"],"canonical_revision":new["revision"],"id_version":2}]
         class Worker(BaseHTTPRequestHandler):
             def do_GET(worker):
                 body=json.dumps({"books":rows},ensure_ascii=False).encode("utf-8")
@@ -111,6 +111,9 @@ class ReaderDBBridgeTests(ApiTestBase):
             self.assertTrue(current["registered"])
             self.assertEqual(current["variants"],2)
             self.assertEqual([r["book_id"] for r in data["historical_books"]],[old_id])
+            rows[-1].pop("id_version")
+            self.assertFalse(self.get("/api/v1/reader/books").json()["books"][0]["registered"])
+            rows[-1]["id_version"]=2
             rows[-1]["canonical_revision"]="0"*64
             data=self.get("/api/v1/reader/books").json()
             self.assertFalse(data["books"][0]["registered"])

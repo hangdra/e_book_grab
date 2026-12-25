@@ -315,3 +315,105 @@ flowchart TD
 | 删除 | `library.delete_corpus/_delete_corpus_idle`（7304、7315行）及 `corpus_inventory.release_scope`（146行）。占用非阻塞合成槽，拒绝有活动块文件租约和目录归属不唯一的操作；只清所选范围，包括该范围的旧配置和未定稿断点。删除断点与其无引用资产在同一 SQL 事务完成；其他书、其他章节、其他音色或暂存中引用的音频不会被回收。旧块与正式清单继续各走原删除流程，跨文件和数据库不是单一事务；保留电子书登记，磁盘空间不是逻辑字节数的简单差。 |
 
 **隔离验收。** Windows，系统临时数据库、独立浏览器配置及随机高端口，运行 `python -B -m unittest tests.test_corpus_sql_inventory tests.test_chapter_checkpoint_coverage tests.test_shared_pool_library tests.test_synthesis_pool_audio tests.test_pool_migration_apply tests.test_quality_issues -q` 共24项通过。覆盖书目/章级只读查询（拒绝 BLOB 读取仍可列出）、WAV 与原生 Ogg/Opus、错键/旧代/未定稿不可试听、同一范围发布后去重、游标翻页、活动任务拒删、按章/整音色删除、跨书共享存活和最后引用释放。无头 Chromium 从 `/tts/corpus` 点击章标签并实际加载音频到可播放状态，验证取消/确认删除及另一书的引用保留。测试不包含真实书库删除、GPU 重跑、生产服务器重启或主观音质评测。
+
+
+### 7.4 朗读数据弹层与语料管理的目录先行（2026-12-25，现行）
+
+**范围**：`/manage` → 电子书「朗读数据」弹层和 `/tts/corpus`。目录、语料覆盖率和动作分开加载；没有精确统计不是0%、不是没有语料，更不能据此删除。
+
+```mermaid
+flowchart TD
+  A["打开页面/朗读数据弹层"] --> B["立即呈现容器"]
+  B --> C{"入口"}
+  C -- manage --> D["轻量章节目录：权威SQL修订头 + 匹配的身份摘要"]
+  C -- corpus --> E["已登记书本/音色目录：不审核资产"]
+  D --> F["展示目录；等待本地/远端矩阵，独立接回活动任务"]
+  E --> G["展示书目录；当前书章节目录优先"]
+  G --> H["单个精确统计请求队列：当前书明细→余书逐本汇总"]
+  F --> I{"语料状态真实确认？"}
+  H --> J["文本hash核对→批量元数据检验→持久句级覆盖"]
+  J --> I
+  I -- "成功" --> K["显示实际覆盖/时长/字节；允许原本合法操作"]
+  I -- "未到/异常" --> L["统计中或失败；保持目录，禁用未知状态删除/试听/下载"]
+  K --> M["点击试听时按精确引用加载音频；删除仍经原服务端校验"]
+```
+
+| 接口/分支 |实际执行与约束 |
+|---|---|
+| `GET /api/library/books/{id}/readaloud/directory` | 返回书籍及章节ID、标题、MD5、字句数，不扫描朗读目录、本地索引、远端服务或音频资产。正文暂时不可读取时保留原身份错误，不假装合格。 |
+| `GET /api/library/books/{id}/readaloud/corpora` | 保持旧的本地语料与远端书/章MD5跨版本匹配、各音色、下载/删除能力；仅供朗读数据矩阵。规范书籍先读当前SQL权威revision，再要求已缓存摘要同时匹配revision、整书/文件/文本MD5、分句/MD5规则版本。命中直接使用，不重新render整书或分句；缺失、修订变动、不完整仍回退真实身份流程。不会改变任何书目、替换、更改内容或正文解析规则。 |
+| `GET /api/v1/reader/corpus?directory_only=true` | 现有登记书本及音色基本元数据、数量、生成/删除忙状态。无完整块、断点、共享池审核，无旧正文身份迁移；`directory_only=true,stats_known=false`，不返回猜测的统计值。 |
+| `GET /api/v1/reader/books/{id}/corpus?directory_only=true` | 仅当前书的已登记章节目录和音色身份，不检查发布块、语料候选、旧中间文件。 |
+| `GET /api/v1/reader/books/{id}/corpus?summary_only=true` | 同一精确后端统计的单书汇总，不返回全章音色矩阵；进入页先明细当前书，再逐本回填。旧接口不带参数仍返回原完整精确结果；两种模式互斥。 |
+| 未完成或失败的统计 | 前端明确显示「后台核对」「待核对」「统计失败」；书目总汇总仅在全部确认后显示，不把未获得状态写为零。此时未核对对象不允许危险动作；已经核对对象继续按原实际生成/维护权限。服务端原试听、下载、删除验证不变。跨书切换、刷新、弹层关闭后用请求代际和对象身份丢弃迟到响应；语料页后台精确读取单在途，不新增每帧轮询。旧后端忽略查询参数时仍可使用已返回的精确数据。 |
+
+**精确发布块验证优化**：旧 `pool_corpus.valid` 每块分别连接两次SQL检查owner及每个资产几何。现在 `variant_stats` 每批最多128章节或累计512虚拟块后处理；先用章节/块正文hash和有效范围筛出正确候选，`valid_many` 继续复用原120秒、最多8192项的代际缓存；只有真实冷缺失才做 `AssetPool.validate_manifests`。每次SQL只验证最多128块，资产键按400个参数拆分，owner/generation用索引查真实引用；同一有界只读事务，核对版本、采样率、gain、位置、样本计数、资产和pack范围、SQL记录的BLOB长度与bytes，不取BLOB数据、不解码音频。保持旧合法/无效判据；无效、缺失、异常仍拒绝计算为覆盖。单独一个冷块仍调用原验证路径。写入线程不新增逐帧查询，只有原本需要确认的块走此验证。已持久/已发布互斥、待择优显示、按书章音色删除和共享引用生命周期保持7.3规则。
+
+**源码定位**：
+- [reader_app/server.py:4068–4082](../reader_app/server.py#L4068) `corpus_identity_for_book/readaloud_corpus_directory/readaloud_corpora`；[shelf.py:732](../reader_app/shelf.py#L732) `Shelf.corpus_identity_for_book`；[ebook_crawler/service.py:4899](../ebook_crawler/service.py#L4899) `canonical_summary` 使用 canonical SQL 当前修订头。 [manage.html:3419/3518/3544](../reader_app/web/manage.html#L3419) `openVoicesDialog/renderVoicesDirectory/loadVoicesCorpora`。
+- [library.py:1203/1243](../synthesis/src/novel_tts/services/library.py#L1203) `_chunk_candidates/_valid_chunks`；[L5798](../synthesis/src/novel_tts/services/library.py#L5798) `variant_stats`；[L7405–7453](../synthesis/src/novel_tts/services/library.py#L7405) `_corpus_book_row/corpus_overview/corpus_book_summary/corpus_detail`；[pool_corpus.py:205](../synthesis/src/novel_tts/services/pool_corpus.py#L205) `valid_many`、[asset_pool.py:1118](../synthesis/src/novel_tts/services/asset_pool.py#L1118) `validate_manifests`。 [corpus.html:270/707/716/783](../synthesis/web/corpus.html#L270) `queueStats/renderDirectory/loadDetail/loadOverview`。
+
+**实机及隔离验证**（2026-12-25，Windows，生产只读/未改实际任务）：
+
+| 样本/口径 | 修改前 | 修改后 |
+|---|---:|---:|
+| 生产热缓存 `/tts/corpus` 旧全书汇总（7本） | 405 ms | 尚未重新部署；不冒称正式接口实测 |
+| 生产《遮天》1821章旧 manage完整语料弹层接口（2.07 MB） | 3908 ms | 尚未重新部署；新版隔离浏览器见下 |
+| 同书19,937,251字节的权威SQL身份读（真实mode=ro、已缓存，逐章MD5与字句数完全一致） | 全书render+parse 3025.20 ms | 当前修订头＋缓存摘要 1.11 ms |
+| 同书512真实已发布块/5351句片引用，旧owner+validate vs 新有界批校验 | 941.42 ms | 166.17 ms（5.67倍，512/512相同） |
+| TEMP实际SQLite 516个配方（含无效owner、count和rate） | 817.21 ms | 8.30 ms，全部判定相同；修改byte长度后仍拒绝 |
+| 真实Chromium隔离页面，精确统计故意阻塞 | 旧入口等待完整统计才显示 | `/tts/corpus` 目录95.76 ms、`/manage` 点击后目录71.11 ms，活动任务和精确语料的阻塞解除之前即显示可定位章节 |
+
+测试 [test_corpus_sql_inventory.py](../tests/test_corpus_sql_inventory.py) 真实API目录分支禁用校验和池访问、单书汇总与明细一致、旧语料/句片试听、待择优与删除安全；[test_manage_corpus_loading.py](../tests/test_manage_corpus_loading.py) 实际隔离网关及Chromium、权威书版变化后更新摘要再复用、无误显示未知数据、加载期间选章保持、等待中的活动任务不阻塞弹层。专项8/8通过（5.755s）；最终真实网关、语料覆盖/试听/删除/迁移、canonical及章目录联合回归53/53项通过（16.323s，重复实测Chromium目录99.69ms及管理弹层71.54ms，516配方815.54→8.44ms）；各次测试有重叠，不累计。所有测试数据为TEMP原创占位文本/波形；生产测量仅SQL mode=ro，不调用真实语料试听、删除、生成及服务重启。
+
+### 7.5 数据库查看与历史版本的显式清理入口（2026-12-26）
+
+后端权威归属、精确删除范围、事务、引用保护及性能索引见独立专题 [corpus-data.md](corpus-data.md)。本节只记录两个页面如何使用同一个接口，不再实现第二套删除逻辑。
+
+```mermaid
+flowchart TD
+    A["语料管理 /tts/corpus · 查看数据"] --> B["按需分页读取数据库书目（每页50）"]
+    H["批量合成 /tts/batch · 历史版本 · 删除"] --> T["携带真实历史注册 book_id 跳转同一清理弹窗"]
+    T --> C["精确目标查询，只显示/预选目标，不选择其他书"]
+    B --> V["先渲染轻量书目；未核验引用/数量未知"]
+    C --> V
+    V --> W["后台单并发精确书ID验证；历史优先，已核实行可用"]
+    W --> D{"服务端确认有可删除范围？"}
+    D -- "未知 / 当前规范书目 / 受保护" --> E["不可勾选，显示原因"]
+    D -- "验证孤立、阅读/清洗均无引用" --> F["普通列表默认勾选已加载的安全项"]
+    D -- "已验证同内容旧登记可删" --> G["普通列表默认不选；手动选或历史指定目标才预选"]
+    D -- "已严格证明独立同源旧分句范围可删" --> GS["任何入口都不默认勾选；由用户手动选择"]
+    GS --> I
+    F --> I["按所选精确 book_id 请求删除预览"]
+    G --> I
+    I --> J{"全部身份/资格及双token从服务端确认？"}
+    J -- 否 --> E
+    J -- 是 --> K["列每书语料引用/资产/共享保护与总引用；尚未删除"]
+    K -- "取消或改变选择" --> I
+    K -- "用户显式确认" --> L["一次POST确认；等待服务器重新验证、执行"]
+    L --> M{"已收到每条执行结果？"}
+    M -- "确认/部分成功" --> N["显示逐书实际回收/保护结果；重新读取；可返回batch刷新"]
+    M -- "网络/状态未知" --> O["禁止重发；先重新读取真实数据库再手动选择"]
+```
+
+| 页面字段/动作 | 实际规则 |
+|---|---|
+| `查看数据` 弹窗 | 仅点击才请求 `GET /api/local-books/corpus-data?page=1&page_size=50`；正常进入语料页不加载额外数据库书目。首个 GET 只渲染轻量目录：`verification_pending/counts_pending=true` 时行禁选、后台加载提示，尚不确定的数量用“—”，不是0；`active_blocked=null` 视为未确认空闲，暂不允许删除。按真实 book_id 单并发请求 `GET /api/local-books/corpus-data?book_id=...&verify=1`，历史归属优先，其次当前书的计数。精确核验返回行 identity(book_id,book_md5,work_id) 完全一致、数量/归属均已核实才更新选择资格；HTTP出错、对象变更、数量仍未知则保守禁选，显示原因，手动重新读取。关联语料是发布句片引用+SQL断点+传统音频部分的实际个数；独立资产及其他书/暂存/QC保护资产按每本书去重展示。 |
+| 书库关系与可删除性 | `cleaning_relation/reader_relation` 按 `direct/same_content/same_source/historical/unknown/none` 分别显示直接引用、同正文旧ID、同源旧分句、历史关联、待核实、无引用；两个 `*_reference` 只表示直接关系。书籍真实引用不再与同源、同章节正文混淆。非直接引用仍可能受保护，必须独立按 `reference_status/eligible/default_selected` 判定；孤立状态却出现非none关系或存在direct关系均拒绝选择。 当后端额外证明原始独立源文件与当前SQL逐字节一致、旧登记归属及其删除范围安全，才可返回 `reference_status=same_source` 且 `eligible=true/default_selected=false`。此状态还须两库直接引用均明确false、关系仅为none/same_source且至少一项same_source；否则拒绝勾选。零语料/零资产不构成安全证明。旧接口只有歧义布尔值时显示“有匹配（旧接口未区分直接引用）”，不冒称直接引用。 |
+| 选择 | 默认仅服务返回 eligible 和 default_selected 都为true、阅读及清洗引用明确为false、确认为孤立的可删项。已核实同正文旧重复登记可手动选择，但普通列表不默认勾；已严格核实独立同源旧分句可手动勾选，包括精确历史入口也不得预选（用户显式选择后允许预览）。当前书、未确认及受保护登记禁止选。分页显示已加载/总数/未加载，未加载项不加入操作；每次至多100本，超过需分批。刷新/重开保留相同身份的用户选择意图；未确认行先不选，后台核验完成后才根据原意图或未触碰的默认规则处理（全取消包括当前已加载但未核实的行）。预览期间暂停新核验、拒绝其迟到结果，选择范围固定；取消预览继续剩余核查。关闭/刷新/重开使旧核验代际失效：已发出的一个只读请求自然结束且丢弃旧代际结果，不再启动旧清单队列，避免浏览器Abort导致服务器仍扫描同时又发新请求。新目录立即渲染；选择修改使旧预览失效。 |
+| 历史版本 | `/tts/batch` 历史行的“删除”只是跳转 `/tts/corpus?cleanup_book_id=精确历史注册ID&from=batch`。使用历史登记真实 book_id，而不是可能指向当前统一正文的 tts_book_id/别名或 work_id。目标目录 `GET /api/local-books/corpus-data?book_id=...` 之后后台 `&verify=1` 复核，仅对精确身份一致的结果操作；若返回其他ID或多条记录即拒绝；只能操作该目标；同源旧分句必须手动勾选，不自动预选。不加载其它书、不触发合成。可返回批量合成刷新历史清单，也可显式切换为全部数据；直接输入URL指定当前/未知ID同样受保护。 |
+| 删除预览 | `POST /api/local-books/corpus-data/preview` 仅上传所选 book_ids，不执行删除。显示各书实际关联引用、独立、保护、预估回收及旧文件/正文占用，并列总关联引用。各书独立资产可能共享，若服务没有返回跨书去重合计则明确“不直接相加”；不会把逐书资产计数冒充跨书实际回收数。必须每条 eligible=true、原所选身份(book_id,book_md5,work_id)及两份服务token均完整一致才显示可操作确认。 |
+| 显式确认和结果 | 唯一删除请求是 `POST /api/local-books/corpus-data/delete`，包含 confirm:true 与上一份预览的精确 book_id/work_id/book_md5/token/reader_token。等待长请求期间禁用再次点击、修改及关闭弹窗（不假造服务器实时进度、不按秒轮询）。逐书展示 completed/reason、实返回收资产、保留保护资产、移除索引键、音频包、数据库内语料字节和保留质检记录。部分结果失败需重新选择和预览，不自动延伸权限或重试；网络/不完整结果标记未确认，强制重新读取才允许新的选择，已尝试项不自动重新勾选。确认收到结果后按需刷新清单及语料目录。 |
+| 共享、安全 | 删除资格及最终回收只由后端权威关系与真实引用判定。页面的“确认”不是按名称/MD5猜测，也不能单独授权当前正文、修改合成任务或删除共享音频。首屏目录与每项核查分离，后台最多单个核验请求，无定时轮询或音频BLOB读取，不增加合成热路径查询；关闭弹窗停止安排新核验。后台维护/合成忙或未确认空闲时禁止删除（核查/重新读取状态才恢复）。 |
+
+**源码位置**：[`synthesis/web/corpus.html` L347/L374](../synthesis/web/corpus.html#L347) `rowDataSafe/applyDataChoice`；[L465/L533/L562/L566/L612](../synthesis/web/corpus.html#L434) `renderCorpusData/verifyNextCorpusData/closeCorpusDataRead/loadCorpusData/openCorpusData` 目录分页、串行核验、代际、显式默认及精确目标；[L648/L688/L722](../synthesis/web/corpus.html#L615) `dataExactPreview/previewCorpusDataDelete/executeCorpusDataDelete` 双token与确认结果。[`synthesis/web/batch.html` L1133–1154](../synthesis/web/batch.html#L1133) `renderHistoricalBooks` 只生成历史真实注册ID链接；返回页重新读取目录。[后端接口及实现](corpus-data.md)。
+
+**实际验收**：
+- [`tests/test_corpus_data_ui.py`](../tests/test_corpus_data_ui.py) 实际Chromium + 独立随机端口模拟API：初始语料页不触发清理查询，55条分页、173条规模及100本上限、保护/未知不勾选、同内容旧版手动选择、重新读取保留用户取消、预览变更/取消、唯一确认、部分失败和结果未知禁止重发、窄屏表格滚动；真实batch历史按钮使用实际注册ID（模拟 tts_book_id 指向当前书也不误选），确认后返回刷新，直接当前ID仍不可删。实际后端API与该浏览器组合11/11通过（4.302秒），既有语料/朗读弹层/canonical/batch页面11/11通过（49.293秒）；组合有重叠不累计。
+- 同测试文件 `ActualCorpusDataBrowserTest` 使用实际AdminServer、实际FastAPI worker、真实SQLite与隔离TEMP文件：Chromium点击真实批量合成历史行→实际精确库存→真实只读预览（旧文件与登记仍存在）→显式确认→仅指定历史登记及TEMP源文件清理；当前规范SQL正文、对应当前worker登记及独立孤立书均存活；返回实际批量合成历史版本刷新。专项1/1通过（2.362秒），最终两浏览器与实际后端/注册联合20/20通过（6.478秒，含前述重叠注册回归）。此处确实执行删除，但**只针对本测试独立创建的TEMP数据库/原创文字**，未对真实用户数据库、文件或语料执行任何删除，没有重启正式服务。
+
+**渐进加载回归（2026-12-26）**：已部署旧清理面板真实数据库首次 GET 曾耗时30.499秒，目录与完整归属证明/语料核查串在一起。以上规则替代此前一次GET等待全页的策略。新增 `CorpusDataUITest.test_progressive_verification_does_not_block_or_reselect` 真实Chromium及六书模拟API：故意挂起后台核验时目录76.3ms可见，未知计数不填0、已核实项目可发预览；预览冻结范围、取消继续、全取消后在飞核验不得自动重选、快速关闭重开旧响应无效、错身份及503均禁选、验证优先历史且峰值1个核验请求。与原分页/选择/确认回归2/2通过（3.992秒）。实际AdminServer和FastAPI worker/SQLite + Chromium 目标历史版本精确核验再确认删除TEMP，1/1通过（2.397秒；新目录返回空闲未知也不提前允许删除）。所有浏览器计时仅测试表现，真实数据库后台核查耗时与查询优化单独见 [corpus-data.md](corpus-data.md)；未删除生产数据或重启用户服务。
+
+**书库关系显示回归（2026-12-26）**：旧版“有引用”曾把源指纹匹配与直接指向登记混在一起。上述关系字段分离后，浏览器回归覆盖两库直接引用、同正文的旧独立登记、同源但旧分句不同、历史关联、真正无引用、未知及旧API兼容；即使服务错误地将同源历史标为eligible孤立，也不会默认勾选或允许删除。前端仅改变展示并加强保护，不放宽预览/确认逻辑。Chromium 2/2项通过（3.915s），同样覆盖慢后台核验与分页。实际源字节及旧分句差异证据见 [corpus-data.md](corpus-data.md)。
+
+**同源旧分句手动确认（2026-12-26）**：此分支替代此前对所有非直接引用同源登记一律禁选的保守前端策略；对通过后端严格证明的独立旧范围，普通与历史直接入口均只允许用户显式勾选、预览及确认。当前SQL正文和被引用的语料保持保护；实际删除token/source校验见 [corpus-data.md](corpus-data.md)。Chromium fixture回归2/2（3.933秒）：同源0资产但明确资格true可以手动选；未核查0资产、矛盾孤立状态、未知关系、错误默认勾选标记全部禁选；历史精确入口不自动勾选，手动后预览精确ID，取消不发送删除。前端单独测试未操作实际用户数据库。 进一步真实隔离AdminServer、FastAPI、SQLite与Chromium联合专项1/1（2.494秒）：创建原始TXT逐字节同当前SQL、旧切分句故意少标点的独立TEMP登记；历史精确入口核验后确实可手动选但默认未选，预览时文件仍存在，仅显式确认才删除目标TEMP旧源与登记；当前SQL正文、当前worker登记和独立孤立书均存活，返回批量合成刷新旧行。

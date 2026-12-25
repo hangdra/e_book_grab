@@ -1,5 +1,5 @@
 """No actual shutdown: real reader API, mocked engine, fake monotonic timer/runner."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 import asyncio
 import ctypes
@@ -91,22 +91,38 @@ class ShutdownTests(unittest.TestCase):
         self.fail(f"wait timed out; state={self.get()}, batch={self.lib.batch_state()}")
 
     @contextmanager
-    def real_batch(self, *, hard_failure=False, writer_failure=False, drop_final_batch=False, drop_final_job=False):
+    def real_batch(self, *, hard_failure=False, hard_count=0, cap_failure=False, engine_failure=False,
+                   writer_failure=False, drop_final_batch=False, drop_final_job=False, mutate_terminal=None,
+                   engine_label="mock"):
         import numpy as np
         from novel_tts.assets import store
         from novel_tts.assets.model import VoiceAsset
         from novel_tts.platform import audio
         book="shutdownbook"
         rows=["First original mock sentence.", "Second original mock sentence."]
-        voice=VoiceAsset("shutdowntestvoice","Fixture","preset",engine_hint="mock")
+        if hard_count:
+            rows=[text for i in range(hard_count) for text in
+                  (f"Bad marker number {i}.",f"Good marker number {i}.")]
+            rows.extend(f"Other completed sentence number {i}." for i in range(10))
+        voice=VoiceAsset("shutdowntestvoice","Fixture","preset",engine_hint=engine_label)
         store.save(voice);self.lib.register(book,"Fixture",[dict(index=0,title="Sample",sentences=rows)],total=1)
+        books=[dict(book_id=book,chapters=[0])]
+        if hard_count:
+            self.lib.register("shutdown-other","Other",[dict(index=0,title="Other chapter",sentences=["A different book stays complete."])],total=1)
+            books.append(dict(book_id="shutdown-other",chapters=[0]))
         ready=threading.Event();allow_engine=threading.Event()
         writing=threading.Event();allow_writer=threading.Event()
+        class OfficialGenerationIncompleteError(RuntimeError):
+            def __init__(self,indices):
+                self.indices=indices;self.limit=1024
+                super().__init__(f"Official TTS ended without EOS at 1024 frames; input indices {indices}")
         def generate(jobs,**kw):
             ready.set()
             if not allow_engine.wait(8):raise RuntimeError("test engine gate timeout")
+            if engine_failure:raise RuntimeError("injected unclassified engine failure")
+            if cap_failure:raise OfficialGenerationIncompleteError(tuple(range(len(jobs))))
             return [np.linspace(-.1,.1,60000,dtype=np.float32) for _ in jobs]
-        engine=SimpleNamespace(name="mock",version="shutdown-test",synthesize_batch=generate)
+        engine=SimpleNamespace(name=engine_label,version="shutdown-test",synthesize_batch=generate)
         save_chunk=self.lib._save_chunk;save_batch=self.lib._save_batch;save_job=self.lib._save_job
         def writer(*args,**kwargs):
             writing.set()
@@ -114,15 +130,24 @@ class ShutdownTests(unittest.TestCase):
             if writer_failure:raise OSError("injected writer failure")
             return save_chunk(*args,**kwargs)
         def persist_batch(data):
-            if drop_final_batch and data.get("status")=="done":return
+            if drop_final_batch and data.get("status") in {"done","completed_with_failures"}:return
             return save_batch(data)
         def persist_job(book_id,variant,job):
-            if drop_final_job and job.get("status")=="done":return
+            if drop_final_job and job.get("status") in {"done","completed_with_failures"}:return
             return save_job(book_id,variant,job)
-        report=self.synth.quality.QualityReport(ok=not hard_failure,issues=["duration_too_long"] if hard_failure else [])
+        def qc(pcm,rate,text):
+            bad=hard_failure or (hard_count and text.lower().startswith("bad marker"))
+            return self.synth.quality.QualityReport(ok=not bad,issues=["duration_too_long"] if bad else [])
+        real_run=self.lib._run_batch
+        def run(*args,**kwargs):
+            real_run(*args,**kwargs)
+            if mutate_terminal:mutate_terminal(*args[:3])
         profile=next(p for p in audio.reader_profiles() if p["format"]=="wav")
-        with (patch.object(self.synth,"_engine_for",return_value=engine),
-              patch.object(self.synth.quality,"check_audio",return_value=report),
+        from novel_tts.engines import qwen3tts
+        with (patch.object(qwen3tts,"vram_info",return_value={}),
+              patch.object(self.synth,"_engine_for",return_value=engine),
+              patch.object(self.synth.quality,"check_audio",side_effect=qc),
+              patch.object(self.lib,"_run_batch",side_effect=run),
               patch.object(self.synth,"_slow_rate",return_value=None),
               patch.object(self.synth,"settings",replace(self.synth.settings,batch_size=2)),
               patch.object(self.lib,"_save_chunk",side_effect=writer),
@@ -131,8 +156,8 @@ class ShutdownTests(unittest.TestCase):
               patch.object(self.lib.estimate_service,"ensure_calibration",return_value=None),
               patch.object(self.lib.estimate_service,"record_manifest",return_value=None)):
             try:
-                r=self.client.post(BASE+"/job",json=dict(books=[dict(book_id=book,chapters=[0])],
-                    voice_id=voice.voice_id,engine="mock",profile=profile["id"]))
+                r=self.client.post(BASE+"/job",json=dict(books=books,
+                    voice_id=voice.voice_id,engine=engine_label,profile=profile["id"]))
                 self.assertEqual(r.status_code,200,r.text)
                 self.assertTrue(ready.wait(5),self.lib.batch_state())
                 ident=r.json()["id"]
@@ -307,11 +332,176 @@ class ShutdownTests(unittest.TestCase):
             self.post(ident,True,409)
         self.assertFalse(self.timers or self.shutdowns)
 
-    def test_real_hard_qc_terminal_failure_no_shutdown(self):
+    def test_exhaustion_proof_final_rescue_and_same_seed_budget(self):
+        from novel_tts.services import shutdown_completion
+        # One official same-seed capacity recovery, 2 ordinary new seed
+        # retries, then 1 isolated final B1 rescue with a unique new seed.
+        seeds=[45,45,46,47,48]
+        row=dict(reason="generation_cap_no_eos",attempts=5,retry_count=4)
+        proof=dict(budget=2,full_budget_recovery_pending=False,full_budget_recovery_attempts=1,
+                   failure_source="true_no_eos",engine_name="qwen3tts",rescue_required=True,
+                   rescue=dict(mode="isolated_b1",batch_size=1,status="failed",full_budget=True,prior_seeds=seeds[:-1],
+                               seed=48,attempt=5))
+        detail=dict(seeds=seeds,terminal_retry_proof=proof,engine_error="no EOS",
+                    metrics=dict(generation_limit=1024))
+        self.assertTrue(shutdown_completion._valid_exhaustion(row,detail))
+        for bad in ({**proof,"rescue":None},{**proof,"rescue":{**proof["rescue"],"status":"hard_pass_pending_commit"}},
+                    {**proof,"rescue":{**proof["rescue"],"seed":47}},
+                    {**proof,"rescue":{**proof["rescue"],"prior_seeds":[45,46,47]}},
+                    {**proof,"rescue":{**proof["rescue"],"batch_size":32}},
+                    {**proof,"failure_source":"unverified_engine"}):
+            self.assertFalse(shutdown_completion._valid_exhaustion(row,{**detail,"terminal_retry_proof":bad}))
+        self.assertFalse(shutdown_completion._valid_exhaustion(row,{**detail,"metrics":{"generation_limit":256,"graph_capacity_recovery":True}}))
+
+    def test_real_hard_qc_terminal_failure_natural_countdown(self):
         with self.real_batch(hard_failure=True) as (ident,book,engine,writing,writer):
             self.post(ident,True);engine.set();writer.set()
         self.assertEqual(self.lib.batch_state()["status"],"completed_with_failures")
+        self.assertEqual(self.get()["state"],"countdown")
+        self.assertIn("跳过 2 个片段",self.get()["reason"])
+        self.assertFalse(self.shutdowns)
+        self.post(ident,False)
+
+    def test_real_ten_terminal_skips_mixed_books_and_fresh_restart_retry(self):
+        with self.real_batch(hard_count=10) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+            self.wait_for(lambda:self.get()["state"]!="armed",seconds=20)
+            self.assertEqual(self.lib.batch_state()["status"],"completed_with_failures")
+            self.assertEqual(self.get()["state"],"countdown")
+            self.assertIn("跳过 10 个片段",self.get()["reason"])
+            old=self.timers[-1]
+            self.now+=60;old.fire()
+            self.assertEqual(self.shutdowns,[160.])
+            # Fresh process-local controller/job memory; same on-disk corpus.
+            fresh=self.module.ShutdownPlan(runner=lambda:self.fail("old task must never shut down"))
+            from novel_tts import engines
+            with (patch.object(self.module,"plan",fresh),
+                  patch.object(self.lib,"_BATCH",None),
+                  patch.object(self.lib,"_BATCH_LOADED",False),
+                  patch.object(self.lib,"_JOBS",{}),
+                  patch.object(self.synth.quality,"check_audio",return_value=self.synth.quality.QualityReport(ok=True)),
+                  patch.object(engines,"get_engine",return_value=self.synth._engine_for())):
+                self.assertFalse(self.get()["armed"]);self.post(ident,True,409)
+                res=self.client.get(BASE+"/quality-issues",params={"kind":"terminal","status":"unresolved","task_id":ident})
+                self.assertEqual(res.status_code,200,res.text)
+                rows=res.json()["items"]
+                self.assertEqual(len(rows),10,res.json())
+                self.assertTrue(all(x["status"]=="unresolved" for x in rows))
+                # User can still retry an actual failed sentence after restart.
+                res=self.client.post(BASE+"/failures/retry",json={"ids":[rows[0]["id"]]})
+                self.assertEqual(res.status_code,200,res.text)
+                self.wait_for(lambda:not self.lib.generation_slot_reserved() and not self.lc.info()["active_scopes"],seconds=15)
+                self.assertFalse(self.get()["armed"])
+                fixed=self.lib.failure_store.fetch(self.lib._failure_file(),[rows[0]["id"]])
+                self.assertEqual(fixed[0]["status"],"resolved",self.lib.batch_state())
+                self.assertEqual(self.lib.list_failures(status="unresolved")["total"],9)
+
+    def test_qwen_mock_real_terminal_rescue_proof_allows_countdown(self):
+        with self.real_batch(hard_failure=True,engine_label="qwen3tts") as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.lib.batch_state()["status"],"completed_with_failures")
+        self.assertEqual(self.get()["state"],"countdown")
+        failures=self.lib.list_failures(task_id=ident)["items"]
+        self.assertEqual(len(failures),2)
+        for failure in failures:
+            proof=failure["detail"]["terminal_retry_proof"]
+            self.assertTrue(proof["rescue_required"])
+            self.assertEqual(proof["engine_name"],"qwen3tts")
+            self.assertEqual(proof["rescue"]["status"],"failed")
+            self.assertTrue(proof["rescue"]["full_budget"])
+            self.assertEqual(failure["attempts"],proof["budget"]+2)
+        self.post(ident,False)
+
+    def test_real_true_no_eos_exhausted_counts_as_terminal_skip(self):
+        with self.real_batch(cap_failure=True) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.lib.batch_state()["status"],"completed_with_failures")
+        self.assertEqual(self.get()["state"],"countdown")
+        self.assertIn("跳过 2 个片段",self.get()["reason"])
+        self.post(ident,False)
+
+    def test_real_unclassified_engine_error_does_not_shutdown(self):
+        with self.real_batch(engine_failure=True) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.lib.batch_state()["status"],"error")
         self.assertEqual(self.get()["state"],"cancelled");self.assertFalse(self.timers or self.shutdowns)
+
+    def test_other_unpublished_block_cannot_hide_behind_terminal_failures(self):
+        def mutate(batch,stop,contexts):
+            # Counters can lie; remove an actual successful receipt while
+            # retaining the terminal record, final status and saved counters.
+            ctx=next(c for c in contexts if c.get("published_chunks"))
+            ctx["published_chunks"].pop()
+        with self.real_batch(hard_count=2,mutate_terminal=mutate) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.lib.batch_state()["status"],"completed_with_failures")
+        self.assertEqual(self.get()["state"],"cancelled");self.assertFalse(self.timers or self.shutdowns)
+
+    def test_missing_committed_part_in_failed_chunk_cancels(self):
+        def mutate(batch,stop,contexts):
+            from novel_tts.services import pool_corpus
+            # Actual isolated database only: missing successful part from a
+            # chunk with a true failure must not masquerade as a QC-only skip.
+            with pool_corpus.get_pool()._tx() as db:
+                rec=db.execute("SELECT owner,generation,sentence,part FROM pending_parts LIMIT 1").fetchone()
+                self.assertIsNotNone(rec)
+                db.execute("DELETE FROM pending_parts WHERE owner=? AND generation=? AND sentence=? AND part=?",tuple(rec))
+        with self.real_batch(hard_count=2,mutate_terminal=mutate) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.get()["state"],"cancelled");self.assertFalse(self.timers or self.shutdowns)
+
+    def test_missing_or_unproved_terminal_record_cancels(self):
+        def mutate(batch,stop,contexts):
+            with closing(sqlite3.connect(self.lib._failure_file())) as db, db:
+                db.execute("UPDATE failures SET detail='{}' WHERE batch_id=?",(batch["id"],))
+        with self.real_batch(hard_failure=True,mutate_terminal=mutate) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.get()["state"],"cancelled");self.assertFalse(self.timers or self.shutdowns)
+
+    def test_persisted_hard_retry_pending_cancels_even_if_ram_counter_zero(self):
+        def mutate(batch,stop,contexts):
+            import json
+            with closing(sqlite3.connect(self.lib._failure_file())) as db, db:
+                row=db.execute("SELECT detail FROM failures WHERE batch_id=? LIMIT 1",(batch["id"],)).fetchone()
+                ident=json.loads(row[0])["approval_identity"]
+                db.execute("INSERT INTO retry_failures VALUES (?,?)",(ident,"{}"))
+        with self.real_batch(hard_failure=True,mutate_terminal=mutate) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.get()["state"],"cancelled")
+        self.assertIn("待硬质检",self.get()["reason"]);self.assertFalse(self.timers or self.shutdowns)
+
+    def test_persisted_soft_retry_pending_cancels_even_if_ram_counter_zero(self):
+        def mutate(batch,stop,contexts):
+            from novel_tts.services import pool_corpus
+            with pool_corpus.get_pool()._tx() as db:
+                rec=db.execute("SELECT owner,generation,sentence,part FROM pending_parts LIMIT 1").fetchone()
+                self.assertIsNotNone(rec)
+                db.execute("""INSERT INTO pending_slow(owner,generation,sentence,part,base_seed,budget,attempts,best_rate,state)
+                    VALUES (?,?,?,?,42,2,1,.4,'pending')""",tuple(rec))
+        with self.real_batch(hard_count=2,mutate_terminal=mutate) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.get()["state"],"cancelled")
+        self.assertIn("待尾部择优",self.get()["reason"]);self.assertFalse(self.timers or self.shutdowns)
+
+    def test_qc_terminal_write_failed_is_not_natural_completion(self):
+        with patch.object(self.lib.failure_store,"record",side_effect=OSError("terminal SQL commit failed")):
+            with self.real_batch(hard_failure=True) as (ident,book,engine,writing,writer):
+                self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.lib.batch_state()["status"],"error")
+        self.assertEqual(self.get()["state"],"cancelled")
+        self.assertFalse(self.timers or self.shutdowns)
+
+    def test_real_qc_final_batch_save_missing_no_shutdown(self):
+        with self.real_batch(hard_failure=True,drop_final_batch=True) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.lib.batch_state()["status"],"completed_with_failures")
+        self.assertIn("持久",self.get()["reason"]);self.assertFalse(self.timers or self.shutdowns)
+
+    def test_real_qc_final_child_save_missing_no_shutdown(self):
+        with self.real_batch(hard_failure=True,drop_final_job=True) as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();writer.set()
+        self.assertEqual(self.lib.batch_state()["status"],"completed_with_failures")
+        self.assertIn("子任务",self.get()["reason"]);self.assertFalse(self.timers or self.shutdowns)
 
     def test_real_writer_error_no_shutdown(self):
         with self.real_batch(writer_failure=True) as (ident,book,engine,writing,writer):

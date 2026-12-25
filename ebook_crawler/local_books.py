@@ -161,20 +161,130 @@ def local_origins(server):
 
 
 @lru_cache(maxsize=256)
-def _tts_book_md5(path, size, mtime_ns):
+def _tts_catalog_metadata(path, size, mtime_ns):
     """Actual registered TTS content fingerprint, not the index/alias ID."""
     from reader_app import bookid
     meta = json.loads(path.read_text("utf8"))
     digest = str(meta.get("md5") or meta.get("book_md5") or "").lower()
+    registration=dict(book_id=meta.get("content_id") or meta.get("id"),book_md5=digest,
+        canonical_ref=meta.get("canonical_ref"),canonical_revision=meta.get("canonical_revision"),
+        id_version=meta.get("id_version"),retired=bool(meta.get("retired")))
     if len(digest) == 32 and all(c in "0123456789abcdef" for c in digest):
-        return digest
+        return digest,bool(meta.get("retired")),meta.get("canonical_ref") or meta.get("work_id"),registration
     chapters = meta.get("chapters") or {}
     if not chapters:
-        return ""
-    return bookid.book_md5_from_chapter_texts([
+        return "",bool(meta.get("retired")),meta.get("canonical_ref") or meta.get("work_id"),registration
+    digest=bookid.book_md5_from_chapter_texts([
         "\n".join(str(value or "").strip() for value in chapters[key].get("sentences", []))
         for key in sorted(chapters, key=int)
     ])
+    registration["book_md5"]=digest
+    return digest,bool(meta.get("retired")),meta.get("canonical_ref") or meta.get("work_id"),registration
+
+
+@lru_cache(maxsize=128)
+def _tts_ordered_identity_proof(path, size, mtime_ns):
+    """Compact, file-revision-keyed evidence; never retain prose in the cache."""
+    import hashlib
+    meta = json.loads(path.read_text("utf8"))
+    if meta.get("retired"):
+        return None
+    def md5(value):
+        value = str(value or "").lower()
+        return value if len(value) == 32 and all(c in "0123456789abcdef" for c in value) else ""
+    digest = md5(meta.get("md5") or meta.get("book_md5"))
+    file_digest, text_digest = md5(meta.get("file_md5")), md5(meta.get("text_md5"))
+    chapters = meta.get("chapters")
+    if not digest or not file_digest or not text_digest or not isinstance(chapters, dict) or not chapters:
+        return None
+    checksum = hashlib.sha256()
+    actual_md5 = hashlib.md5()
+    count = 0
+    for i, key in enumerate(sorted(chapters, key=int)):
+        chapter = chapters[key]
+        if str(i) != str(key) or not isinstance(chapter, dict) or chapter.get("index") != i:
+            return None
+        title, sentences = chapter.get("title"), chapter.get("sentences")
+        if not isinstance(title, str) or not isinstance(sentences, list) or not all(isinstance(sentence, str) for sentence in sentences):
+            return None
+        # Preserve chapter order, exact titles, sentence boundaries and every character.
+        raw = json.dumps([i, title, sentences], ensure_ascii=False, separators=(",", ":")).encode("utf8")
+        checksum.update(len(raw).to_bytes(8, "big")); checksum.update(raw)
+        if i:actual_md5.update(b"\n\n")
+        actual_md5.update("\n".join(sentence.strip() for sentence in sentences).encode("utf8"))
+        count += len(sentences)
+    if not count or actual_md5.hexdigest()!=digest:
+        return None
+    return {"id": meta.get("id"), "content_id": meta.get("content_id"), "id_version": meta.get("id_version"),
+            "contract": meta.get("book_id_contract"), "md5_version": meta.get("md5_version"),
+            "canonical_ref": meta.get("canonical_ref") or meta.get("work_id"), "revision": meta.get("canonical_revision"),
+            "md5": digest, "file_md5": file_digest, "text_md5": text_digest,
+            "geometry": checksum.hexdigest(), "chapters": len(chapters), "sentences": count}
+
+
+def _verified_legacy_identity(legacy_path, current_path, legacy_id, current):
+    """Read-only proof that an old geometry-ID registration is the same current prose.
+
+    Equal MD5 alone, a title, a retired/missing sentence list, or a stale current
+    registration is insufficient. Do not attach, rewrite or migrate either ID.
+    """
+    digest = current.get("book_md5") or ""
+    current_id, work = current.get("book_id"), current.get("work_id")
+    if not digest or legacy_id != "bk_" + digest or not current_id or legacy_id == current_id or not work or not current.get("complete"):
+        return False
+    try:
+        def proof(path):
+            stat = path.stat()
+            return _tts_ordered_identity_proof(path, stat.st_size, stat.st_mtime_ns)
+        old, new = proof(legacy_path), proof(current_path)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, UnicodeError):
+        return False
+    if not old or not new:
+        return False
+    contract = new["contract"]
+    if (old["id"] != legacy_id or old["content_id"] not in (None, "", legacy_id)
+            or old["id_version"] not in (None, 1) or old["contract"] or old["canonical_ref"] not in (None, "", work)
+            or new["id"] != current_id or new["content_id"] != current_id or new["id_version"] != 2
+            or not isinstance(contract, dict) or new["canonical_ref"] != work
+            or not current.get("revision") or new["revision"] != current["revision"]
+            or new["md5_version"] is None or old["md5_version"] != new["md5_version"]
+            or contract.get("md5_version") != new["md5_version"] or new["md5"] != digest):
+        return False
+    from synthesis.src.novel_tts.services import identity
+    try:
+        if identity.book_id_from_md5(digest, **contract)!=current_id:
+            return False
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if any(current.get(key) and current[key]!=new[key] for key in ("file_md5", "text_md5")):
+        return False
+    if current.get("splitter_signature") and current["splitter_signature"]!=json.dumps(contract, ensure_ascii=False, separators=(",", ":"), sort_keys=True):
+        return False
+    return all(old[key] == new[key] for key in ("md5", "file_md5", "text_md5", "geometry", "chapters", "sentences"))
+
+
+def _annotate_verified_legacy_identity(rows, canonical, tts_paths):
+    """Only annotate unique current clean identity; both original registration IDs stay intact."""
+    clean_ids = {row.get("book_id") for row in rows if row.get("id", "").startswith("clean:") and not row.get("historical")}
+    by_md5 = {}
+    for snapshot in canonical.values():
+        if snapshot.get("complete") and snapshot.get("book_id") in clean_ids and snapshot.get("book_md5"):
+            by_md5.setdefault(snapshot["book_md5"], []).append(snapshot)
+    for row in rows:
+        if not row.get("historical") or row.get("retired") or not row.get("id", "").startswith("tts:"):
+            continue
+        legacy_id, digest = row.get("book_id"), row.get("book_md5")
+        if not digest or legacy_id != "bk_" + digest:
+            continue
+        candidates = by_md5.get(digest, [])
+        if len(candidates) != 1:
+            continue
+        current = candidates[0]
+        legacy_path, current_path = tts_paths.get(legacy_id), tts_paths.get(current.get("book_id"))
+        if not legacy_path or not current_path or not _verified_legacy_identity(legacy_path, current_path, legacy_id, current):
+            continue
+        row.update(same_current_book_id=current["book_id"], same_current_work_id=current["work_id"],
+                   same_content_evidence="legacy_id_geometry_v1")
 
 
 def catalog_rows(server):
@@ -183,6 +293,9 @@ def catalog_rows(server):
     hashes = dict(state.get("book_md5s") or {})
     rows = []
     canonical = {row["work_id"]:row for row in server.service.canonical_list()}
+    from .canonical_tts import matches, pending_states
+    pending=pending_states(server.service)
+    verified_current={}
     reader_refs={}
     for row, _, _ in _reader_entries(server,canonical):
         try:
@@ -192,12 +305,14 @@ def catalog_rows(server):
             continue
     current_ids={r.get("book_id") for r in canonical.values() if r.get("book_id")}
     by_id={r.get("book_id"):r for r in canonical.values() if r.get("book_id")}
+    tts_paths={}
     for key, name, path in catalog(server):
-        digest = hashes.get(key, "")
+        digest = hashes.get(key, "");retired=False;historical_work=None;registration={}
         if key.startswith("tts:") and path:
             try:
                 stat = path.stat()
-                digest = _tts_book_md5(path, stat.st_size, stat.st_mtime_ns)
+                digest,retired,historical_work,registration = _tts_catalog_metadata(path, stat.st_size, stat.st_mtime_ns)
+                tts_paths[key[4:]]=path
             except (OSError, ValueError, KeyError, TypeError):
                 digest = ""
             if digest:
@@ -207,13 +322,23 @@ def catalog_rows(server):
         tts_id=key[4:] if key.startswith("tts:") else None
         snap = canonical.get(ref) or (by_id.get(tts_id) if tts_id else None) or {}
         if snap:
+            if tts_id and registration.get("book_id")==tts_id and matches(registration,snap):
+                verified_current[snap["work_id"]]=snap["book_id"]
             digest = snap.get("book_md5") or ""
             if digest: hashes[key]=digest
         rows.append({"id":key,"title":name,"book_md5":digest,
-                     "work_id":snap.get("work_id"),"canonical_ref":snap.get("work_id"),
+                     "work_id":snap.get("work_id") or historical_work,"canonical_ref":snap.get("work_id") or registration.get("canonical_ref"),
+                     "retired":retired,
                      "book_id":snap.get("book_id") or tts_id,
                      "tts_book_id":snap.get("tts_book_id") or tts_id,
-                     "complete":snap.get("complete"),"historical":bool(tts_id and tts_id not in current_ids)})
+                     "complete":snap.get("complete"),"historical":bool(tts_id and tts_id not in current_ids),
+                     "registration_sync":pending.get(snap.get("work_id")) if snap else None})
+    for row in rows:
+        ref=row.get("canonical_ref");target_id=verified_current.get(ref)
+        if target_id and target_id==row.get("book_id"):row["registration_sync"]=None
+        if row.get("historical") and target_id and target_id!=row.get("book_id"):
+            row.update(superseded=True,superseded_by_book_id=target_id,superseded_by_work_id=ref)
+    _annotate_verified_legacy_identity(rows, canonical, tts_paths)
     return {"books": rows, "book_md5s": hashes, "remaining": state.get("remaining", 0)}
 
 
@@ -308,16 +433,18 @@ def tts_catalog_rows(server):
         finally:
             conn.close()
     registered = {str(row.get("book_id")):row for row in worker_rows if isinstance(row,dict)}
+    from .canonical_tts import matches, pending_states
+    pending=pending_states(server.service)
     books=[]
     current_ids=set()
+    verified_current={}
     for row in server.service.canonical_list():
         cid=row.get("tts_book_id") or row.get("book_id")
         current_ids.add(cid)
         old=registered.get(cid) or {}
         digest=row.get("book_md5") or ""
-        matched=bool(old and (old.get("book_md5") or old.get("md5"))==digest
-                     and (old.get("canonical_ref") or old.get("work_id"))==row["work_id"]
-                     and str(old.get("canonical_revision") or "")==str(row.get("revision") or ""))
+        matched=matches(old,row)
+        if matched:verified_current[row["work_id"]]=cid
         books.append(dict(old if matched else {},**{
             "book_id":cid,"tts_book_id":cid,"book_md5":digest,"md5":digest,
             "work_id":row["work_id"],"canonical_ref":row["work_id"],
@@ -326,9 +453,15 @@ def tts_catalog_rows(server):
             "legacy_registration":bool(old and not matched),
             "total":row.get("total_chapters",old.get("total",0)),"historical":False,
             "sources":row.get("sources",[]),
+            "registration_sync":pending.get(row["work_id"]) if not matched else None,
         }))
-    history=[dict(row,historical=True,registered=True) for key,row in registered.items()
-             if key not in current_ids]
+    history=[]
+    for key,row in registered.items():
+        if key in current_ids:continue
+        ref=row.get("canonical_ref");target_id=verified_current.get(ref)
+        item=dict(row,historical=True,registered=True)
+        if target_id and target_id!=key:item.update(superseded=True,superseded_by_book_id=target_id,superseded_by_work_id=ref)
+        history.append(item)
     return {"books":books,"historical_books":history,"worker_available":available}
 
 

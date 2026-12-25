@@ -163,7 +163,11 @@ class LocalTxtUploadApiTests(ApiTestBase):
                 chapters = book_import.chapters_for_register(book_import.parse_book(raw.decode("utf8")))
                 digest = identity.book_md5({str(row["index"]): {"sentences": row["sentences"]} for row in chapters})
                 seen.append((worker.path, raw, digest))
-                output = json.dumps({"book_id": identity.book_id_from_md5(digest), "md5": digest, "chapters": chapters}).encode()
+                from urllib.parse import parse_qs,urlsplit
+                proof=parse_qs(urlsplit(worker.path).query)
+                output = json.dumps({"book_id": identity.book_id_from_md5(digest), "md5": digest,
+                    "canonical_ref":proof["canonical_ref"][0],"canonical_revision":proof["canonical_revision"][0],
+                    "id_version":2,"chapters":chapters}).encode()
                 worker.send_response(200)
                 worker.send_header("Content-Length", str(len(output)))
                 worker.end_headers()

@@ -4896,6 +4896,12 @@ class LibraryService:
         from .canonical import snapshot
         return snapshot(self, reference)
 
+    def canonical_summary(self, reference):
+        """Fresh authoritative revision/identity header without text rendering."""
+        from .canonical import resolve, summary
+        with self._state_lock:
+            return summary(self,resolve(self,reference))
+
     def canonical_import(self, text, title, *, source="reader", alias=None, author=""):
         from .canonical import import_book
         return import_book(self, text, title, source=source, alias=alias, author=author)

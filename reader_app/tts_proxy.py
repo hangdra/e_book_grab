@@ -91,6 +91,10 @@ def proxy_tts_request(handler) -> None:
         handler.close_connection=True
         handler._send_api_error(403,"请使用本机书籍管理页面确认旧语料转换")
         return
+    if path=="/api/v1/reader/internal/canonical-retire" or path.startswith("/api/v1/reader/internal/canonical-purge"):
+        handler.close_connection=True
+        handler._send_api_error(403,"internal SQL authority only")
+        return
     target = handler.server.local_speech.proxy_target()
     if target is None:
         handler._send_api_error(503, "本机合成服务未启动。请在「书籍管理 → 本机合成」启动服务，或检查 data/synthesis/worker.log。")

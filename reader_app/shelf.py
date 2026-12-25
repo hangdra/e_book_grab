@@ -729,6 +729,39 @@ class Shelf(Library):
         preserved=row["revision"] if row and row["signature"]==sig and self._stored_text(db,row)==text else sha(text)
         return self._write_current(db,book,text,revision=preserved,filename=path.name)
 
+    def corpus_identity_for_book(self,book,refresh=False):
+        """Reuse only a chapter identity whose exact current SQL revision matches.
+
+        The full canonical snapshot reparses every sentence under BEGIN
+        IMMEDIATE. A directory/matrix query needs no text or mutation.
+        """
+        ref=self._canonical_ref(book)
+        if not ref or not callable(getattr(self.canonical_service,"canonical_summary",None)):
+            return super().corpus_identity_for_book(book,refresh=refresh)
+        try:
+            current=self._canonical_call("canonical_summary",ref)
+        except ApiError:
+            return super().corpus_identity_for_book(book,refresh=refresh)
+        cached=self._canonical_rows.get(ref) or {}
+        candidates=[]
+        if cached.get("revision")==current.get("revision"):candidates.append(cached.get("identity"))
+        if book.get("revision")==current.get("revision"):candidates.append(book.get("content"))
+        if current.get("complete") and current.get("revision"):
+            for identity in candidates:
+                if (not isinstance(identity,dict) or not isinstance(identity.get("chapters"),list)
+                        or not identity["chapters"] or identity.get("book_md5")!=current.get("book_md5")
+                        or identity.get("file_md5")!=current.get("file_md5")
+                        or identity.get("text_md5")!=current.get("text_md5")
+                        or identity.get("md5_version")!=bookid.MD5_VERSION
+                        or identity.get("splitter_version")!=bookid.SPLITTER_VERSION):
+                    continue
+                snap=dict(current,identity=identity)
+                self._remember_snapshot(snap)
+                return self._snapshot_summary(snap),""
+        # Changed/unknown revision or incomplete source: retain old exact
+        # identity behavior, never display another edition's text/coverage.
+        return super().corpus_identity_for_book(book,refresh=refresh)
+
     def book_content_identity(self,book,refresh=False):
         if self._canonical_ref(book):return self._snapshot_summary(self._snapshot_for(book))
         with self.lock,self.connection() as db:

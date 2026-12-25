@@ -51,9 +51,14 @@ class AdminServer(ThreadingHTTPServer):
         self.sync_session = None
         super().__init__(address, handler)
         self.local_speech.set_public_address(*self.server_address[:2])
+        from .canonical_tts import RevisionRegistrationSync
+        self.canonical_tts_sync = RevisionRegistrationSync(self)
+        self.canonical_tts_sync.start()
 
 
     def server_close(self):
+        if hasattr(self,"canonical_tts_sync"):
+            self.canonical_tts_sync.stop()
         self.local_speech.stop()
         super().server_close()
 
@@ -251,6 +256,18 @@ class AdminHandler(BaseHTTPRequestHandler):
                     status = 206
                 self._send_bytes(data, status=status, content_type="audio/wav", headers=headers)
                 return
+            if path == "/api/local-books/corpus-data":
+                if not self._is_local_client():raise ApiError("local corpus inventory only",403)
+                from .corpus_data import inventory,_valid_id
+                query=parse_qs(urlsplit(self.path).query)
+                try:page=int(query.get("page",[1])[0]);size=int(query.get("page_size",[50])[0])
+                except ValueError as exc:raise ApiError("invalid pagination",400) from exc
+                if page<1 or not 1<=size<=100:raise ApiError("invalid pagination",400)
+                book_id=query.get("book_id",[None])[0]
+                if book_id is not None and not _valid_id(book_id):raise ApiError("invalid registered ID",400)
+                verify=query.get("verify",["0"])[0] in {"1","true"}
+                if verify and not book_id:raise ApiError("exact book_id required for verification",400)
+                self._send_json(200,inventory(self.server,page,size,book_id,verify));return
             if path == "/api/local-books/origins":
                 if not self._is_local_client():
                     raise ApiError("仅限本机共享。", 403)
@@ -259,6 +276,12 @@ class AdminHandler(BaseHTTPRequestHandler):
                 result = (origins_progress(self.server, mode == "poll")
                           if mode in ("start", "poll") else local_origins(self.server))
                 self._send_json(200, result)
+                return
+            if path == "/api/local-books/registration-sync":
+                if not self._is_local_client():
+                    raise ApiError("仅限本机共享。", 403)
+                from .canonical_tts import pending_states
+                self._send_json(200,{"pending":pending_states(self.server.service)})
                 return
             if path == "/api/local-books":
                 if not self._is_local_client():
@@ -426,41 +449,17 @@ class AdminHandler(BaseHTTPRequestHandler):
         content_id = snap["tts_book_id"]
         revision = str(snap["revision"])
         title = snap.get("title") or snap.get("name") or filename
-        canonical = snap["text"].encode("utf-8")
-        content_sha256=hashlib.sha256(canonical).hexdigest()
         details = dict(workbench_book_id=work_id,workbench_book_md5=expected,
                        workbench_saved=True,workbench_reused=bool(snap.get("reused")),
                        work_id=work_id,canonical_ref=work_id,book_md5=expected,
                        tts_book_id=content_id,canonical_revision=revision)
-        target = self.server.local_speech.proxy_target()
-        if target is None:
-            self._send_json(503, dict(details,error="电子书已保存到统一数据库；合成服务未启动"))
-            return True
-        path = "/api/v1/reader/import?" + urlencode({
-            "filename": re.sub(r"\.(?:txt|text|md)$", ".txt", filename, flags=re.I) if filename else title + ".txt",
-            "name":title,"origin":"clean","canonical_ref":work_id,
-            "expected_md5":expected,"canonical_revision":revision,"expected_book_id":content_id,
-            "content_sha256":content_sha256})
-        conn = http.client.HTTPConnection(target[0], int(target[1]), timeout=1800)
+        from .canonical_tts import register_snapshot
         try:
-            conn.request("POST", path, body=canonical, headers={"Content-Type":"application/octet-stream"})
-            response = conn.getresponse()
-            payload = json.loads(response.read().decode("utf-8"))
-            if response.status >= 400:
-                raise ApiError(str(payload.get("detail") or payload.get("error") or "合成登记失败"), response.status)
-            if payload.get("book_id") != content_id or (payload.get("md5") or payload.get("book_md5")) != expected:
-                raise ApiError("合成登记与数据库正文身份不一致", 409)
-            current = service.canonical_snapshot(work_id)
-            if (current.get("book_md5") != expected or current.get("book_id") != content_id
-                    or str(current["revision"]) != revision):
-                raise ApiError("登记期间正文发生修改，请刷新后再合成", 409)
+            payload=register_snapshot(self.server,snap,filename or title+".txt")
         except (OSError, ValueError, http.client.HTTPException, ApiError) as exc:
             self._send_json(exc.status_code if isinstance(exc, ApiError) else 502,
                             dict(details,error="电子书已保存到统一数据库；合成登记未确认：" + str(exc)))
             return True
-        finally:
-            conn.close()
-        service.canonical_bind_alias("tts:"+content_id,work_id,source="tts")
         payload.update(details)
         self._send_json(200,payload)
         return True
@@ -469,6 +468,26 @@ class AdminHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         try:
             path = self._route_path()
+            if path in {"/api/local-books/corpus-data/preview","/api/local-books/corpus-data/delete"}:
+                from . import corpus_data
+                origin=self.headers.get("Origin")
+                if not self._is_local_client() or (origin and urlsplit(origin).hostname not in {"127.0.0.1","localhost","::1"}):raise ApiError("local explicit corpus cleanup only",403)
+                operation=corpus_data.preview if path.endswith("/preview") else corpus_data.delete
+                self._send_json(200,operation(self.server,self._read_json()));return
+            if path in {"/api/local-books/purge/preview","/api/local-books/purge"}:
+                from .retirement import purge
+                origin=self.headers.get("Origin")
+                if not self._is_local_client() or (origin and urlsplit(origin).hostname not in {"127.0.0.1","localhost","::1"}):
+                    self.close_connection=True;raise ApiError("local explicit retirement only",403)
+                self._send_json(200,purge(self.server,self._read_json(),preview=path.endswith("/preview")))
+                return
+            if path=="/api/local-books/retire":
+                from .retirement import explicit
+                origin=self.headers.get("Origin")
+                if not self._is_local_client() or (origin and urlsplit(origin).hostname not in {"127.0.0.1","localhost","::1"}):
+                    self.close_connection=True;raise ApiError("local explicit retirement only",403)
+                self._send_json(200,explicit(self.server,self._read_json()))
+                return
             if path == "/api/local-revision/commit":
                 import secrets
                 from .local_revision import commit

@@ -2299,7 +2299,9 @@
             : '<button class="btn small" data-act="consolidate" title="把电子书和朗读数据移动到 data/ 下，路径会自动更新">移动到项目</button>') +
           '<span class="spacer"></span>' +
           ((b.work_id||b.canonical_ref)
-            ? '<a class="btn small danger" href="/#library" title="统一正文由工作台维护，删除请在工作台确认">前往工作台管理正文</a>'
+            ? ((b.book_id||b.tts_book_id)
+                ? '<a class="btn small danger" href="/#library?book_id='+encodeURIComponent(b.book_id||b.tts_book_id)+'&amp;work_id='+encodeURIComponent(b.work_id||b.canonical_ref)+'" title="按当前 book_id 定位统一正文，删除请在工作台确认">前往工作台管理正文</a>'
+                : '<span class="badge" title="当前正文尚无可核对的 book_id，不能定位同名书">正文 ID 待核对</span>')
             : '<button class="btn small danger" data-act="delete" title="仅旧独立书库：删除记录及其独立数据">删除旧记录</button>') +
         '</div>' +
       '</article>';
@@ -3415,26 +3417,22 @@
   }
 
   async function openVoicesDialog(book) {
-    // 先查一次正在跑的任务，弹窗打开后就能直接接上后台进度和暂停/取消按钮。
-    let activeJob = null;
-    try {
-      const active = await api('/api/library/sync/active');
-      const jobs = (active && active.jobs) || (active && active.job ? [active.job] : []);
-      activeJob = jobs.find(job => job && job.kind === 'voices' &&
-        String(job.book_id) === String(book.id)) || null;
-    } catch (e) {}
+    // Show the dialog immediately. Sync-job discovery and precise coverage
+    // are asynchronous; neither is needed to show the chapter directory.
     const services = (S.data && S.data.services) || [];
     const defaultService = services.find(s => s.is_default) || services[0] || null;
     S.voices = {
       book: book,
       serviceId: defaultService ? defaultService.id : '',
       data: null,
+      directory: null,
+      directoryPicked: false,
       tab: 'chapter',
       selectedChapter: null,
       selectedVoices: new Set(),
       selectedChapters: new Set(),
-      jobId: activeJob ? activeJob.id : null,
-      running: !!activeJob,
+      jobId: null,
+      running: false,
       jobPaused: false,
       jobPausing: false,
       loading: false,
@@ -3473,14 +3471,9 @@
     setVoicesTab('chapter');
     renderVoicesServiceOptions();
     $('#voicesDialog').showModal();
-    if (activeJob) {
-      setVoicesRunningUI(true);
-      renderVoicesProgress(activeJob);
-      pollVoicesJob();
-      watchJob(book.id, activeJob.id);
-    }
-    await loadVoicesCorpora(false, !!activeJob);
-    if (!activeJob) await attachActiveVoicesJob(book);
+    const active=attachActiveVoicesJob(book);
+    await loadVoicesCorpora(false, true);
+    await active;
   }
 
   async function attachActiveVoicesJob(book) {
@@ -3491,7 +3484,7 @@
       const jobs = (data && data.jobs) || (data && data.job ? [data.job] : []);
       const job = jobs.find(row => row && row.kind === 'voices' &&
         String(row.book_id) === String(book.id));
-      if (S.voices !== s || !job) return;
+      if (S.voices !== s || !$('#voicesDialog').open || !job) return;
       s.jobId = job.id;
       setVoicesRunningUI(true);
       renderVoicesProgress(job);
@@ -3522,27 +3515,69 @@
     sel.disabled = s.running || !services.length;
   }
 
+  function renderVoicesDirectory() {
+    const s=S.voices;
+    if (!s || !s.directory) return;
+    const rows=s.directory.chapters || [];
+    const requested=Number(s.selectedChapter);
+    const chosen=(s.selectedChapter!=null && rows.find(r=>Number(r.index)===requested)) || rows[0];
+    s.selectedChapter=chosen ? Number(chosen.index) : null;
+    const identity=s.directory.identity || {};
+    $('#voicesIdentity').innerHTML=(identity.book_md5?'<div class="row"><span>book_md5</span><code>'+esc(identity.book_md5)+'</code></div>':'')+
+      '<div class="row"><span>章节</span><code>'+rows.length+' 章</code></div>';
+    $('#voicesChapterCount').textContent=rows.length?rows.length+' 章':'';
+    $('#voicesChapterList').innerHTML=rows.length?rows.map(row=>{
+      const i=Number(row.index);
+      return '<label class="sync-chapter'+(i===s.selectedChapter?' picked':'')+'"><input type="radio" name="voicesChapterPick" data-voices-chapter="'+i+'"'+
+        (i===s.selectedChapter?' checked':'')+(s.running?' disabled':'')+'><span class="info"><strong>'+esc(chapterLabel(row))+'</strong>'+
+        '<span class="sub"><span>语料状态待核对</span></span></span><span class="tag">读取中</span></label>';
+    }).join(''):'<div class="sync-empty">暂未获得章节目录</div>';
+    $('#voicesChapterTitle').textContent=chosen?chapterLabel(chosen):'选择章节';
+    $('#voicesChapterDataHint').textContent='';
+    $('#voicesChapterData').innerHTML='<div class="sync-empty">正在后台核对本地与服务端语料，统计完成前不可下载或删除。</div>';
+    $('#voicesList').innerHTML='<div class="sync-empty">正在后台读取音色与语料…</div>';
+    $('#voicesNote').textContent='目录已读取 · 正在核对实际朗读数据';
+    $('#voicesTotalSize').textContent='—';$('#voicesTotalDuration').textContent='—';
+    $('#voicesSummary').textContent='';
+  }
+
   async function loadVoicesCorpora(refresh, force) {
     const s = S.voices;
     if (!s || (s.running && !force)) return;
     const token = ++s.requestToken;
+    const current=()=>S.voices===s && token===s.requestToken && $('#voicesDialog').open;
     s.loading = true;
+    if(s.data){s.directory={chapters:s.data.chapters,identity:s.data.identity};s.directoryPicked=true;}
+    s.data=null;
     $('#voicesError').hidden = true;
     $('#btnVoicesStart').disabled = true;
+    $('#btnVoicesDelete').disabled = true;
     $('#btnVoicesRefresh').disabled = true;
     $('#voicesChapters').innerHTML = '<div class="sync-empty">正在读取服务端章节…</div>';
-    $('#voicesChapterList').innerHTML = '<div class="sync-empty">正在读取章节…</div>';
-    $('#voicesChapterData').innerHTML = '';
+    if(s.directory)renderVoicesDirectory();
+    else {
+      $('#voicesChapterList').innerHTML = '<div class="sync-empty">正在读取章节…</div>';
+      $('#voicesChapterData').innerHTML = '';
+    }
     try {
+      if(!s.directory || refresh){
+        try {
+          const directory=await api('/api/library/books/'+encodeURIComponent(s.book.id)+'/readaloud/directory');
+          if(!current())return;
+          if(directory.directory_only){s.directory=directory;renderVoicesDirectory();}
+        }catch(e){if(!current())return;} // old server can still serve full matrix
+      }
+      if(!current())return;
       const params = new URLSearchParams();
       if (s.serviceId) params.set('service_id', s.serviceId);
       if (refresh) params.set('refresh', '1');
       const data = await api('/api/library/books/' + encodeURIComponent(s.book.id) +
         '/readaloud/corpora?' + params.toString());
-      if (token !== s.requestToken) return;
-      const prevVoices = s.data ? new Set(s.selectedVoices) : new Set();
-      const prevChapters = s.data ? new Set(s.selectedChapters) : new Set();
+      if (!current()) return;
+      const prevVoices=new Set(s.selectedVoices);
+      const prevChapters=new Set(s.selectedChapters);
       s.data = data;
+      s.directory={chapters:data.chapters,identity:data.identity};
       s.loading = false;
       const voiceIds = new Set();
       (data.available_voices || []).forEach(row => { if (row && row.voice_id) voiceIds.add(row.voice_id); });
@@ -3550,23 +3585,24 @@
       s.selectedVoices = new Set(Array.from(prevVoices).filter(id => voiceIds.has(id)));
       const chapterIds = new Set((data.chapters || []).map(row => Number(row.index)));
       s.selectedChapters = new Set(Array.from(prevChapters).filter(index => chapterIds.has(index)));
-      if (s.selectedChapter == null || !chapterIds.has(Number(s.selectedChapter))) {
+      if (!s.directoryPicked || s.selectedChapter == null || !chapterIds.has(Number(s.selectedChapter))) {
         const withLocal = (data.chapters || []).find(row => (row.local || []).length > 0);
         const first = withLocal || (data.chapters || [])[0];
         s.selectedChapter = first ? Number(first.index) : null;
       }
       renderVoicesCorpora();
     } catch (err) {
-      if (token !== s.requestToken) return;
+      if (!current()) return;
       s.loading = false;
       $('#voicesError').textContent = '读取多音色语料失败：' + err.message;
       $('#voicesError').hidden = false;
       $('#voicesChapters').innerHTML = '<div class="sync-empty">读取失败</div>';
       $('#voicesList').innerHTML = '<div class="sync-empty">读取失败</div>';
-      $('#voicesChapterList').innerHTML = '<div class="sync-empty">读取失败</div>';
-      $('#voicesChapterData').innerHTML = '';
+      if(!s.directory)$('#voicesChapterList').innerHTML = '<div class="sync-empty">读取失败</div>';
+      $('#voicesChapterData').innerHTML = '<div class="sync-empty">精确语料统计未取得，请重新读取。</div>';
+      $('#voicesNote').textContent='目录可查看；语料核对失败，请重新读取。';
     } finally {
-      if (token === s.requestToken) {
+      if (current()) {
         $('#btnVoicesRefresh').disabled = !!s.running;
         updateVoicesSelection();
       }
@@ -3760,7 +3796,8 @@
 
   function renderReadaloudChapterPanel() {
     const s = S.voices;
-    if (!s || !s.data) return;
+    if (!s) return;
+    if (!s.data){if(s.loading && s.directory)renderVoicesDirectory();return;}
     const chapters = s.data.chapters || [];
     const localMap = new Map();
     ((s.data.local && s.data.local.voices) || []).forEach(voice => {
@@ -4373,6 +4410,7 @@
     const cb = e.target.closest('input[data-voices-chapter]');
     if (!cb || !S.voices) return;
     S.voices.selectedChapter = Number(cb.dataset.voicesChapter);
+    S.voices.directoryPicked=true;
     renderReadaloudChapterPanel();
   });
   $('#voicesChapterData').addEventListener('click', e => {
@@ -4427,6 +4465,7 @@
   $('#btnVoicesPause').addEventListener('click', toggleVoicesPause);
   $('#btnVoicesCancel').addEventListener('click', cancelVoicesSync);
   $('#voicesDialog').addEventListener('close', () => {
+    if(S.voices)++S.voices.requestToken;
     if (S.voices && S.voices.poll) {
       clearTimeout(S.voices.poll);
       S.voices.poll = null;

@@ -69,6 +69,7 @@ class AssetPool:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "pool.sqlite3"
+        new_pool=not self.db_path.exists()
         with closing(sqlite3.connect(self.db_path, timeout=120)) as db, db:
             db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             db.execute("PRAGMA journal_mode=WAL")
@@ -150,6 +151,7 @@ class AssetPool:
                   FOREIGN KEY(owner,generation,sentence,part)
                     REFERENCES pending_slow(owner,generation,sentence,part) ON DELETE CASCADE);
             """)
+            if new_pool:db.execute("CREATE INDEX IF NOT EXISTS keys_asset ON keys(asset)")
 
     @contextmanager
     def _tx(self):
@@ -1114,6 +1116,60 @@ class AssetPool:
             return True
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
             return False
+
+    def validate_manifests(self, manifests):
+        """Bulk metadata-only equivalent to has_owner + validate.
+
+        Each invocation holds one bounded read snapshot, no waveform/BLOB
+        retrieval or decode. SQL IN/VALUES blocks are bounded below SQLite's
+        variable limit; missing/corrupt recipe rows remain independently false.
+        """
+        if not 1 <= len(manifests) <= 128:
+            raise ValueError("validate_manifests requires 1–128 manifests")
+        prepared={}
+        for i,m in enumerate(manifests):
+            try:
+                recipe=m["pool"]
+                if recipe.get("version")!=1:continue
+                rate=_integer(recipe["sample_rate"]);gain=float(recipe["gain"])
+                if rate<=0 or not math.isfinite(gain) or gain<0:continue
+                count=0;parts=[]
+                for row in recipe["parts"]:
+                    n=_integer(row["count"]);start=_integer(row["start"]);asset=row["asset_id"]
+                    if start<count or n<=0 or not isinstance(asset,str):
+                        raise ValueError("invalid recipe offsets/asset")
+                    count=start+n;parts.append((asset,n))
+                if not 0<count<=_integer(recipe["count"]):continue
+                prepared[i]=(str(m["pool_owner"]),str(m["pool_generation"]),rate,parts)
+            except (KeyError,TypeError,ValueError,OverflowError):continue
+        results=[False]*len(manifests)
+        if not prepared:return results
+        owners=list(dict.fromkeys((o,g) for o,g,*_ in prepared.values()))
+        assets=list(dict.fromkeys(a for _,_,_,parts in prepared.values() for a,_ in parts))
+        try:
+            with closing(sqlite3.connect(self.db_path.as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+                db.execute("BEGIN")
+                found=set();geometry={}
+                for start in range(0,len(owners),128):
+                    block=owners[start:start+128]
+                    vals=",".join("(?,?)" for _ in block)
+                    found.update(tuple(r) for r in db.execute(
+                        "WITH wanted(owner,generation) AS (VALUES "+vals+") "
+                        "SELECT w.owner,w.generation FROM wanted w WHERE EXISTS "
+                        "(SELECT 1 FROM refs r WHERE r.owner=w.owner AND r.generation=w.generation)",
+                        [x for pair in block for x in pair]))
+                for start in range(0,len(assets),400):
+                    block=assets[start:start+400]
+                    vals=",".join("?" for _ in block)
+                    # SQLite length(BLOB) uses stored length; no BLOB returned.
+                    for r in db.execute("SELECT a.id,a.count,p.rate,length(p.blob),p.bytes,a.start,p.count "
+                                        "FROM assets a JOIN packs p ON a.pack=p.id WHERE a.id IN ("+vals+")",block):
+                        if r[3]==r[4] and r[5]>=0 and r[5]+r[1]<=r[6]:geometry[r[0]]=(r[1],r[2])
+                for i,(owner,generation,rate,parts) in prepared.items():
+                    results[i]=(owner,generation) in found and all(geometry.get(a)==(n,rate) for a,n in parts)
+            return results
+        except (OSError,ValueError,TypeError,sqlite3.Error):
+            return [False]*len(manifests)
 
     def publish(self, owner, generation, recipe, *, max_key_assets=None):
         """Pin every occurrence in this generation, consume the staging pin.

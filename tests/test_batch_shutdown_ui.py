@@ -42,9 +42,14 @@ def exercise():
         def snapshot():
             if state["permission"]=="remote":return dict(editable=False,task_id=None,armed=False,state="idle",remaining_seconds=None,reason="仅本机可信来源可设置")
             plan=state["plan"];phase=state["phase"]
+            if "reason_override" in state:reason=state["reason_override"]
+            elif plan=="cancelled":reason="已取消合成完成后关机"
+            elif plan=="failed":reason="写盘异常或缺失未核实，不触发关机。"
+            elif plan=="countdown":reason=f"任务自然完成，已保存语料和最终质检清单，正常跳过 {state.get('skipped',0)} 条；60秒后请求关机。"
+            elif phase=="running" and plan in ("idle","armed"):reason="自然完成且处理保存结束后关机；正常最终质检跳过不阻止关机，手动停止或异常不关机。"
+            else:reason="仅本机运行中的批量任务可设置" if phase!="running" and plan=="idle" else None
             return dict(editable=phase=="running" or plan=="countdown",task_id=state["task"],armed=plan in ("armed","countdown"),state=plan,
-                        remaining_seconds=60 if plan=="countdown" else None,
-                        reason="已取消合成完成后关机" if plan=="cancelled" else "仅本机运行中的批量任务可设置" if phase!="running" and plan=="idle" else None)
+                        remaining_seconds=60 if plan=="countdown" else None,reason=reason)
         def batch():
             if state["task"] is None or state["phase"] in ("idle","single"):return None
             b=fixtures("/jobs/active","running")["batch"]
@@ -140,10 +145,12 @@ def exercise():
                 state["permission"]="legacy";nav();c.until(contains(opt,"当前服务版本不支持"));assert c.js(box+".disabled && !"+box+".checked")
                 # Active local batch: default unchecked; keyboard native toggle submits once; no optimistic confirmation.
                 state.update(permission="local",post_delay=.7);nav();enabled();layout();assert c.js("!"+box+".checked")
+                assert c.js(contains(opt,"正常最终质检跳过不阻止关机")+" && "+contains(opt,"手动停止或异常不关机"))
                 key_click();waitpost(1);assert posts[-1]=={"task_id":"task-A","armed":True}
                 assert c.js(box+".disabled && !"+box+".checked && "+contains(opt,"等待服务端确认")+" && !"+contains(log,"已设置合成完成后关机"))
                 c.js(box+".click()");assert len(posts)==1
                 confirm(True);enabled()
+                assert c.js(contains(opt,"正常最终质检跳过不阻止关机"))
                 if os.environ.get("BATCH_SHUTDOWN_SHOTS"):
                     c.js(opt+".scrollIntoView({block:'center'})");c.shot(Path(os.environ["BATCH_SHUTDOWN_SHOTS"])/"shutdown-armed.png")
                 key_click();waitpost(2);assert c.js(box+".disabled && "+checked(True)+" && "+contains(opt,"等待服务端确认"))
@@ -176,20 +183,23 @@ def exercise():
                 assert starts and state["task"]=="task-new-1" and c.js(checked(False))
                 key_click();waitpost(7);confirm(True)
                 assert posts[-1]=={"task_id":"task-new-1","armed":True}
-                # Natural success: after main task polling stops the independent status poll keeps the grace period cancellable.
-                state.update(phase="done",plan="countdown");c.until(opt+".dataset.state==='countdown'");enabled()
-                assert c.js(checked(True)+" && !document.querySelector('#shutdownCountdown').hidden && "+contains(opt,"取消勾选可取消"))
-                nav();c.until(opt+".dataset.state==='countdown'");enabled();assert c.js(checked(True)) # reload leaves server promise intact
+                # Natural completion with durable final QC skips: only the server decides and reports the real count.
+                state.update(phase="completed_with_failures",plan="countdown",skipped=10);c.until(opt+".dataset.state==='countdown'");enabled()
+                assert c.js(checked(True)+" && !document.querySelector('#shutdownCountdown').hidden && "+contains(opt,"取消勾选可取消")+" && "+contains(opt,"正常跳过 10 条")+" && "+contains(opt,"已保存语料和最终质检清单"))
+                # Older compatible backend without a reason: generic countdown, never invent a skipped count.
+                state["reason_override"]=None;nav();c.until(opt+".dataset.state==='countdown'");enabled()
+                assert c.js(contains(opt,"任务已自然完成")+" && !"+contains(opt,"正常跳过"))
+                state.pop("reason_override");nav();c.until(opt+".dataset.state==='countdown'");enabled();assert c.js(checked(True)+" && "+contains(opt,"正常跳过 10 条")) # reload leaves server promise intact
                 c.call("Emulation.setDeviceMetricsOverride",width=390,height=844,deviceScaleFactor=1,mobile=True);layout()
                 if os.environ.get("BATCH_SHUTDOWN_SHOTS"):
                     c.js(opt+".scrollIntoView({block:'center'})");c.shot(Path(os.environ["BATCH_SHUTDOWN_SHOTS"])/"shutdown-countdown-mobile.png")
                 key_click();waitpost(8);confirm(False);assert c.js(box+".disabled && document.querySelector('#shutdownCountdown').hidden")
                 # Service restart clears state. A failed batch, a standalone book, and stale old-service data never allow arming.
                 state.update(task=None,phase="idle",plan="idle");nav();c.until(contains(opt,"仅本机运行中"));assert c.js(box+".disabled && !"+box+".checked")
-                state.update(task="task-failure",phase="completed_with_failures",plan="failed");nav();c.until(opt+".dataset.state==='error'");assert c.js(box+".disabled && !"+box+".checked")
+                state.update(task="task-failure",phase="completed_with_failures",plan="failed");nav();c.until(opt+".dataset.state==='error'");assert c.js(box+".disabled && !"+box+".checked && "+contains(opt,"写盘异常或缺失未核实")+" && document.querySelector('#shutdownCountdown').hidden")
                 state.update(task=None,phase="single",plan="idle");nav();c.until(contains(opt,"仅本机运行中"));assert c.js(box+".disabled")
                 assert len(posts)==8 and not c.errors,(posts,c.errors)
-                print("PASS: real /tts/batch desktop/mobile, initial/idle/remote/legacy/single task lock, native keyboard, delayed POST receipts, duplicate click, transient read failure, external change, rejection, wrong-task ack, stop race, new task identity, natural countdown and reload/cancel, failed terminal and restart reset; fixture-only mutations, no real shutdown.")
+                print("PASS: real /tts/batch desktop/mobile, initial/idle/remote/legacy/single task lock, native keyboard, delayed POST receipts, duplicate click, transient read failure, external change, rejection, wrong-task ack, stop race, new task identity, natural completion/10 final QC skips reason, old reason fallback, countdown and reload/cancel, true failed terminal and restart reset; fixture-only mutations, no real shutdown.")
         finally:
             proc.terminate();proc.wait(timeout=12);server.should_exit=True;th.join(12);sk.close()
     return 0

@@ -167,6 +167,33 @@ def _generation_failure_report(exc):
     return quality.QualityReport(ok=False, issues=["generation_cap_no_eos"],metrics=metrics)
 
 
+def _ordinary_retry_exhausted(row):
+    return (not row.get("full_budget_recovery_pending") and
+            len(row["seeds"])-int(row.get("full_budget_recovery_attempts",0))>row["budget"])
+
+
+def _tail_rescue_pending(row,engine_name):
+    """One extra physical QC rescue, exclusively for the formal Qwen tail."""
+    if engine_name!="qwen3tts" or not _ordinary_retry_exhausted(row):return False
+    receipt=row.get("rescue") or {}
+    if receipt.get("status")=="failed":return False
+    if receipt.get("status")=="hard_pass_pending_commit":return True
+    source=row.get("failure_source");issues=set(row.get("issues") or [])
+    if source=="true_no_eos":return issues=={"generation_cap_no_eos"}
+    return bool(source in {"audio_qc","engine_qc"} and issues and issues <= {
+        "empty_audio","duration_too_short","duration_too_long","duration_runaway",
+        "repetition_loop","edge_silence_too_long","broadband_noise"})
+
+
+def _tail_rescue_seed(row,key):
+    receipt=row.get("rescue") or {}
+    if receipt.get("status")=="hard_pass_pending_commit":return receipt["seed"]
+    used={v for v in row["seeds"] if type(v) is int}
+    seed=(max(used)+1)%(2**32) if used else int(hashlib.sha256(key.encode()).hexdigest()[:8],16)
+    while seed in used:seed=(seed+1)%(2**32)
+    return seed
+
+
 def _generate_isolated(engine, jobs, *, speed, sample_rate, sampling, batch_size, should_stop=None):
     """Bounded isolation of attributable generation/QC failures.
 
@@ -2048,7 +2075,13 @@ def synthesize_groups_streaming(
             retry_failures.revalidate(resolved_partial_dirs[g],group_keys[g],keys,strict=retry_phase=="retry")
     def deferred_success(i):
         if i in deferred_keys:
-            retry_failures.remove(deferred_keys[i])
+            key=deferred_keys[i]
+            pm=pool_meta[i] if durable else None
+            receipt=(deferred_rows.get(i) or {}).get("rescue") or {}
+            if (pm and not pm.get("manual_approved") and receipt.get("status")=="hard_pass_pending_commit"
+                and pm.get("seed")==receipt.get("seed")):
+                retry_failures.record_rescue_success(key,receipt,pm["asset_id"],pm["seed"])
+            retry_failures.remove(key)
 
     matched_targets = {(part_groups[i],part_idents[i][0],part_idents[i][1]) for i in selected_parts}
     matched_sentences = {(g,i) for g,i,_ in matched_targets}
@@ -2178,6 +2211,11 @@ def synthesize_groups_streaming(
                     sentence_md5=hashlib.md5(groups[group_index][orig_i].strip().encode("utf-8")).hexdigest()))
                 if durable:
                     reusable_parts[-1]["asset_id"]=pm["asset_id"]
+                    if pm.get("seed") is not None:reusable_parts[-1]["seed"]=pm["seed"]
+                    receipt=(deferred_rows.get(part_id) or {}).get("rescue") or {}
+                    if (receipt.get("status")=="hard_pass_pending_commit" and pm.get("seed")==receipt.get("seed")
+                        and not pm.get("manual_approved")):
+                        reusable_parts[-1]["qc_rescue"]=dict(receipt,status="hard_pass",asset_id=pm["asset_id"])
                 gap=gap_samples if part_i<len(unit.parts)-1 else 0
                 cursor_samples+=n_samples+gap
                 if durable:
@@ -2553,7 +2591,9 @@ def synthesize_groups_streaming(
                 row = deferred_rows[i]
                 alias_key = (alias_key,tuple(row["seeds"]),row["budget"],
                     bool(row.get("full_budget_recovery_pending")),int(row.get("full_budget_recovery_attempts",0)),
-                    bool(row.get("full_budget_retry_text")))
+                    bool(row.get("full_budget_retry_text")),
+                    _tail_rescue_pending(row,engine.name),
+                    _tail_rescue_seed(row,reuse_keys[i]) if _tail_rescue_pending(row,engine.name) else None)
             first = leaders.setdefault(alias_key, i)
             if first == i:
                 representative_ids.append(i)
@@ -2870,10 +2910,15 @@ def synthesize_groups_streaming(
         return len(row["seeds"])-int(row.get("full_budget_recovery_attempts",0))
 
     def exhausted_retry(row):
-        return not row.get("full_budget_recovery_pending") and charged_attempts(row)>row["budget"]
+        return _ordinary_retry_exhausted(row) and not _tail_rescue_pending(row,engine.name)
+
+    def rescue_mode(i):
+        return bool(retry_failures is not None and retry_phase=="retry" and
+                    _tail_rescue_pending(deferred_rows[i],engine.name))
 
     def batch_seed(i):
         if retry_failures is not None and retry_phase == "retry":
+            if rescue_mode(i):return _tail_rescue_seed(deferred_rows[i],reuse_keys[i])
             base = deferred_rows[i]["seeds"][-1]
             return base if same_seed_recovery(i) or base is None else (int(base)+1) % (2**32)
         if i in previous:
@@ -2881,7 +2926,7 @@ def synthesize_groups_streaming(
         return (int(params.seed) + variant_slots[i]) % (2**32) if params.seed is not None else None
 
     def queue_key(i):
-        return (variant_slots[i],i in previous,-1 if batch_seed(i) is None else batch_seed(i),same_seed_recovery(i))
+        return (rescue_mode(i),variant_slots[i],i in previous,-1 if batch_seed(i) is None else batch_seed(i),same_seed_recovery(i))
 
     order.sort(key=queue_key)
     slot_ends = {}
@@ -2891,7 +2936,7 @@ def synthesize_groups_streaming(
     total_batches = 0
     first = 0
     for end in slot_ends.values():
-        total_batches += sum(1 for _ in _safe_slots(order[first:end], part_texts, batch_size, engine.name))
+        total_batches += (end-first if rescue_mode(order[first]) else sum(1 for _ in _safe_slots(order[first:end], part_texts, batch_size, engine.name)))
         first = end
     stopped = False
     done_parts = reused
@@ -2934,6 +2979,12 @@ def synthesize_groups_streaming(
                 detail.update(message=str(exc), failed_path=exc.failed_path)
         if rec.get("retry_identity") is not None:
             detail["retry_identity"] = rec["retry_identity"]
+            # Exact planned occurrence keys for this failed chunk. All other
+            # parts must have matching durable references before a natural
+            # QC-skip completion can authorize shutdown. Only terminal rows.
+            detail["terminal_group_parts"] = [
+                [*part_idents[i],part_keys[i],reuse_keys[i],variant_slots[i]]
+                for i in group_part_ids[g]]
         on_failed_group(g, detail)
 
     def report_exhausted(i,row):
@@ -2983,9 +3034,13 @@ def synthesize_groups_streaming(
             row = dict(seeds=seeds,budget=old["budget"] if old else quality.seed_retries(),
                        issues=list(record["report"].issues),metrics=dict(record["report"].metrics),
                        engine_error=record.get("engine_error"),failed_path=record.get("failed_path") or (old or {}).get("failed_path",""),
+                       failure_source=record.get("failure_source"),engine_name=engine.name,
                        audio_capture_status=capture_status,
                        approval_context=dict(checkpoint=dict(checkpoints[part_groups[j]].info),
                          key=part_keys[j],reuse_key=reuse_keys[j],slot=variant_slots[j],text=part_texts[j]))
+            if record.get("rescue_receipt") is not None:
+                row["rescue_required"]=True
+                row["rescue"]=dict(record["rescue_receipt"],status="failed")
             chain=(old or {}).get("diagnostic_chain")
             if diagnostic is not None:
                 # Each occurrence owns an independent diagnostic chain; the
@@ -3030,7 +3085,7 @@ def synthesize_groups_streaming(
             total_batches = 0
             first = 0
             for end in slot_ends.values():
-                total_batches += sum(1 for _ in _safe_slots(order[first:end],part_texts,batch_size,engine.name))
+                total_batches += (end-first if rescue_mode(order[first]) else sum(1 for _ in _safe_slots(order[first:end],part_texts,batch_size,engine.name)))
                 first = end
 
     def flush_failures(selected=None,reason="tail",preserve_only=False):
@@ -3136,6 +3191,7 @@ def synthesize_groups_streaming(
     planned_queue_keys={i:queue_key(i) for i in order}
     planned_seeds={i:batch_seed(i) for i in order}
     planned_recovery={i:same_seed_recovery(i) for i in order}
+    planned_rescue={i:rescue_mode(i) for i in order}
     stream_enabled=bool(defer_soft and retry_phase=="first_pass" and qc_queue is not None
         and engine.name=="qwen3tts" and batch_size>1 and performance.enabled("continuous")
         and performance.enabled("incremental_penalty")
@@ -3214,6 +3270,27 @@ def synthesize_groups_streaming(
                 if error is None:
                     quality_ms+=(time.perf_counter()-t_qc)*1000
                     quality_items+=1
+                rescue_receipt=None
+                if planned_rescue.get(i,False):
+                    assert len(missing)==1 and type(seed) is int
+                    prior=list(deferred_rows[i]["seeds"])
+                    rescue_receipt=dict(mode="isolated_b1",batch_size=1,seed=seed,
+                        prior_seeds=prior,attempt=len(prior)+1,full_budget=True)
+                    if report.ok:
+                        # A successful result is not yet durable. On a process crash
+                        # before checkpoint commit, the same reserved seed resumes.
+                        with review_coord.gate:
+                            _sync_manual_local()
+                            updates={}
+                            for j in [i,*aliases.get(i,[])]:
+                                if part_ready[j]:continue
+                                receipt=dict(rescue_receipt,status="hard_pass_pending_commit")
+                                row=dict(deferred_rows[j],rescue_required=True,rescue=receipt)
+                                deferred_rows[j]=row;updates[deferred_keys[j]]=row
+                            if updates:retry_failures.put_many(updates)
+                        # No further soft retries after the bounded rescue; the
+                        # unchanged hard QC has passed, not a content check.
+                        slow_rate=None
                 if report.ok and slow_rate is None:
                     commit_shared(i, piece, engine_share_ms, batch_part_events, batch_unit_events,seed=seed)
                 else:
@@ -3227,12 +3304,19 @@ def synthesize_groups_streaming(
                             "piece": piece,
                             "report": report,
                             "engine_error": str(error) if error is not None else None,
+                            "failure_source": ("audio_qc" if error is None else
+                                "engine_qc" if isinstance(error,quality.QualityError) else
+                                "true_no_eos" if type(error).__name__ in {"GraphIncompleteError","OfficialGenerationIncompleteError"}
+                                and hasattr(error,"indices") and not _capacity_recovery_required(error)
+                                and type(getattr(error,"limit",None)) is int and error.limit>0 else
+                                "unverified_engine"),
                             "failed_path": getattr(error,"failed_path","") if error is not None else "",
                             "engine_share_ms": engine_share_ms,
                             "mode": "slow" if report.ok else "hard",
                             "rate": slow_rate,
                             "full_budget_recovery":_capacity_recovery_required(error),
                             "input_retry_text":i in previous,
+                            "rescue_receipt":rescue_receipt,
                         }
                     if retry_failures is not None and not report.ok:
                         defer_hard(i,record)
@@ -3560,8 +3644,9 @@ def synthesize_groups_streaming(
                     if start==end:continue
             slot = _safe_slot(order, start, part_texts, batch_size, engine.name)
             slot = slot[:end-start]
+            if planned_rescue.get(slot[0],False):slot=slot[:1]
             adaptive_tail = None
-            if (len(slot) == batch_size and engine.name == "qwen3tts" and batch_size > 1
+            if (not planned_rescue.get(slot[0],False) and len(slot) == batch_size and engine.name == "qwen3tts" and batch_size > 1
                     and not planned_recovery.get(slot[0],False)
                     and performance.enabled("continuous") and performance.enabled("incremental_penalty")):
                 max_packs = refill_windows.configured_packs()
@@ -3638,11 +3723,11 @@ def synthesize_groups_streaming(
                 t0=time.perf_counter()
                 performance.set_pipeline_phase("producer","engine_infer" if measure_pipeline else "engine_qc")
                 try:
-                    admission=(refill_windows.force_full_budget() if recovery_mode else
+                    admission=(refill_windows.force_full_budget() if recovery_mode or planned_rescue.get(missing[0],False) else
                                refill_windows.approve(adaptive_tail) if adaptive_tail is not None else nullcontext())
                     with admission:
                         outcomes,isolated_stop=_generate_isolated(engine,group_jobs,speed=speed,sample_rate=sample_rate,
-                            sampling=batch_params,batch_size=batch_size,should_stop=should_stop)
+                            sampling=batch_params,batch_size=1 if planned_rescue.get(missing[0],False) else batch_size,should_stop=should_stop)
                 except refill_windows.AdaptiveTailBudgetExceeded:
                     if adaptive_tail is None:
                         raise

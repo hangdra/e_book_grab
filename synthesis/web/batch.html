@@ -138,6 +138,15 @@
     .book-remove{flex:none;color:#a13028;background:transparent;border:1px solid #e6c6c1;border-radius:6px;padding:4px 8px;cursor:pointer}
     .book-remove:disabled{opacity:.5;cursor:default}
     .book-row input{width:auto;margin:0}
+    #historicalBookPanel{border:1px solid #e5d8c5;background:#fffaf2;border-radius:9px;padding:9px 11px;margin:9px 0;color:#765638}
+    #historicalBookPanel summary{font-size:13px;font-weight:650;cursor:pointer}
+    #historicalBookPanel p{margin:7px 0}
+    #historicalBookList{max-height:260px;overflow:auto;overscroll-behavior:contain;gap:6px}
+    #historicalBookList .historical-book-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:7px;padding:8px;background:#fff;border:1px solid #eee5d7;border-radius:7px;font-size:12px;overflow-wrap:anywhere}
+    .historical-book-main{flex:1;min-width:0}.historical-book-main strong{display:block;color:#624d34}
+    .historical-book-tag{padding:2px 7px;border-radius:999px;color:#8b561b;background:#fff0d7;white-space:nowrap;font-size:11px}
+    .historical-cleanup{padding:4px 8px;border:1px solid #d9a69f;border-radius:7px;color:var(--danger);white-space:nowrap;background:#fff}
+    .historical-cleanup:hover{background:#fff1ee;border-color:var(--danger)}
     .book-row-main{display:flex;flex-direction:column;min-width:0;gap:1px}
     .book-row-main strong{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .book-row-meta{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -266,6 +275,11 @@
           <div></div>
         </details>
         <div class="book-list" id="localBook"><div class="hint" style="padding:10px">正在读取已收录电子书…</div></div>
+        <details id="historicalBookPanel" hidden>
+          <summary>历史语料版本 <span id="historicalBookCount">0</span> 本 · 不参与合成选择</summary>
+          <p class="hint">这些 book_id 已不属于当前统一正文目录；仅展示历史登记与身份，不等于仍在清洗书库。不能通过全选、勾选或同名匹配合成旧版本。点击删除进入数据库精确清理预览，当前书籍和其他书仍引用的语料受保护。</p>
+          <div class="book-list" id="historicalBookList" aria-label="历史语料版本"></div>
+        </details>
         <div class="hint">可同时勾选多本电子书；下方章节列表会按书分组，每本书都能单独全选/取消。已有语料会沿用，中断后再次开始只补缺失的块。</div>
       </div>
     </div>
@@ -769,6 +783,7 @@
   const LAST_PROFILE_KEY = 'novel.batch.lastProfileId';
   const S = {
     books: [],
+    historicalBooks: [],
     bookSource: 'upload',
     picked: new Map(),
     collapsedBooks: new Set(),
@@ -1043,7 +1058,7 @@
     const hasSelection = pickedEntries().some(e=>!e.revisionChanged&&e.ready&&e.registered&&!e.loading&&!e.error&&selectedIndicesFor(e.bookId).length>0);
     const incompleteDirectory=pickedEntries().some(e=>!e.directoryReady||e.loading||e.error||e.revisionChanged||!e.registered);
     $('#startBtn').disabled = S.running || S.uploading || changingFlag || incompleteDirectory || !hasSelection || !S.voiceId;
-    $('#stopBtn').disabled = !S.running;
+    $('#stopBtn').disabled = !S.running || flagStartInFlight;
     $('#voice').disabled = S.running || !S.voices.length;
     $('#profile').disabled = S.running || !S.profiles.length;
     updateBookControls();
@@ -1108,12 +1123,37 @@
       const total=Number(book.total||0),variants=Number(book.variants||0),md5=catalogMd5(book);
       stableText(meta,(total?fmtInt(total)+' 章':'')+(variants?' · '+fmtInt(variants)+' 个音色':'')+
         (md5?' · book_md5 '+md5:' · 正文待完成')+(catalogContentId(book)?' · book_id '+catalogContentId(book):'')+
-        (ready?'':' · 抓取未完成'));
+        (ready?'':' · 抓取未完成')+(book.registration_sync?(book.registration_sync.attempts?' · 新版本登记待重试':' · 新版本登记待同步'):''));
+      const syncError=book.registration_sync?.last_error||'';meta.title=syncError||meta.textContent;
       remove.disabled=disabled;stableHidden(remove,!(book.registered!==false&&catalogContentId(book)));
     });
     updateLocalBooksSummary();updateBookControls();
   }
 
+  function renderHistoricalBooks(){return visualCommit('renderHistoricalBooks',()=>{
+    const panel=$('#historicalBookPanel'),list=$('#historicalBookList');
+    const current=new Set(S.books.map(catalogContentId)),seen=new Set();
+    const items=S.historicalBooks.filter(book=>{
+      // History cleanup always uses the exact worker registration book_id,
+      // never a normalized/current content alias or work_id.
+      const id=String(book.book_id||'');if(!id||current.has(id)||seen.has(id)||book.historical!==true)return false;
+      seen.add(id);return true;
+    }).map(book=>({key:String(book.book_id),book}));
+    stableHidden(panel,!items.length);stableText($('#historicalBookCount'),fmtInt(items.length));
+    stableRows(list,items,()=>{
+      const row=makeElement('div','historical-book-row'),main=makeElement('div','historical-book-main'),name=makeElement('strong'),meta=makeElement('div','book-row-meta'),tag=makeElement('span','historical-book-tag','历史版本 · 不可选');
+      const cleanup=makeElement('a','historical-cleanup','删除');
+      cleanup.title='打开此历史book_id的数据清理预览，确认后才删除';
+      main.append(name,meta);row.append(main,tag,cleanup);row._parts={name,meta,tag,cleanup};return row;
+    },(row,item)=>{
+      const {book,key:id}=item;row.dataset.historicalBookId=id;
+      stableText(row._parts.name,book.name||book.title||id);
+      stableText(row._parts.meta,(book.total?fmtInt(book.total)+' 章 · ':'')+'book_md5 '+(catalogMd5(book)||'待核对')+' · book_id '+id+(book.retired===true?' · 正文已退役，保留旧语料身份':book.superseded===true?' · 新版已登记 '+book.superseded_by_book_id:''));
+      stableText(row._parts.tag,book.superseded===true?'已过期修订 · 不可选':'历史版本 · 不可选');
+      row._parts.cleanup.href='/tts/corpus?cleanup_book_id='+encodeURIComponent(id)+'&from=batch';
+      row._parts.cleanup.dataset.historyCleanupId=id;
+    });
+  });}
   const knownOrigins = new Map();
   async function updateOrigins(books) {
     const state = $('#localState');
@@ -1146,7 +1186,18 @@
     }
   }
 
-  let localBooksRequest=0;
+  let localBooksRequest=0,registrationPoll=null;
+  function watchRegistrationSync(){
+    clearTimeout(registrationPoll);registrationPoll=null;
+    const pending=S.books.filter(book=>book.registration_sync);if(!pending.length)return;
+    registrationPoll=setTimeout(async()=>{
+      if(document.hidden||S.running||S.uploading||S.bookSource!=="local"){watchRegistrationSync();return;}
+      try{const result=await api('/api/local-books/registration-sync'),current=result.pending||{};
+        const changed=pending.some(book=>{const old=book.registration_sync,now=current[book.work_id||book.canonical_ref];return !now||now.attempts!==old.attempts||now.generation!==old.generation;});
+        if(changed){await loadLocalBooks();return;}
+      }catch(e){}watchRegistrationSync();
+    },10000);
+  }
   async function loadLocalBooks() {
     const request=++localBooksRequest;
     const state = $('#localState');
@@ -1158,9 +1209,11 @@
       const data = await api('/api/v1/reader/books');
       if(request!==localBooksRequest)return;
       S.books = Array.isArray(data.books) ? data.books : [];
+      S.historicalBooks=Array.isArray(data.historical_books)?data.historical_books:[];
+      renderHistoricalBooks();
       S.books.forEach(book=>{if(!book.work_id&&!book.canonical_ref)book.localOrigins=knownOrigins.get(book.md5);});
       reconcileCanonicalSelection(S.books);
-      renderLocalBooks();renderChapterList();
+      renderLocalBooks();renderChapterList();watchRegistrationSync();
       if(!S.running&&!S.uploading&&pickedEntries().some(e=>e.loading&&!e.revisionChanged))void refreshAllStatus({rebuild:true,quiet:true});
       if(S.books.length && S.books.some(b=>!b.work_id&&!b.canonical_ref))updateOrigins(S.books);
       if (state) {
@@ -1180,6 +1233,7 @@
   }
 
   window.addEventListener('book-catalog-changed',()=>{if(!document.hidden&&!S.running)loadLocalBooks();});
+  window.addEventListener('pageshow',event=>{if(event.persisted&&!S.running)loadLocalBooks();});
   document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(!S.running)loadLocalBooks();pumpCoverage();}});
   function setBookSourceUI(mode) {
     S.bookSource = mode === 'local' ? 'local' : 'upload';
@@ -3159,12 +3213,9 @@
     if (!items.length) { addLog('请至少选择一章'); return; }
     beginFlagStart();beginShutdownTransition();
     S.running = true;
-    S.log = [];
-    S.announced = '';
-    stableText($('#log'), '');
     updateStartButton();
-    stableText($('#startState'), '正在创建任务…');
-    stableText($('#phaseLine'), '正在创建合成任务…');
+    stableText($('#startState'), '正在检查已有语料…');
+    stableText($('#phaseLine'), '正在核验所选章节的已发布语料…');
     try {
       const batch = await api('/api/v1/reader/batch/job', {
         method: 'POST',
@@ -3177,6 +3228,20 @@
           profile: S.profileId || null
         })
       });
+      if (batch.no_op === true) {
+        // Keep the previous task, performance and durable history untouched.
+        S.running = false;
+        finishFlagStart(null); endShutdownTransition(null);
+        void probeFlagJobs(true);
+        stableText($('#startState'), '无需合成');
+        stableText($('#phaseLine'), batch.message || '无需合成');
+        addLog(batch.message || '无需合成');
+        updateStartButton();
+        return;
+      }
+      S.log = [];
+      S.announced = '';
+      stableText($('#log'), '');
       S.batch = batch;
       S.job = null;
       S.running = batch.status === 'running';
@@ -3220,7 +3285,7 @@
   }
 
   async function stopJob() {
-    if (!S.running) return;
+    if (!S.running || flagStartInFlight) return;
     flagStopInFlight=true;flagStopIntent=true;flagJobEpoch++;
     beginShutdownTransition();setFlagTask('stopping',true);
     $('#stopBtn').disabled = true;
@@ -3488,6 +3553,10 @@
     if(value.state==='countdown')return !shutdown.active||shutdown.active.id===value.task_id;
     return !!shutdown.active?.eligible&&value.task_id===shutdown.active.id&&['idle','armed','cancelled'].includes(value.state);
   }
+  function shutdownCancelableReason(reason,fallback){
+    const text=reason||fallback;
+    return text.includes('取消勾选')||text.includes('反选')?text:text+' 取消勾选可取消。';
+  }
   function renderShutdown(){
     const box=$('#shutdownAfterBatch'),option=$('#shutdownOption'),value=shutdown.snapshot;
     const allowed=shutdownCanChange(),confirmed=shutdown.readState==='ready';
@@ -3499,14 +3568,14 @@
     else if(confirmed&&value){
       state=value.state;
       if(value.state==='countdown'){
-        message=allowed?'任务已自然完成，即将关机；取消勾选可取消。':(value.reason||'任务已自然完成，当前无法在此页面取消关机。');
+        message=allowed?shutdownCancelableReason(value.reason,'任务已自然完成，即将关机。'):(value.reason||'任务已自然完成，当前无法在此页面取消关机。');
         remaining=value.remaining_seconds===null?null:Math.max(0,Math.ceil(value.remaining_seconds-(performance.now()-shutdown.receivedAt)/1000));
-      }else if(value.state==='armed')message=allowed?(shutdown.receipt&&!shutdown.receiptError?'仅自然完成后执行；取消勾选可取消。':'已设置合成完成后关机；取消勾选可取消。'):(value.reason||'此设置已存在，当前任务或权限尚未确认。');
+      }else if(value.state==='armed')message=allowed?shutdownCancelableReason(value.reason,shutdown.receipt&&!shutdown.receiptError?'仅自然完成后执行，质检跳过以服务端最终判定为准。':'已设置合成完成后关机；质检跳过以服务端最终判定为准。'):(value.reason||'此设置已存在，当前任务或权限尚未确认。');
       else if(value.state==='requested')message=value.reason||'服务端已发出系统关机请求。';
       else if(value.state==='failed'){state='error';message=value.reason||'自动关机未执行。';}
       else if(value.state==='cancelled')message=shutdown.receipt&&!shutdown.receiptError?(allowed?'本任务不会自动关机；可重新勾选。':'本任务不会自动关机。'):(value.reason||'已取消自动关机。');
       else if(!allowed){state='locked';message=value.reason||'仅本机且当前批量合成正在运行时可设置。';}
-      else message='仅自然完成后关机；手动停止或任务失败不关机。';
+      else message=value.reason||'自然完成且处理保存结束后关机；质检跳过以服务端最终判定为准。手动停止或异常不关机。';
     }
     // During submission, preserve the last confirmed state; a request is not itself an acknowledgement.
     const checked=!!value?.armed;

@@ -4065,6 +4065,20 @@ class Library:
                         },
                     )
 
+    def corpus_identity_for_book(self,book,refresh=False):
+        return self.identity_for_book(book,refresh=refresh)
+
+    def readaloud_corpus_directory(self,book_id):
+        """Only book/chapter identity; never scan local or remote audio."""
+        book=self.get_book_raw(book_id)
+        identity,error=self.corpus_identity_for_book(book)
+        identity=identity or {}
+        chapters=[{k:r.get(k) for k in ("index","title","md5","chars","sentences","vol","volume_title")}
+                  for r in identity.get("chapters") or [] if isinstance(r,dict)]
+        return {"book":{"id":book["id"],"name":book.get("name","")},
+                "identity":{k:v for k,v in identity.items() if k!="chapters"},
+                "chapters":chapters,"directory_only":True,"error":error}
+
     def readaloud_corpora(self, book_id: str, service_id: str = "",
                           refresh: bool = False) -> dict:
         """按内容 md5 发现"同一本书在服务端有哪些音色语料"，并和本地语料对齐。
@@ -4080,7 +4094,7 @@ class Library:
         except ApiError as exc:
             service_error = exc.message
         base = normalize_service_url(service.get("url")) if service else ""
-        identity, identity_error = self.identity_for_book(book, refresh=refresh)
+        identity, identity_error = self.corpus_identity_for_book(book, refresh=refresh)
         identity = identity or {}
         local_map = self._local_corpus_map(book)
         local_voices = [info["voice"] for info in local_map.values()]
@@ -9488,6 +9502,9 @@ class Handler(BaseHTTPRequestHandler):
                         self.library.list_bookmarks(f"lib:{book_id}"),
                         cache="no-store",
                     )
+                    return
+                if rest == ["readaloud","directory"]:
+                    self._send_json(self.library.readaloud_corpus_directory(book_id),cache="no-store")
                     return
                 if rest == ["readaloud", "corpora"]:
                     refresh = str(query.get("refresh") or "").lower() in ("1", "true", "yes")

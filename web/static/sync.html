@@ -23,41 +23,43 @@ input:not([type=checkbox]){flex:1;min-width:160px;border-radius:9px;border:1px s
 button{cursor:pointer;background:#174437;color:white;border:0;border-radius:9px;padding:11px 20px}
 button:disabled{opacity:.52;cursor:default}
 input[type=checkbox]{width:18px;height:18px;margin:0}
-#list{max-height:46vh;overflow:auto;margin:16px 0}
-#list label{border-top:1px solid #e2e9e3;padding:13px 4px;cursor:pointer}
-#list span{flex:1;min-width:120px;overflow-wrap:anywhere}
-#list b{display:block;font-weight:500}
-#list strong{font-size:14px;color:#267058}
-.error,#list .error{color:#a53521}
-progress{width:100%;accent-color:#205b49}
-output{display:block;margin-top:10px;overflow-wrap:anywhere}
+#directions{display:grid;gap:16px}.panel{margin:0}
+.entries{max-height:38vh;overflow:auto;margin:14px 0;scrollbar-gutter:stable}
+.entries label{border-top:1px solid #e2e9e3;padding:9px 5px;cursor:pointer}
+.entries label:nth-child(even){background:#f5f8f4}.entries label:hover{background:#edf4ee}
+.entries label.owned{color:#587063}.entries .details{flex:1;min-width:160px;overflow-wrap:anywhere}
+.details b,.details small{display:block}.details small{font-size:.78rem}
+.entries strong{font-size:.85rem;color:#267058}.error,.entries .error{color:#a53521}
+progress{width:100%;accent-color:#205b49}output{display:block;margin-top:10px;overflow-wrap:anywhere}
+.toolbar{margin-top:12px}button:focus-visible,input:focus-visible{outline:3px solid #eac561;outline-offset:2px}
+@media(max-width:540px){.panel .actions button{width:100%}.entries label{gap:8px}.details small{font-size:.72rem}}
 </style>
 <main>
 <a href="/">← 云台书屋</a>
 <h1>同步电子书</h1>
-<p>从当前书屋（<b id="source"></b>）发送到目标书屋。只传书名、作者和当前正文及目录，不传音频、阅读进度、任务或清洗设置。</p>
+<p>本服务：<b id="source"></b>。按统一正文的 book_md5 比对；只同步书名、作者、章节和正文，不传朗读语料、进度或任务。</p>
 <form id="connect">
-<label for="address"><b>目标服务器</b></label>
+<label for="address"><b>目标服务</b></label>
 <div class="row" style="margin:10px 0">
 <input id="address" required placeholder="192.168.1.20:8111" list="history" autocomplete="off">
-<datalist id="history"></datalist>
-<button id="handshake">握手连接</button>
+<datalist id="history"></datalist><button id="handshake">连接并比对书籍</button>
 </div>
-<small>仅在可信局域网使用。目标端需更新并用 --lan 启动，HTTP 传输未加密。可从输入框选择最近连接的地址。</small>
-<output id="status"></output>
+<small>仅用于可信局域网；两端需支持双向同步，目标端需允许局域网访问（--lan）。HTTP 不加密。</small>
+<output id="status" role="status"></output>
 </form>
-<section id="books" hidden>
-<h2>选择当前书屋的书籍</h2>
-<p>爬虫与清洗优先发送已生成的简体版。相同版本跳过，同名书内容有变化时另存一本。</p>
-<div class="row">
-<label><input type="checkbox" id="all">全选可同步书籍</label>
-<input id="filter" type="search" placeholder="按书名筛选" aria-label="按书名筛选">
+<div id="books" hidden><div id="directions"></div></div>
+<template id="direction">
+<section class="panel">
+<h2></h2><small class="route"></small>
+<div class="row toolbar">
+<label><input type="checkbox" class="all">全选当前可同步项</label>
+<input class="filter" type="search" placeholder="按书名筛选" aria-label="按书名筛选">
 </div>
-<div id="list"></div>
-<div class="row"><b id="count"></b><button id="send" disabled>确认同步</button></div>
-<output id="summary"></output>
-<progress hidden id="progress" aria-label="同步进度"></progress>
+<div class="entries"></div>
+<div class="row actions"><b class="count"></b><button class="transfer" disabled></button></div>
+<output class="summary" role="status"></output><progress hidden aria-label="同步进度"></progress>
 </section>
+</template>
 </main>
 <script src="/static/sync.js"></script>
 </html>

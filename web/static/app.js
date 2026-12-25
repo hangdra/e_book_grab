@@ -1015,12 +1015,16 @@
     const previousIdentity=JSON.stringify(state.books.map(b=>[b.work_id||b.id,b.book_md5||null,b.revision||null]));
     const nextIdentity=JSON.stringify(nextBooks.map(b=>[b.work_id||b.id,b.book_md5||null,b.revision||null]));
     state.books = nextBooks;
-    if(!firstLoad && previousIdentity!==nextIdentity)window.notifyBookCatalogChanged?.();
+    if(!firstLoad && previousIdentity!==nextIdentity){
+      window.notifyBookCatalogChanged?.();
+      window.dispatchEvent(new CustomEvent("local-book-catalog-refresh"));
+    }
     state.tasks = nextTasks;
     state.stats = data.stats || {};
     if (data.translation) applyTranslationSettings(data.translation);
     if (data.chapter_settings) applyChapterSettings(data.chapter_settings);
     state.loaded = true;
+    if(libraryFocus)libraryFocus.fresh=true;
     state.snapshot = new Map(
       nextBooks.map((book) => [
         book.id,
@@ -3110,6 +3114,47 @@
   // 轮询刷新时不能整段重写书库：替换掉正在 :hover 的 .book-card 会让
   // transform 过渡从头播放，鼠标停在卡片上时就会规律地“跳”一下。
   let libraryMd5Signature = "";
+  let libraryFocus=null;
+  function libraryTargetFromHash(){
+    const match=/^#library\?(.*)$/.exec(location.hash);
+    if(!match)return null;
+    const q=new URLSearchParams(match[1]),bookId=(q.get("book_id")||"").trim();
+    return bookId?{bookId,workId:(q.get("work_id")||"").trim(),fresh:false,attempted:false}:null;
+  }
+  function setLibraryFocusStatus(message,kind){
+    const el=document.getElementById("libraryFocusStatus");
+    if(!el)return;el.hidden=!message;el.dataset.kind=kind||"";setElementText(el,message||"");
+  }
+  function setupLibraryFocus(){
+    libraryFocus=libraryTargetFromHash();
+    if(libraryFocus){
+      // Explicit navigation clears prior search once; normal polling/search remains untouched.
+      state.query="";els.searchInput.value="";
+      setLibraryFocusStatus("正在按 book_id 定位目标正文…","waiting");
+      if(state.loaded)refreshDashboard();
+    }else{setLibraryFocusStatus("",null);}
+    for(const card of els.bookList.children)card.classList.remove("is-library-target");
+  }
+  function applyLibraryFocus(){
+    const target=libraryFocus;
+    if(!target||!target.fresh)return;
+    const same=state.books.filter(book=>String(book.book_id||book.tts_book_id||"")===target.bookId);
+    const match=same.length===1?same[0]:same.find(book=>target.workId&&String(book.work_id||book.id)===target.workId);
+    const card=match&&Array.from(els.bookList.children).find(node=>node.dataset.id===String(match.id));
+    for(const node of els.bookList.children)node.classList.toggle("is-library-target",node===card);
+    if(!match){
+      setLibraryFocusStatus(same.length?"目标 book_id 对应多个当前记录，无法唯一定位。":"目标正文版本已变化或未在清洗书库，不会跳到同名的其他版本。","warning");
+      target.attempted=true;return;
+    }
+    if(!card){setLibraryFocusStatus("已核实目标正文，当前搜索条件未显示它。","waiting");return;}
+    setLibraryFocusStatus("已定位正文：《"+(match.title||target.bookId)+"》","found");
+    if(target.attempted)return;
+    target.attempted=true;
+    requestAnimationFrame(()=>{
+      if(libraryFocus!==target||!card.isConnected||!card.classList.contains("is-library-target"))return;
+      card.setAttribute("tabindex","-1");card.focus({preventScroll:true});card.scrollIntoView({block:"center",behavior:"instant"});
+    });
+  }
   function renderBooks() {
     if (!state.loaded) return;
     const allBooks = state.books;
@@ -3134,13 +3179,13 @@
       els.bookList.innerHTML = "";
       els.emptyState.hidden = false;
       els.noResults.hidden = true;
-      return;
+      applyLibraryFocus();return;
     }
     if (filtered.length === 0) {
       els.bookList.innerHTML = "";
       els.emptyState.hidden = true;
       els.noResults.hidden = false;
-      return;
+      applyLibraryFocus();return;
     }
     els.emptyState.hidden = true;
     els.noResults.hidden = true;
@@ -3158,11 +3203,12 @@
       Array.from(els.bookList.children).forEach((card, index) => {
         patchedElementHtml.set(card, cards[index]);
       });
-      return;
+      applyLibraryFocus();return;
     }
     existing.forEach((card, index) => {
       patchElementHtml(card, cards[index]);
     });
+    applyLibraryFocus();
   }
 
   // ------------------------------------------------------------------ 采集
@@ -7346,14 +7392,16 @@
       synthDesk.showModal();
       loadSynthDesk();
     }
+    setupLibraryFocus();
     if (!home && !deskStarted) {
       deskStarted = true;
       init();
     }
-    if (!home && location.hash === "#library") {
+    if (!home && (location.hash === "#library"||location.hash.startsWith("#library?"))) {
       document.getElementById("library")?.scrollIntoView();
     }
   }
   window.addEventListener("hashchange", enterDesk);
+  window.addEventListener("library-refocus",()=>{if(location.hash.startsWith("#library?"))setupLibraryFocus();});
   enterDesk();
 })();

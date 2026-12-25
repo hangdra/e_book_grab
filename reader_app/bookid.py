@@ -420,7 +420,7 @@ def parse_book_identity(text: str, file_digest: str = "") -> dict:
 
 
 def book_identity_for(text: str, name: str, file_digest: str = "") -> dict:
-    """``parse_book_identity`` 的便利版本（book_id 只由整书内容 md5 决定）。"""
+    """``parse_book_identity`` 的便利版本（book_id 由整书 MD5 加统一分句契约 v2 推导）。"""
     result = parse_book_identity(text, file_digest)
     result["summary"]["book_id"] = result["book_id"]
     result["book_id"] = result["summary"]["book_id"]

@@ -1165,7 +1165,7 @@
     <footer><button type="button" id="resetFix">恢复原句</button><button type="button" id="cancelFix">取消</button><button type="submit" id="saveFix">保存本句</button></footer>
   </form>
 </dialog>
-<script src="sentence-splitter.js?v=5"></script>
+<script src="sentence-splitter.js?v=5-id2"></script>
 <script src="pause-settings.js"></script>
 <script src="/static/local-books.js" defer></script>
 <script>
@@ -1437,10 +1437,14 @@
       : d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   }
 
-  /* book_id = bk_ + 整书内容 md5（与 bookid.py / 朗读服务一致） */
-  function bookIdFor(name, chapters) {
+  /* Offline preview only: the shared JS mirror uses the same v2 identity contract.
+     Managed books take the ID/geometry returned by the authoritative backend. */
+  function bookMd5For(chapters) {
     const texts = (chapters || []).map(ch => chapterSentences(ch).join('\n'));
-    return 'bk_' + SentenceSplitter.md5Hex(texts.join('\n\n'));
+    return SentenceSplitter.md5Hex(texts.join('\n\n'));
+  }
+  function bookIdFor(name, chapters) {
+    return SentenceSplitter.bookIdFromMd5(bookMd5For(chapters));
   }
 
   let toastTimer = null;
@@ -2132,7 +2136,7 @@
       let msg = res.status + ' ' + res.statusText;
       try {
         const data = await res.json();
-        msg = data.detail || data.message || msg;
+        msg = data.detail || data.error || data.message || msg;
         if (Array.isArray(msg)) msg = msg.map(m => (m && m.msg) || String(m)).join('；');
       } catch (e) {}
       throw Object.assign(new Error(String(msg)), { status: res.status });
@@ -3379,15 +3383,18 @@
 
   async function refreshStatus() {
     if (!svc.online || !state.bookId) { updatePregenUI(true); return null; }
+    const context=registrationContext();
     try {
       const st = await apiJson(statusUrl());
+      if(!registrationStillCurrent(context))return null;
       svc.status = st;
-      svc.registered = true;
+      svc.registered = context.gateway?!!context.workId&&canonicalStatusMatches(st,context):remoteStatusMatches(st,context);
       buildStatusExtras(st);
       if (st.job && st.job.status === 'running') startPolling();
       updatePregenUI(true);
       return st;
     } catch (err) {
+      if(!registrationStillCurrent(context))return null;
       if (err.status === 404) {
         svc.status = null;
         svc.registered = false;
@@ -3430,53 +3437,88 @@
     return [job.status, job.done, job.total, cur.chapter, cur.chunk, job.done_chapters].join('|');
   }
 
-  /* 登记：把章节句子列表送到服务端（分批） */
+  /* CANONICAL_READER_REGISTER_BEGIN */
+  function registrationContext(){
+    let gateway=false;
+    try{
+      const page=new URL(location.href),service=new URL(svc.base||page.origin,page);
+      const loopback=host=>host==='localhost'||host==='[::1]'||/^127\./.test(host);
+      gateway=!!LIB&&(service.origin===page.origin||(loopback(service.hostname)&&loopback(page.hostname)&&service.protocol===page.protocol&&service.port===page.port));
+    }catch(e){}
+    return {base:svc.base,bookId:state.bookId,workId:state.canonicalWorkId||'',md5:state.bookMd5||'',revision:state.revision||'',
+      incomplete:!!state.canonicalIncomplete,chapters:state.chapters,name:state.bookName,novelId:state.novelId,gateway};
+  }
+  function registrationStillCurrent(context){
+    return context.base===svc.base&&context.bookId===state.bookId&&context.workId===(state.canonicalWorkId||'')&&
+      context.revision===(state.revision||'')&&context.chapters===state.chapters;
+  }
+  function canonicalStatusMatches(status,context){
+    if(!status||!context.workId||!context.md5||!context.revision||status.retired===true||
+       (status.book_id||status.tts_book_id)!==context.bookId||(status.book_md5||status.md5)!==context.md5||
+       status.canonical_ref!==context.workId||status.canonical_revision!==context.revision||status.id_version!==2)return false;
+    const have=new Set((Array.isArray(status.chapters)?status.chapters:[]).map(c=>Number(c.index)));
+    return have.size===context.chapters.length&&context.chapters.every((_,i)=>have.has(i));
+  }
+  function remoteStatusMatches(status,context){
+    if(!status||status.retired===true)return false;
+    const id=status.book_id||status.tts_book_id,md5=status.book_md5||status.md5;
+    return (!id||id===context.bookId)&&(!context.md5||!md5||md5===context.md5);
+  }
   async function ensureRegistered(onProgress) {
     if (!svc.online) throw new Error('服务未连接');
     if (!state.bookId) throw new Error('还没有加载书籍');
-    if (svc.registered && svc.status) return svc.status;
+    const context=registrationContext();
+    if(context.incomplete)throw new Error('抓取尚未完成，本书暂不能登记正式语料。');
+    // Opening a temporary file in this browser is preview, not an implicit
+    // upload into the person's canonical SQL library.
+    if(context.gateway&&!context.workId)throw new Error('临时 TXT 可预览和即时朗读；生成持久语料前请先将书籍加入电子书库，再从书库打开。');
+    if(context.gateway&&(!context.md5||!context.revision))throw new Error('无法确认规范正文身份，请重新从书库打开。');
+    if (svc.registered && svc.status && (context.gateway?canonicalStatusMatches(svc.status,context):remoteStatusMatches(svc.status,context))) return svc.status;
     if (svc.registerTask) return svc.registerTask;
-
-    svc.registerTask = (async () => {
-      let st = await apiJsonSafe(statusUrl());
-      const have = new Set(st ? (st.chapters || []).map(c => c.index) : []);
-      const missing = [];
-      for (let i = 0; i < state.chapters.length; i++) if (!have.has(i)) missing.push(i);
-
-      if (!st || missing.length) {
-        const BATCH = 4;
-        let sent = 0;
-        for (let k = 0; k < missing.length; k += BATCH) {
-          const part = missing.slice(k, k + BATCH).map(i => ({
-            index: i,
-            title: state.chapters[i].title,
-            sentences: chapterSentences(state.chapters[i])
-          }));
-          if (!part.length) break;
-          st = await apiJson('/api/v1/reader/books/' + encodeURIComponent(state.bookId), {
-            method: 'PUT',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              name: state.bookName,
-              total: state.chapters.length,
-              source_novel_id: state.novelId || null,
-              chapters: part
-            })
-          });
-          sent += part.length;
-          if (onProgress) onProgress(sent, missing.length);
+    const assertCurrent=()=>{if(!registrationStillCurrent(context))throw new Error('书籍或朗读服务已切换，请重新确认当前正文。');};
+    const task = (async () => {
+      let st = await apiJsonSafe(statusUrl());assertCurrent();
+      if(context.gateway){
+        if(!canonicalStatusMatches(st,context)){
+          // Read the current SQL body on the gateway; never PUT browser-derived
+          // chapters or use the obsolete geometry-only ID for a managed book.
+          const params=new URLSearchParams({canonical_ref:context.workId,expected_md5:context.md5,expected_book_id:context.bookId});
+          st=await apiJson('/api/v1/reader/import?'+params.toString(),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:new Uint8Array(0),timeout:120000});
+          assertCurrent();
+          if(!canonicalStatusMatches(st,context))throw new Error('合成登记未确认当前规范正文及分句版本，请刷新书籍。');
         }
+        if(onProgress)onProgress(context.chapters.length,context.chapters.length);
+      }else{
+        // Explicit remote or standalone service may not expose the local SQL
+        // authority. Keep compatibility using the current v2 ID and exact
+        // backend-provided sentence rows (offline preview uses tested mirror).
+        if(st&&!remoteStatusMatches(st,context))throw new Error('朗读服务返回不同正文ID或MD5；请先同步或升级服务。');
+        const have = new Set(st ? (st.chapters || []).map(c => Number(c.index)) : []);
+        const missing = [];
+        for (let i = 0; i < context.chapters.length; i++) if (!have.has(i)) missing.push(i);
+        if (!st || missing.length) {
+          const BATCH = 4;
+          let sent = 0;
+          for (let k = 0; k < missing.length; k += BATCH) {
+            assertCurrent();
+            const part = missing.slice(k, k + BATCH).map(i => ({index:i,title:context.chapters[i].title,sentences:chapterSentences(context.chapters[i])}));
+            if (!part.length) break;
+            st = await apiJson('/api/v1/reader/books/' + encodeURIComponent(context.bookId), {
+              method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({
+                name:context.name,total:context.chapters.length,source_novel_id:context.novelId||null,chapters:part})});
+            assertCurrent();sent+=part.length;if(onProgress)onProgress(sent,missing.length);
+          }
+        }
+        if(!remoteStatusMatches(st,context))
+          throw new Error('朗读服务返回不同正文ID或MD5；请先同步或升级服务。');
       }
-      svc.status = st;
-      svc.registered = true;
-      if (st) buildStatusExtras(st);
-      updatePregenUI(true);
-      return st;
+      assertCurrent();svc.status=st;svc.registered=true;
+      if(st)buildStatusExtras(st);updatePregenUI(true);return st;
     })();
-
-    try { return await svc.registerTask; }
-    finally { svc.registerTask = null; }
+    svc.registerTask=task;
+    try{return await task;}finally{if(svc.registerTask===task)svc.registerTask=null;}
   }
+  /* CANONICAL_READER_REGISTER_END */
 
   /* =========================================================
      9. 生成任务
@@ -7833,8 +7875,8 @@
     state.fileKey = fileName + '::' + (opts?.libraryId || text.length);
     state.novelId = (opts && opts.novelId) || null;
     const canonicalRef=opts?.canonicalWorkId||parsed.work_id||parsed.canonical_ref||'';
-    state.bookId=opts?.ttsBookId||parsed.tts_book_id||parsed.book_id||(canonicalRef?'':bookIdFor(state.bookName,parsed.chapters));
-    state.bookMd5=opts?.bookMd5||parsed.book_md5||'';
+    state.bookMd5=opts?.bookMd5||parsed.book_md5||(canonicalRef?'':bookMd5For(parsed.chapters));
+    state.bookId=opts?.ttsBookId||parsed.tts_book_id||parsed.book_id||(canonicalRef?'':SentenceSplitter.bookIdFromMd5(state.bookMd5));
     state.libraryId = (opts && opts.libraryId) || null;
     state.canonicalWorkId=opts?.canonicalWorkId||parsed.work_id||parsed.canonical_ref||'';
     state.legacyLibraryIds=Array.isArray(opts?.legacyIds)?opts.legacyIds:[];

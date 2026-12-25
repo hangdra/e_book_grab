@@ -204,13 +204,13 @@ class Md5JobRequest(BaseModel):
 class BatchBookItem(BaseModel):
     book_id: str = Field(description="已收录电子书的 book_id")
     chapters: list[int] | None = Field(
-        default=None, description="只合成这些章（按数组顺序执行）；不传表示整本"
+        default=None, description="只合成这些章（按数组顺序执行）；不传/ null 表示整本，批量创建时 [] 表示未选章节"
     )
 
 
 class BatchJobRequest(BaseModel):
     books: list[BatchBookItem] = Field(
-        min_length=1, description="要按顺序合成的电子书列表（每本可单独选章）"
+        description="要按顺序合成的电子书列表（每本可单独选章）"
     )
     voice_id: str | None = Field(default=None, description="音色 ID；整批共用")
     speed: float = Field(default=1.0, ge=0.25, le=4.0)
@@ -541,9 +541,13 @@ def stop_batch_job() -> dict:
 
 
 @router.get("/corpus")
-def corpus_overview() -> dict:
-    """后台「语料管理」：已生成朗读数据的电子书、音色汇总与总大小。"""
-    items = library.corpus_overview()
+def corpus_overview(directory_only: bool=False) -> dict:
+    """目录先行；旧调用默认保持精确完整汇总。"""
+    items = library.corpus_overview(directory_only=directory_only)
+    if directory_only:
+        return {"books":items,"book_count":len(items),
+                "voice_count":sum(len(item["voices"]) for item in items),
+                "directory_only":True,"stats_known":False}
     return {
         **{k:sum(r[k] for r in items) for k in ("checkpoint_parts","checkpoint_soft","checkpoint_ms","checkpoint_bytes")},
         "books": items,
@@ -633,6 +637,74 @@ async def receive_ebook(digest: str, request: Request, name: str, work_id: str =
     return await run_in_threadpool(_receive_ebook, digest, name, work_id, bytes(raw), _sync_origin(request))
 
 
+class RetirementRequest(BaseModel):
+    work_id: str
+    protected_ids: list[str] = Field(default_factory=list,max_length=20000)
+    book_id: str
+    book_md5: str
+
+
+@router.post("/internal/canonical-retire")
+def retire_canonical(req: RetirementRequest, request: Request):
+    import os,secrets
+    from ..services import retirement
+    token=os.environ.get("EBOOK_LOCAL_REVISION_TOKEN") or ""
+    if (not token or not request.client or request.client.host not in {"127.0.0.1","::1"}
+        or not secrets.compare_digest(request.headers.get("X-Local-Revision-Token",""),token)):
+        raise HTTPException(403,"local SQL authority required")
+    try:return retirement.retire(library,req.work_id,req.protected_ids,req.book_id,req.book_md5)
+    except (ValueError,RuntimeError,OSError) as exc:raise HTTPException(409,str(exc)) from exc
+
+
+class HistoricalPurgeRequest(RetirementRequest):
+    token: str | None = None
+    confirm: bool = False
+
+
+def _purge_authority(request):
+    import os,secrets
+    token=os.environ.get("EBOOK_LOCAL_REVISION_TOKEN") or ""
+    if (not token or not request.client or request.client.host not in {"127.0.0.1","::1"}
+        or not secrets.compare_digest(request.headers.get("X-Local-Revision-Token",""),token)):
+        raise HTTPException(403,"local SQL authority required")
+
+
+class CorpusDataRequest(BaseModel):
+    protected_ids: list[str] = Field(default_factory=list,max_length=20000)
+    protected_md5s: list[str] = Field(default_factory=list,max_length=20000)
+    protected_work_ids: list[str] = Field(default_factory=list,max_length=20000)
+    protected_source_hashes: list[str] = Field(default_factory=list,max_length=40000)
+    page: int = Field(1,ge=1)
+    page_size: int = Field(50,ge=1,le=100)
+    book_id: str | None = None
+    book_ids: list[str] | None = Field(default=None,max_length=100)
+
+
+@router.post("/internal/canonical-purge/inventory")
+def corpus_data_inventory(req: CorpusDataRequest,request: Request):
+    from ..services import corpus_data
+    _purge_authority(request)
+    try:return corpus_data.inventory(library,req.protected_ids,req.protected_md5s,req.protected_work_ids,req.page,req.page_size,req.protected_source_hashes,req.book_id,req.book_ids)
+    except (ValueError,RuntimeError,OSError,sqlite3.Error) as exc:raise HTTPException(409,str(exc)) from exc
+
+
+@router.post("/internal/canonical-purge/preview")
+def preview_canonical_purge(req: HistoricalPurgeRequest,request: Request):
+    from ..services import retirement_purge
+    _purge_authority(request)
+    try:return retirement_purge.preview(library,req.work_id,req.book_id,req.book_md5,req.protected_ids)
+    except (ValueError,RuntimeError,OSError,sqlite3.Error) as exc:raise HTTPException(409,str(exc)) from exc
+
+
+@router.post("/internal/canonical-purge")
+def apply_canonical_purge(req: HistoricalPurgeRequest,request: Request):
+    from ..services import retirement_purge
+    _purge_authority(request)
+    if req.confirm is not True or not req.token:raise HTTPException(400,"exact preview confirmation required")
+    try:return retirement_purge.apply(library,req.work_id,req.book_id,req.book_md5,req.protected_ids,req.token)
+    except (ValueError,RuntimeError,OSError,sqlite3.Error) as exc:raise HTTPException(409,str(exc)) from exc
+
+
 @router.post("/import")
 async def import_book(
     request: Request,
@@ -643,6 +715,7 @@ async def import_book(
     canonical_revision: str | None = Query(default=None),
     expected_book_id: str | None = Query(default=None),
     content_sha256: str | None = Query(default=None),
+    metadata_only: bool = Query(default=False),
 ) -> dict:
     """服务端批量合成页：直接上传 TXT，解析章节并登记成可合成的书。"""
     raw = await request.body()
@@ -663,7 +736,7 @@ async def import_book(
                                            canonical_ref=canonical_ref, expected_md5=expected_md5,
                                            canonical_revision=canonical_revision,
                                            expected_book_id=expected_book_id,content_sha256=content_sha256,
-                                           origin=origin)
+                                           origin=origin,metadata_only=metadata_only)
         if filename.lower().endswith(".zip"):
             return library.import_edition_zip(raw)
         return await run_in_threadpool(library.import_text_book, filename, raw, name=name, origin=origin)
@@ -778,10 +851,12 @@ def delete_book_voice(book_id: str, variant: str) -> dict:
 
 
 @router.get("/books/{book_id}/corpus")
-def book_corpus(book_id: str) -> dict:
+def book_corpus(book_id: str, directory_only: bool=False, summary_only: bool=False) -> dict:
     """后台「语料管理」：一本书的章节列表、AI 音色版本与逐章语料分布。"""
     try:
-        return library.corpus_detail(book_id)
+        if directory_only and summary_only:raise ValueError("目录与汇总模式不能同时启用")
+        if summary_only:return library.corpus_book_summary(book_id)
+        return library.corpus_detail(book_id,directory_only=directory_only)
     except ValueError as exc:
         raise _bad_request(exc) from exc
     except FileNotFoundError as exc:

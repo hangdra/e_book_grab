@@ -384,6 +384,29 @@ class Database:
                     algorithm TEXT NOT NULL,
                     FOREIGN KEY (work_id) REFERENCES books(id) ON DELETE CASCADE
                 );
+                -- A body change invalidates the current identity in this same
+                -- transaction. Existing precisely bound TTS works also receive
+                -- one durable, coalescing registration request. No network or
+                -- old-version mutation is performed inside a SQLite trigger.
+                CREATE INDEX IF NOT EXISTS canonical_alias_work_source ON canonical_aliases(work_id,source);
+                CREATE TABLE IF NOT EXISTS canonical_tts_sync (
+                    work_id TEXT PRIMARY KEY, generation INTEGER NOT NULL,
+                    previous_md5 TEXT NOT NULL, previous_revision TEXT NOT NULL,
+                    requested_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    retry_at REAL NOT NULL DEFAULT 0, last_error TEXT,
+                    FOREIGN KEY (work_id) REFERENCES books(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS canonical_tts_sync_due ON canonical_tts_sync(retry_at,requested_at);
+                CREATE TRIGGER IF NOT EXISTS canonical_tts_identity_invalidated
+                   AFTER DELETE ON canonical_identity
+                   WHEN EXISTS(SELECT 1 FROM books WHERE id=OLD.work_id)
+                    AND EXISTS(SELECT 1 FROM canonical_aliases WHERE work_id=OLD.work_id AND source='tts' AND substr(alias,1,7)='tts:bk_' AND length(alias)=39 AND substr(alias,8) NOT GLOB '*[^0-9a-f]*')
+                   BEGIN
+                     INSERT INTO canonical_tts_sync(work_id,generation,previous_md5,previous_revision,requested_at,attempts,retry_at,last_error)
+                       VALUES(OLD.work_id,1,OLD.book_md5,OLD.revision,CAST(strftime('%s','now') AS REAL),0,0,NULL)
+                       ON CONFLICT(work_id) DO UPDATE SET generation=canonical_tts_sync.generation+1,
+                         requested_at=excluded.requested_at,attempts=0,retry_at=0,last_error=NULL;
+                   END;
                 CREATE TRIGGER IF NOT EXISTS canonical_books_title
                    AFTER UPDATE OF title ON books WHEN OLD.title IS NOT NEW.title
                    BEGIN DELETE FROM canonical_identity WHERE work_id = NEW.id; END;

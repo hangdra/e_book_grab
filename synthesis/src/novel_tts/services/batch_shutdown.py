@@ -106,7 +106,7 @@ class ShutdownPlan:
                      if self._state=="countdown" and self._deadline is not None else None)
         editable = armed or (can_arm and self._state in {"idle","cancelled"})
         return dict(editable=bool(editable),task_id=task_id,armed=armed,state=self._state,
-                    remaining_seconds=remaining,reason=self._reason or (None if editable else unavailable_reason or IDLE_REASON))
+                    remaining_seconds=remaining,reason=self._reason or unavailable_reason or (None if editable else IDLE_REASON))
 
     def view(self, batch, can_arm=False, unavailable_reason=None):
         with self._lock:
@@ -126,7 +126,7 @@ class ShutdownPlan:
                 if self._state != "armed":
                     self._invalidate_timer_locked()
                     self._state = "armed"
-                    self._reason = f"已启用合成完成后关机：仅本任务自然成功并持久保存全部语料后，倒计时{COUNTDOWN_SECONDS}秒关机。"
+                    self._reason = f"已启用合成完成后关机：仅本任务自然处理完毕、语料与最终质检跳过清单均确认保存后，倒计时{COUNTDOWN_SECONDS}秒关机；停止或异常不关机。"
                     logger.info("启用批量完成后关机 task=%s",self._task_id)
             else:
                 if self._state in {"requested","failed"}:
@@ -167,7 +167,7 @@ class ShutdownPlan:
             else:
                 self._invalidate_timer_locked()
 
-    def start_countdown(self,batch):
+    def start_countdown(self,batch,*,skipped=0):
         """Caller holds configuration_guard, has checked durable done and idleness."""
         with self._lock:
             if self._closing or not self._matches_locked(batch) or self._state!="armed":
@@ -175,7 +175,9 @@ class ShutdownPlan:
             self._invalidate_timer_locked()
             self._state = "countdown"
             self._deadline = self._clock()+COUNTDOWN_SECONDS
-            self._reason = f"任务自然完成且已保存语料，{COUNTDOWN_SECONDS}秒后请求系统正常关机；可以取消。"
+            self._reason = (f"任务自然完成，最终质检跳过 {skipped} 个片段，失败清单与其他语料均已保存；"
+                            if skipped else "任务自然完成且已保存语料；")
+            self._reason += f"{COUNTDOWN_SECONDS}秒后请求系统正常关机；可以取消。"
             token=self._epoch
             try:
                 self._schedule_locked(token,COUNTDOWN_SECONDS)

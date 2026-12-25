@@ -90,6 +90,22 @@ class CanonicalHTTPUITest(ApiTestBase):
         r=self.session.post(self.base_url+query,data=b"",headers={"content-type":"application/octet-stream"},timeout=15)
         self.assertEqual(r.status_code,200,r.text[:800]);old=r.json()["book_id"]
         self.assertTrue(rows(work,original)["registered"])
+        # Deterministic scheduling for coalescing/offline/restart checks. Source
+        # edits still arrive through the actual HTTP handlers and SQL triggers.
+        from ebook_crawler.canonical_tts import RevisionRegistrationSync,pending_states,_request
+        self.admin_server.canonical_tts_sync.stop()
+        sync=RevisionRegistrationSync(self.admin_server)
+        def pending():return get("/api/local-books/registration-sync")["pending"]
+        def registered(snap):
+            return next(r for r in get("/api/v1/reader/books")["books"] if r["work_id"]==work and r["book_id"]==snap["book_id"])["registered"]
+        def apply_replace(old_text,new_text):
+            req={"book_ids":[work],"pattern":old_text,"replacement":new_text}
+            found=post("/api/text/find",req)["results"][0]
+            post("/api/text/replace",dict(req,confirm=True,revision=found["revision"]))
+            return self.service.canonical_snapshot(work)
+        def assert_historical(old_id,latest):
+            row=next(x for x in get("/api/v1/reader/books")["historical_books"] if x["book_id"]==old_id)
+            self.assertTrue(row["superseded"]);self.assertEqual(row["superseded_by_book_id"],latest["book_id"])
         # Plan and record a simulated QC failure from old snapshot; never invoke audio generation.
         from novel_tts.assets.model import VoiceAsset
         job,ctx=lib._prepare_book_job(old,None,VoiceAsset("v_test","test","preset",engine_hint="mock"),1.,False,"mock",lib.reader_profile())
@@ -102,6 +118,27 @@ class CanonicalHTTPUITest(ApiTestBase):
         self.assertEqual(new["work_id"],work)
         self.assertNotEqual(new["book_md5"],original)
         self.assertFalse(rows(work,new["book_md5"])["registered"])
+        self.assertIn(work,pending())
+        self.assertFalse(new["book_id"]==old)
+        old_bytes=(lib.locate(old)/"book.json").read_bytes()
+        # Worker unavailable: exactly one durable failed attempt, retry is due
+        # later, original task and historical metadata unchanged.
+        with patch.object(self.admin_server.local_speech,"proxy_target",return_value=None):
+            self.assertTrue(sync.process_once());self.assertFalse(sync.process_once())
+        self.assertEqual(pending()[work]["attempts"],1)
+        self.assertTrue(pending()[work]["last_error"])
+        # Reopen DB and coordinator as after a process restart, with no memory
+        # of the pending job; retry exact latest version after backoff.
+        from ebook_crawler.database import Database
+        reopened=Database(self.service.db.path)
+        with reopened._connection() as db:self.assertEqual(db.execute("SELECT attempts FROM canonical_tts_sync WHERE work_id=?",(work,)).fetchone()[0],1)
+        sync=RevisionRegistrationSync(self.admin_server,now=lambda:time.time()+200)
+        from novel_tts.services.library import try_acquire_generation_slot,release_generation_slot
+        self.assertTrue(try_acquire_generation_slot())
+        try:self.assertTrue(sync.process_once()) # a genuinely new ID succeeds beside active GPU ownership
+        finally:release_generation_slot()
+        self.assertNotIn(work,pending());self.assertTrue(registered(new));assert_historical(old,new)
+        self.assertEqual((lib.locate(old)/"book.json").read_bytes(),old_bytes)
         old_edit=self.session.post(self.base_url+"/api/library/books/"+work+"/sentence",json={
             "revision":edition["revision"],"chapter":0,"position":0,"old":sentences[0],"text":"stale","action":"replace"},timeout=15)
         self.assertEqual(old_edit.status_code,409,old_edit.text[:500])
@@ -117,14 +154,71 @@ class CanonicalHTTPUITest(ApiTestBase):
         records=get("/api/v1/reader/batch/failures?book_id="+old+"&status=unresolved")["items"]
         self.assertEqual(len(records),1)
         self.assertEqual(records[0]["book_id"],old)
-        # Current edit, using workbench text tool, visible on all four pages.
-        req={"book_ids":[work],"pattern":"甲问。","replacement":"甲回答。"}
-        found=post("/api/text/find",req)["results"][0]
-        post("/api/text/replace",dict(req,confirm=True,revision=found["revision"]))
-        final=get("/api/library/books/"+work+"/edition")
-        self.assertNotEqual(final["book_md5"],new["book_md5"])
+        # Two successive workbench revisions, including a newer revision
+        # committed after the worker's first POST but before its confirmation.
+        edit=apply_replace("甲问。","甲回答。")
+        generation=pending()[work]["generation"]
+        latest={}
+        def race(server,method,path,body=None,**kwargs):
+            result=_request(server,method,path,body,**kwargs)
+            if method=="POST" and not latest:
+                latest.update(apply_replace("甲回答。","甲继续说。"))
+            return result
+        with patch("ebook_crawler.canonical_tts._request",side_effect=race):self.assertTrue(sync.process_once())
+        self.assertGreater(pending()[work]["generation"],generation)
+        self.assertEqual(pending()[work]["attempts"],0) # stale RPC cannot mark new work failed
+        self.assertTrue(sync.process_once());self.assertNotIn(work,pending());self.assertTrue(registered(latest))
+        self.assertTrue(lib.locate(edit["book_id"]).is_dir());assert_historical(edit["book_id"],latest)
+        rows(work,latest["book_md5"])
+        # Exact QC deletion uses the server's authenticated revision endpoint.
+        from ebook_crawler.local_revision import request_commit,_identity
+        from reader_app.bookid import book_id_from_md5
+        text=latest["text"].replace("乙答。","");digest=_identity(text)
+        with patch.dict(os.environ,EBOOK_LOCAL_REVISION_TOKEN=self.admin_server.local_speech.revision_token,
+                        EBOOK_LOCAL_REVISION_PORT=str(self.admin_server.server_address[1])):
+            result=request_commit(latest["book_id"],latest["book_md5"],book_id_from_md5(digest),digest,None,work_id=work,
+                                  deletions=[dict(chapter=0,sentence=1)])
+        self.assertEqual(result["status"],"done",result)
+        final=self.service.canonical_snapshot(work);self.assertEqual(final["book_md5"],digest)
+        self.assertIn(work,pending());self.assertTrue(sync.process_once());self.assertNotIn(work,pending())
+        self.assertTrue(registered(final));assert_historical(latest["book_id"],final)
+        self.assertEqual((lib.locate(old)/"book.json").read_bytes(),old_bytes)
         rows(work,final["book_md5"])
-        self.assertEqual(len(self.service.db.list_books()),1)
+        # Same exact revision, or an unbound book: no new registration request.
+        self.service.canonical_commit(work,final["revision"],final["text"])
+        self.assertFalse(sync.process_once());self.assertNotIn(work,pending())
+        other=self.service.canonical_import("第一章 其他\n\n独立甲。独立乙。","unbound")
+        changed=self.service.canonical_commit(other["work_id"],other["revision"],other["text"].replace("独立甲。","独立丙。"))
+        self.assertNotIn(other["work_id"],pending());self.assertIsNone(lib.locate(changed["book_id"]))
+        # Restore an exact previous content version. Existing metadata must be
+        # acknowledged without POST, not duplicate the directory or assets.
+        restored=self.service.canonical_commit(work,final["revision"],latest["text"])
+        with patch("ebook_crawler.canonical_tts._request",wraps=_request) as requests:
+            self.assertTrue(sync.process_once());self.assertTrue(all(c.args[1]=="GET" for c in requests.call_args_list))
+        self.assertEqual(restored["book_id"],latest["book_id"]);self.assertTrue(registered(restored))
+        self.assertNotIn(work,pending())
+        # Same ID with a different title/revision must not overwrite active
+        # metadata. Once idle it updates metadata only, not corpus geometry.
+        titled=self.service.canonical_rename_title(work,restored["revision"],"renamed")
+        self.assertEqual(titled["book_id"],restored["book_id"])
+        same_path=lib.locate(titled["book_id"])/"book.json";before_title=same_path.read_bytes()
+        self.assertTrue(try_acquire_generation_slot())
+        try:self.assertTrue(sync.process_once())
+        finally:release_generation_slot()
+        self.assertIn(work,pending());self.assertEqual(same_path.read_bytes(),before_title)
+        sync=RevisionRegistrationSync(self.admin_server,now=lambda:time.time()+1000)
+        self.assertTrue(sync.process_once());self.assertNotIn(work,pending());self.assertTrue(registered(titled))
+        self.assertEqual(len(self.service.db.list_books()),2)
+        # Finally verify the actual background thread wakes without any
+        # foreground re-import or external API polling of worker state.
+        final=apply_replace("甲继续说。","甲后来笑。")
+        self.assertIn(work,pending());loop=RevisionRegistrationSync(self.admin_server,interval=.05)
+        loop.start()
+        try:
+            deadline=time.monotonic()+5
+            while work in pending_states(self.service) and time.monotonic()<deadline:time.sleep(.05)
+            self.assertNotIn(work,pending_states(self.service));self.assertTrue(registered(final))
+        finally:loop.stop()
         if os.environ.get("EBOOK_TEST_HEADLESS_UI")=="1":
             chrome=Path(os.environ.get("ProgramFiles","C:/Program Files"))/"Google/Chrome/Application/chrome.exe"
             if not chrome.is_file():
