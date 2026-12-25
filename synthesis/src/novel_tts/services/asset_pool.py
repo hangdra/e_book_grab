@@ -989,7 +989,7 @@ class AssetPool:
                             for value in values]
         return headers,changed
 
-    def import_legacy(self, manifest, source_path):
+    def import_legacy(self, manifest, source_path, *, allow_unkeyed_full=False):
         """Stage the original compressed bitstream unchanged, with exact slice refs.
 
         Source is read only. This is a lossless container migration, not a
@@ -1038,7 +1038,8 @@ class AssetPool:
 
         for part in manifest["reusable_parts"]:
             start, n = _integer(part["start"]), _integer(part["count"])
-            if not part.get("key") or start < end or n <= 0 or start+n > count:
+            unkeyed_native=(allow_unkeyed_full and len(manifest["reusable_parts"])==1 and start==0 and n==count)
+            if (not part.get("key") and not unkeyed_native) or start < end or n <= 0 or start+n > count:
                 raise ValueError("invalid legacy part range/key")
             if start > end:
                 append(end, start-end)

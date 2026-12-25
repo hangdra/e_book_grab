@@ -11,6 +11,8 @@ import wave
 
 import requests
 
+from synthesis.src.novel_tts.platform.net import direct_session
+
 from .errors import ApiError
 
 SCHEMA = """
@@ -102,8 +104,7 @@ class Narration:
             if not self.url or not self.voice:
                 raise ApiError("请在启动时配置 EBOOK_TTS_URL 和 EBOOK_TTS_VOICE。", 503)
             try:
-                with requests.Session() as client:
-                    client.trust_env = False
+                with direct_session() as client:
                     with client.post(self.url + "/api/v1/tts", json={
                         "voice_id": self.voice, "text": text, "format": "wav", "cache": not force, "speed": self.speed,
                         **({"sampling_params": {"seed": seed}} if seed is not None else {}),

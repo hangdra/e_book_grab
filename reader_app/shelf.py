@@ -433,7 +433,18 @@ class Shelf(Library):
         return key,self._resolve_reader_id(bid) if bid else bid
 
     def list_bookmarks(self,key=""):
-        return super().list_bookmarks("lib:"+self._resolve_reader_id(key[4:]) if key.startswith("lib:") else key)
+        if not key.startswith("lib:"):return super().list_bookmarks(key)
+        requested=key[4:];resolved=self._resolve_reader_id(requested)
+        result=super().list_bookmarks("lib:"+resolved)
+        if not result.get("bookmarks"):
+            # Alias migration commits bookmark JSON before the catalogue JSON.
+            # Retry a possibly changed alias, and never report a false empty
+            # list during that brief transition (the UI preserves local state).
+            again=self._resolve_reader_id(requested)
+            if again!=resolved:result=super().list_bookmarks("lib:"+again)
+            if not result.get("bookmarks") and self._canonical_refreshing:
+                raise ApiError(503,"书库正在同步书签关联，请稍后重试。")
+        return result
 
     def delete_bookmark(self,key,bookmark_id):
         return super().delete_bookmark("lib:"+self._resolve_reader_id(key[4:]) if key.startswith("lib:") else key,bookmark_id)
@@ -843,9 +854,18 @@ class Shelf(Library):
             return updated
 
     def edition(self, key):
-        book=self.get_book_raw(key)
-        if self._canonical_ref(book):
-            snap=self._snapshot_for(book)
+        if self.canonical_service is not None:
+            from .manage_catalog import reader_row
+            book,header,_=reader_row(self,key)
+        else:
+            book=self.get_book_raw(key);header=None
+        if header is not None and self._canonical_ref(book):
+            from ebook_crawler.canonical import reader_snapshot
+            try:snap=reader_snapshot(self.canonical_service,header["work_id"])
+            except Exception as exc:
+                from ebook_crawler.errors import ApiError as CrawlError
+                if isinstance(exc,CrawlError):raise ApiError(exc.status_code,exc.message) from exc
+                raise
             chapters=[dict(c,sentence_lines=c.get("sentence_lines") if snap.get("remote_split") else bookid.chapter_sentence_lines(c)) for c in snap.get("chapters",[])]
             with self.connection() as db:
                 changes=[list(x) for x in db.execute("SELECT chapter,position FROM edited_positions WHERE book=?",(book["id"],))]

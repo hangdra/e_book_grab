@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
+from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
 
 
 WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "[::]", ""})
@@ -87,3 +89,42 @@ def _sort_key(ip: str) -> tuple[int, str]:
     if ip.startswith("172."):
         return (2, ip)
     return (3, ip)
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def direct_urlopen(request, *, timeout, allow_redirects=True):
+    """Project service/translation/model-control HTTP never consults OS proxy.
+
+    The crawler owns its separate explicit proxy configuration. Do not install
+    this opener globally or change the parent process proxy environment.
+    """
+    handlers = [ProxyHandler({})]
+    if not allow_redirects:
+        handlers.append(_NoRedirect())
+    return build_opener(*handlers).open(request, timeout=timeout)
+
+
+def direct_session():
+    """A fresh requests client with neither OS/env nor configured proxies."""
+    import requests
+
+    session = requests.Session()
+    session.trust_env = False
+    session.proxies.clear()
+    return session
+
+
+def direct_child_env(environment=None):
+    """Copy and sanitize only a non-crawler child's environment.
+
+    This also bypasses OS proxy discovery for SDKs/native download tools that
+    cannot be given our own opener. The caller and system settings are intact.
+    """
+    source = os.environ if environment is None else environment
+    clean = {k: v for k, v in source.items()
+             if not k.lower().endswith("_proxy") and k.lower() != "proxy"}
+    clean["NO_PROXY"] = clean["no_proxy"] = "*"
+    return clean

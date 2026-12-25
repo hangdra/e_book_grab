@@ -83,7 +83,8 @@ def _banner(url: str, settings: Settings) -> str:
             "  " + "-" * 42,
             f"  后台地址：{url}",
             f"  数据目录：{settings.data_dir}",
-            f"  网络代理：{proxy_text}",
+            f"  网页爬取代理：{proxy_text}",
+            "  其他网络请求：直连",
             f"  停止服务：{stop_hint}",
             "",
         ]

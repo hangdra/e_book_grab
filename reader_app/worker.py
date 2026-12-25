@@ -8,6 +8,7 @@ import sys
 from threading import RLock
 
 from .server import ApiError
+from synthesis.src.novel_tts.platform.net import direct_child_env
 
 ROOT = Path(__file__).resolve().parents[1]/"synthesis"
 
@@ -92,6 +93,7 @@ class LocalSpeech:
                            NOVEL_TTS_HOST=self.worker_host, NOVEL_TTS_PORT=str(self.public_port))
                 for key in ("CACHE_DIR","TMP","BACKUPS","EXPORTS"):
                     env["NOVEL_TTS_"+key] = str(self.directory/key.lower())
+                env = direct_child_env(env)
                 with (self.directory/"worker.log").open("ab") as log:
                     try:
                         self.process = subprocess.Popen([python,"-m","novel_tts","serve",

@@ -86,13 +86,157 @@ class ManageBrowseLoadingTest(ApiTestBase):
         with patch.object(lib,'_tts_get_json',return_value=changed):
             self.assertIsNone(self.get(base+'/directory?local_book_id='+key)['chapters'][0]['local_index'])
 
+    def test_whole_service_directory_does_not_wait_for_audio(self):
+        first=self._book_fixture(1,270);second=self._book_fixture(2,3)
+        lib=self.admin_server.library;lib.ensure_canonical_views();lib._canonical_rows={}
+        path='/api/library/services/svc_local/browse?directory=1'
+        calls=[]
+        def transport(_base,endpoint,**kw):
+            calls.append(endpoint)
+            if endpoint=='/api/v1/reader/books':return dict(books=[first[3],second[3]])
+            raise AssertionError("directory called audio API: "+endpoint)
+        with (patch.object(lib,'_tts_get_json',side_effect=transport),
+              patch.object(lib,'local_books_brief',side_effect=AssertionError('all-book scan')),
+              patch.object(lib,'_local_corpus_map',side_effect=AssertionError('audio traversal')),
+              patch.object(self.service,'canonical_snapshot',side_effect=AssertionError('full body'))):
+            start=time.perf_counter();data=self.get(path)
+            self.assertTrue(data['directory_only']);self.assertEqual(len(data['books']),2)
+            self.assertTrue(all(b['local_matched'] and b['downloadable_chapters'] is None and b['downloadable_state']=='pending' for b in data['books']))
+            self.assertEqual(calls,['/api/v1/reader/books'])
+            print('service catalogue fixture ms',round(1000*(time.perf_counter()-start),2),flush=True)
+
+    def test_stalled_remote_scan_and_held_writer_lock_do_not_block_directory(self):
+        first=self._book_fixture(1,270);lib=self.admin_server.library
+        lib.ensure_canonical_views();lib._canonical_rows={}
+        entered=threading.Event();gate=threading.Event();holding=threading.Event();release=threading.Event()
+        def remote(base,endpoint,**kw):
+            if threading.current_thread().name=="ebook-remote-status":
+                entered.set()
+                if not gate.wait(12):raise RuntimeError("fixture timeout")
+                raise ApiError(502,"fixture service offline")
+            if endpoint=='/api/v1/reader/books':return dict(books=[first[3]])
+            raise AssertionError(endpoint)
+        def hold_writer():
+            with lib.lock:
+                holding.set();release.wait(12)
+        blocker=threading.Thread(target=hold_writer,daemon=True)
+        try:
+            with patch.object(lib,"_tts_get_json",side_effect=remote):
+                self.assertTrue(self.get('/api/library/remote-availability?refresh=1')['scanning'])
+                self.assertTrue(entered.wait(3))
+                blocker.start();self.assertTrue(holding.wait(3))
+                start=time.perf_counter()
+                for path in ('/api/library/state?directory=1','/api/library/services/svc_local/browse?directory=1'):
+                    # Use an independent bounded HTTP timeout: regression must
+                    # fail promptly if any directory tries to acquire lib.lock.
+                    res=self.session.get(self.base_url+path,timeout=2)
+                    self.assertEqual(res.status_code,200,res.text[:200])
+                    self.assertEqual(len(res.json()['books']),1)
+                elapsed=time.perf_counter()-start
+                self.assertLess(elapsed,1.5)
+                self.assertTrue(self.get('/api/library/remote-availability')['scanning'])
+                print('two directories while remote hangs and writer lock held ms',round(elapsed*1000,2),flush=True)
+        finally:
+            release.set();gate.set();blocker.join(5)
+            deadline=time.monotonic()+5
+            while lib.remote_status_snapshot().get("scanning") and time.monotonic()<deadline:time.sleep(.02)
+
+    def test_real_reader_entry_under_held_writer_and_stalled_remote(self):
+        from tests.test_batch_progress_layout import CDP
+        from tests.manage_cdp import chromium,connect
+        from reader_app.server import read_json_file,write_json_file
+        browser=chromium()
+        if not browser:self.skipTest("Chromium not installed")
+        snap,_,_,_=self._book_fixture(1,270);lib=self.admin_server.library
+        lib.ensure_canonical_views();lib._canonical_rows={}
+        # Do not let test Chromium contact the user's real 8111 worker.
+        config=read_json_file(lib.services_file,{})
+        for svc in config["services"]:svc["url"]=self.base_url
+        write_json_file(lib.services_file,config,backup=False)
+        entered=threading.Event();gate=threading.Event();holding=threading.Event();release=threading.Event()
+        def remote(*args,**kwargs):
+            if threading.current_thread().name=="ebook-remote-status":
+                entered.set();gate.wait(15)
+            raise ApiError(502,"fixture upstream unavailable")
+        def writer():
+            with lib.lock:holding.set();release.wait(15)
+        blocker=threading.Thread(target=writer,daemon=True)
+        proc=None
+        try:
+            with (patch.object(lib,'_tts_get_json',side_effect=remote),
+                  patch.object(lib,'_tts_post_json',side_effect=ApiError(502,"fixture")),
+                  patch.object(self.admin_server.local_speech,'proxy_target',return_value=None),
+                  patch.object(lib,'get_book_public',side_effect=AssertionError("reader invoked full audio metadata")),
+                  patch.object(lib,'state',side_effect=AssertionError("reader invoked full state"))):
+                self.get('/api/library/remote-availability?refresh=1');self.assertTrue(entered.wait(3))
+                blocker.start();self.assertTrue(holding.wait(3))
+                key=snap["work_id"];start=time.perf_counter()
+                response=self.session.get(self.base_url+'/ds2V2.html?book='+key,timeout=2)
+                self.assertEqual(response.status_code,200);self.assertIn(key,response.text)
+                header=self.session.get(self.base_url+'/api/library/books/'+key+'?directory=1',timeout=2).json()["book"]
+                self.assertEqual(header["book_md5"],snap["book_md5"]);self.assertIsNone(header["audio_has_data"])
+                edition=self.session.get(self.base_url+'/api/library/books/'+key+'/edition',timeout=3).json()
+                self.assertEqual(edition["revision"],snap["revision"]);self.assertEqual(len(edition["chapters"]),270)
+                self.assertEqual(edition["chapters"][0]["text"],snap["chapters"][0]["text"])
+                print("reader HTML + header + exact 270-chapter edition while locked ms",round(1000*(time.perf_counter()-start),2),flush=True)
+                profile=Path(self.tempdir.name)/'reader-lock-browser'
+                proc=subprocess.Popen([browser,'--headless=new','--disable-gpu','--disable-background-networking','--no-first-run','--no-default-browser-check','--disable-extensions','--no-proxy-server','--mute-audio','--user-data-dir='+str(profile),'--remote-debugging-port=0','about:blank'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                deadline=time.monotonic()+10
+                while not (profile/'DevToolsActivePort').exists() and time.monotonic()<deadline:time.sleep(.05)
+                port=(profile/'DevToolsActivePort').read_text().splitlines()[0]
+                op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                tab=next(v for v in json.load(op.open('http://127.0.0.1:'+port+'/json/list',timeout=5)) if v['type']=='page')
+                with connect(tab['webSocketDebuggerUrl'],proxy=None) as ws:
+                    c=CDP(ws);c.call('Runtime.enable');c.call('Page.enable')
+                    tick=time.perf_counter();c.call('Page.navigate',url=self.base_url+'/ds2V2.html?book='+key)
+                    c.until("document.querySelector('#bookTitle')?.textContent.includes('浏览测试1')&&document.querySelector('#bookIdentity')?.textContent.includes('bk_')")
+                    elapsed=1000*(time.perf_counter()-tick)
+                    self.assertLess(elapsed,4000)
+                    self.assertTrue(lib.remote_status_snapshot()["scanning"])
+                    self.assertFalse(c.errors,c.errors)
+                    print("reader real Chromium selected book before release ms",round(elapsed,2),flush=True)
+        finally:
+            release.set();gate.set();blocker.join(5)
+            if proc:proc.terminate();proc.wait(10)
+            deadline=time.monotonic()+5
+            while lib.remote_status_snapshot()["scanning"] and time.monotonic()<deadline:time.sleep(.03)
+            while getattr(lib,"_opened_worker",False) and time.monotonic()<deadline:time.sleep(.03)
+
+    def test_remote_scan_reuses_catalogue_index_and_context(self):
+        first=self._book_fixture(1);second=self._book_fixture(2)
+        lib=self.admin_server.library;lib.ensure_canonical_views();lib._canonical_rows={}
+        recorded=[];index_reads=[]
+        def get_catalog(base,**kw):
+            recorded.append(base);return [first[3],second[3]]
+        def inspect_local(shelf,book,identity,audio=None):
+            index_reads.append(book['id']);return dict(coverage=dict(voices={}),local_map={},known=True)
+        def inspect(book_id,service_id='',_scan_context=None):
+            self.assertEqual(book_id,_scan_context[0]['id'])
+            self.assertEqual(len(_scan_context[4]),2)
+            self.assertEqual(_scan_context[1]['book_md5'],_scan_context[0]['book_md5'])
+            return dict(remote=dict(available=True,book_id=first[0]['book_id']),
+                        chapters=[dict(index=0,voices=[dict(chunks_done=1,voice_id='va')],local=[])])
+        with (patch.object(lib,'_remote_books',side_effect=get_catalog),
+              patch('reader_app.stats_cache.inspect',side_effect=inspect_local),
+              patch.object(lib,'get_book_public',side_effect=AssertionError('all-book public scan')),
+              patch.object(lib,'readaloud_corpora',side_effect=inspect),
+              patch.object(self.service,'canonical_snapshot',side_effect=AssertionError('full body'))):
+            lib._scan_remote_availability()
+            data=lib.remote_status_snapshot()
+            self.assertEqual(len(recorded),1)
+            self.assertEqual(len(index_reads),2)
+            self.assertEqual(len(data['books']),2)
+            self.assertTrue(all(b['downloadable'] and b['checked'] for b in data['books'].values()))
+
     def test_chromium_directory_before_delayed_matrix_and_switch(self):
-        from tests.test_batch_progress_layout import BROWSER,CDP
+        from tests.test_batch_progress_layout import CDP
+        from tests.manage_cdp import chromium, connect
+        BROWSER=chromium()
         if not BROWSER:self.skipTest('Chromium not installed')
-        from websockets.sync.client import connect
         first=self._book_fixture(1,270);second=self._book_fixture(2,3);lib=self.admin_server.library;lib.ensure_canonical_views();lib._canonical_rows={}
         ids={a[0]['book_id']:a for a in (first,second)};legacy_mode=False;gate1=threading.Event();entered1=threading.Event();gate2=threading.Event();entered2=threading.Event();calls=[]
         def transport(_base,path,**kw):
+            if path=='/api/v1/reader/books':return dict(books=[first[3],second[3]])
             for bid,row in ids.items():
                 if f'/books/{bid}/corpus?directory_only=true' in path:return row[2] if legacy_mode else row[1]
                 if f'/books/{bid}/corpus?published_only=true' in path:
@@ -101,14 +245,15 @@ class ManageBrowseLoadingTest(ApiTestBase):
                     if not gate.wait(12):raise RuntimeError('fixture timeout')
                     return row[2]
             raise ApiError(502,'fixture only')
-        listing=dict(service=dict(id='svc_local',name='本机朗读服务'),books=[first[3],second[3]],local_books=[],error='')
         left_entered=threading.Event();left_gate=threading.Event();left_calls=[]
+        originals=lib.browse_service
         def browse_list(*a,**kw):
+            self.assertTrue(kw.get("directory_only"),"Browser must not enter full service audio scan")
             left_calls.append(1)
             if len(left_calls)>1:
                 left_entered.set()
                 if not left_gate.wait(12):raise RuntimeError('left refresh gate timeout')
-            return listing
+            return originals(*a,**kw)
 
         def legacy(service,bid,local_book_id="",voice=""):
             snap,raw,published,_=ids[bid];remote=browse_catalog._remote_book(published,bid,published['chapters'],known=True)
@@ -134,6 +279,9 @@ class ManageBrowseLoadingTest(ApiTestBase):
                     c.until("document.querySelectorAll('#browseChapters [data-browse-remote-index]').length===270")
                     first_ms=1000*(time.perf_counter()-tick);self.assertTrue(entered1.wait(2));self.assertLess(first_ms,4000)
                     self.assertTrue(c.js("document.querySelector('#browseChapterHint').textContent.includes('正在后台核验')&&document.querySelector('#btnBrowseDownload').disabled&&document.querySelector('#btnBrowseDelete').disabled"))
+                    self.assertEqual(c.js("document.querySelectorAll('[data-browse-book]').length"),2)
+                    self.assertTrue(c.js("document.querySelector('#browseBooks').textContent.includes('待核验')"))
+
                     self.assertTrue(c.js("document.querySelector('#browseChapters').textContent.includes('服务端朗读统计中')&&!document.querySelector('#browseChapters').textContent.includes('还没有音频')"))
                     # Change book while first matrix blocked. New chapters appear immediately.
                     c.js("document.querySelector('[data-browse-book="+json.dumps(second[0]['book_id'])+"]').click()")
@@ -145,6 +293,8 @@ class ManageBrowseLoadingTest(ApiTestBase):
                     self.assertTrue(c.js("document.querySelector('#browseBookInfo').textContent.includes('浏览测试2')&&document.querySelectorAll('#browseChapters input:checked').length===2"))
                     self.assertTrue(c.js("!document.querySelector("+json.dumps('#browseChapters input[data-browse-chapter="0"]')+").checked&&document.querySelector('#browseVoices input').checked"))
                     self.assertEqual(c.js("document.querySelector('#browseChapters').textContent.includes('服务端朗读统计中')"),False)
+                    self.assertTrue(c.js("document.querySelector('.browse-book.active .browse-book-hint').textContent.includes('可下载 1 章')"))
+
                     # Return to the long book with its matrix available: every
                     # chunked row update completes, not just visible rows.
                     c.js("document.querySelector('[data-browse-book="+json.dumps(first[0]['book_id'])+"]').click()")

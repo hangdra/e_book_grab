@@ -25,9 +25,7 @@ def _port_status(host: str, port: int) -> tuple[bool, str]:
     if _port_free(host, port):
         return True, "可用"
     try:
-        import urllib.request
-
-        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=1.5) as resp:
+        with net.direct_urlopen(f"http://{host}:{port}/healthz", timeout=1.5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         if payload.get("status") == "ok":
             return True, "已有 novel-tts 在运行"

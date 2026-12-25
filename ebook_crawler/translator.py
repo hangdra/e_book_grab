@@ -9,6 +9,8 @@ from collections.abc import Callable
 
 import requests
 
+from synthesis.src.novel_tts.platform.net import direct_session
+
 from .errors import TranslationError
 from .rate_limit import DomainRateLimiter
 from .t2s_converter import traditional_to_simplified
@@ -106,20 +108,21 @@ class BmcxTranslator:
             raise ValueError("chunk_size 必须大于 0")
         self.chunk_size = chunk_size
         self.delay = max(0.0, delay)
-        self.proxy_url = proxy_url
+        # Kept as a compatibility keyword, but only actual crawler fetches
+        # are allowed to use a proxy. Text cleaning always connects directly.
+        if proxy_url:
+            logger.warning("简繁转换不使用代理；代理配置仅适用于网页爬取。")
+        self.proxy_url = None
         self.user_agent = user_agent
         self.timeout = timeout
         self.retries = max(0, retries)
         self.rate_limiter = rate_limiter
         self._local = threading.local()
-        self._state_lock = threading.Lock()
-        self._proxy_broken = False
 
     def _session(self) -> requests.Session:
         session = getattr(self._local, "session", None)
         if session is None:
-            session = requests.Session()
-            session.trust_env = False
+            session = direct_session()
             session.headers.update(
                 {
                     "User-Agent": self.user_agent,
@@ -132,25 +135,9 @@ class BmcxTranslator:
             self._local.session = session
         return session
 
-    def _proxies(self) -> dict[str, str] | None:
-        if not self.proxy_url:
-            return None
-        with self._state_lock:
-            broken = self._proxy_broken
-        if broken:
-            return None
-        return {"http": self.proxy_url, "https": self.proxy_url}
-
     def _throttle(self, url: str) -> None:
         if self.rate_limiter is not None:
             self.rate_limiter.wait(url)
-
-    def _disable_proxy(self, reason: str) -> None:
-        with self._state_lock:
-            if self._proxy_broken:
-                return
-            self._proxy_broken = True
-        logger.warning("简繁转换代理不可用（%s），改为直连转换服务。", reason)
 
     def _post_chunk(self, chunk: str, target: str) -> str:
         url = f"{BMCX_ENDPOINT}?nocache={time.time_ns()}{uuid.uuid4().hex[:6]}"
@@ -161,22 +148,15 @@ class BmcxTranslator:
 
         while attempt_index < attempts:
             attempt_index += 1
-            proxies = self._proxies()
             session = self._session()
             self._throttle(url)
             try:
                 response = session.post(
                     url,
                     data=data,
-                    proxies=proxies or {},
+                    proxies={},
                     timeout=self.timeout,
                 )
-            except requests.exceptions.ProxyError as exc:
-                self._disable_proxy(str(exc))
-                # 代理故障不消耗重试次数。
-                attempts += 1
-                last_error = str(exc)
-                continue
             except requests.exceptions.Timeout as exc:
                 last_error = str(exc)
                 if attempt_index >= attempts:
@@ -284,40 +264,25 @@ class BaiduTranslator:
             raise ValueError("chunk_size 必须大于 0")
         self.chunk_size = chunk_size
         self.delay = max(0.0, delay)
-        self.proxy_url = proxy_url
+        # Kept as a compatibility keyword, but only actual crawler fetches
+        # are allowed to use a proxy. Text cleaning always connects directly.
+        if proxy_url:
+            logger.warning("简繁转换不使用代理；代理配置仅适用于网页爬取。")
+        self.proxy_url = None
         self.user_agent = user_agent
         self.timeout = timeout
         self.retries = max(0, retries)
         self.rate_limiter = rate_limiter
         self._local = threading.local()
-        self._state_lock = threading.Lock()
-        self._proxy_broken = False
-
-    def _proxies(self) -> dict[str, str] | None:
-        if not self.proxy_url:
-            return None
-        with self._state_lock:
-            broken = self._proxy_broken
-        if broken:
-            return None
-        return {"http": self.proxy_url, "https": self.proxy_url}
 
     def _throttle(self, url: str) -> None:
         if self.rate_limiter is not None:
             self.rate_limiter.wait(url)
 
-    def _disable_proxy(self, reason: str) -> None:
-        with self._state_lock:
-            if self._proxy_broken:
-                return
-            self._proxy_broken = True
-        logger.warning("百度翻译代理不可用（%s），改为直连翻译服务。", reason)
-
     def _session(self) -> requests.Session:
         session = getattr(self._local, "session", None)
         if session is None:
-            session = requests.Session()
-            session.trust_env = False
+            session = direct_session()
             session.headers.update(
                 {
                     "User-Agent": self.user_agent,
@@ -336,14 +301,7 @@ class BaiduTranslator:
         for url in _BAIDU_WARMUP_URLS:
             self._throttle(url)
             try:
-                session.get(url, proxies=self._proxies() or {}, timeout=self.timeout)
-            except requests.exceptions.ProxyError as exc:
-                self._disable_proxy(str(exc))
-                self._throttle(url)
-                try:
-                    session.get(url, timeout=self.timeout)
-                except requests.exceptions.RequestException as retry_exc:
-                    logger.debug("百度翻译预热 %s 失败：%s", url, retry_exc)
+                session.get(url, proxies={}, timeout=self.timeout)
             except requests.exceptions.RequestException as exc:
                 logger.debug("百度翻译预热 %s 失败：%s", url, exc)
         session.cookies.update(_BAIDU_WARMUP_COOKIES)
@@ -434,22 +392,14 @@ class BaiduTranslator:
         while attempt_index < attempts:
             attempt_index += 1
             session = self._session()
-            proxies = self._proxies()
             self._throttle(BAIDU_ENDPOINT)
             try:
                 response = session.post(
                     BAIDU_ENDPOINT,
                     data=payload,
-                    proxies=proxies or {},
+                    proxies={},
                     timeout=self.timeout,
                 )
-            except requests.exceptions.ProxyError as exc:
-                self._disable_proxy(str(exc))
-                self._reset_session()
-                # 代理故障不消耗重试次数。
-                attempts += 1
-                last_error = str(exc)
-                continue
             except requests.exceptions.RequestException as exc:
                 last_error = str(exc)
                 if attempt_index >= attempts:

@@ -6,7 +6,6 @@ from a directory name alone.
 """
 from __future__ import annotations
 
-from collections import Counter
 import http.client
 import json
 from pathlib import Path
@@ -76,11 +75,11 @@ class Gateway:
         finally:conn.close()
 
     def _catalogue(self):
-        self.shelf.ensure_canonical_views()
-        books=read_json_file(self.shelf.books_file,{}).get("books",[])
-        authority=self.server.service.canonical_list()
-        if isinstance(authority,dict):authority=authority.get("books",[])
-        return {str(row["work_id"]):row for row in authority},books
+        # Inventory is a read-only badge; no whole-catalogue body parse,
+        # legacy migration or shared reader writer lock is needed.
+        from .manage_catalog import _row_inputs
+        _,rows=_row_inputs(self.shelf,remember=False)
+        return {str(header["work_id"]):header for _,header,_ in rows if header is not None},[book for book,_,_ in rows]
 
     def _save_jobs(self):
         # Only job metadata, no PCM/text; bounded and no historical backups.
@@ -90,30 +89,10 @@ class Gateway:
             self.jobs.pop(oldest)
         write_json_file(self.journal,{"jobs":self.jobs},backup=False)
 
-    def _local_scan(self,book):
-        """Metadata-only inventory. Local portable chunks not registered in the
-        worker are explicitly blocked, and are never mistaken for worker data."""
-        root=self.shelf.resolve_audio(book)
-        if not root or not root.is_dir():return []
-        records=[]
-        for folder in [root,*self.shelf._iter_voice_dirs(root)]:
-            try:paths=list(folder.iterdir())
-            except OSError:continue
-            for path in paths:
-                if not path.is_file() or path.is_symlink() or path.suffix.lower() not in AUDIO_EXTENSIONS:
-                    continue
-                manifest_path=path.with_suffix(".json")
-                if not CHUNK_JSON_RE.fullmatch(manifest_path.name):
-                    continue
-                manifest=read_json_file(manifest_path,{})
-                if isinstance(manifest,dict) and manifest.get("storage_kind")=="pool_manifest_v1":
-                    # Physical materialization beside a virtual recipe is not
-                    # a legacy entity and cannot be deleted as part of this plan.
-                    continue
-                records.append(dict(bytes=path.stat().st_size,format=path.suffix.lower().lstrip("."),
-                    reason=("本机阅读下载语料未在合成池注册，暂不能安全迁移" if manifest_path.is_file()
-                            else "旧本地音频缺少可验证分句清单，保留原文件")))
-        return records
+    def _local_scan(self,book,books):
+        from .local_pool_migration import inventory
+        from .stats_cache import migration_inventory
+        return migration_inventory(self.shelf,book,books,inventory)
 
     @staticmethod
     def _aliases(work,book):
@@ -200,8 +179,12 @@ class Gateway:
                     if storage in seen:continue
                     seen.add(storage)
                     targets.append(self._public_target(row))
-            local_old=self._local_scan(book) if book else []
-            old_count=sum(_int(t["legacy_chunks"]) for t in targets)+len(local_old)
+            local_old=self._local_scan(book,books) if book else dict(old_count=0,eligible=0,bytes=0,blockers=[])
+            local_count=local_old["old_count"]
+            local_eligible=local_old["eligible"]
+            local_can_start=bool(snap.get("complete") and _MD5.fullmatch(digest) and current and local_eligible and not reader_busy and not global_busy)
+            local_target="local-reader:"+work
+            old_count=sum(_int(t["legacy_chunks"]) for t in targets)+local_count
             eligible_targets=[t for t in targets if t.get("can_start") and _int(t.get("eligible_chunks"))]
             selected=(next((t for t in targets if self._running(t.get("job"))),None)
                       or next(iter(eligible_targets),None)
@@ -211,20 +194,20 @@ class Gateway:
                 for blocker in target.get("blockers") or []:
                     if isinstance(blocker,dict):
                         blockers.append({k:blocker[k] for k in ("variant","chapter","chunk","reason") if k in blocker})
-            if local_old:
-                labels=Counter(row["reason"] for row in local_old)
-                blockers.extend(dict(reason=reason,count=count) for reason,count in labels.items())
+            blockers.extend(local_old["blockers"])
             if reader_busy and old_count:
                 blockers.append(dict(reason="阅读朗读数据任务运行中，请结束后再转换"))
             result.append(dict(work_id=work,book_id=current,book_md5=digest,old_count=old_count,
-                legacy_chunks=old_count,legacy_bytes=sum(_int(t["legacy_bytes"]) for t in targets)+sum(t["bytes"] for t in local_old),
-                eligible_chunks=sum(_int(t.get("eligible_chunks")) for t in targets),
-                blocked_chunks=sum(_int(t.get("blocked_chunks")) for t in targets)+len(local_old),
-                local_old_count=len(local_old),has_legacy=old_count>0,
-                eligible=bool(available and not reader_busy and not global_busy and eligible_targets),
-                can_start=bool(available and not reader_busy and not global_busy and eligible_targets),
+                legacy_chunks=old_count,legacy_bytes=sum(_int(t["legacy_bytes"]) for t in targets)+local_old["bytes"],
+                eligible_chunks=sum(_int(t.get("eligible_chunks")) for t in targets)+local_eligible,
+                blocked_chunks=sum(_int(t.get("blocked_chunks")) for t in targets)+local_count-local_eligible,
+                local_old_count=local_count,local_eligible_chunks=local_eligible,local_can_start=local_can_start,
+                local_target=local_target,has_legacy=old_count>0,
+                eligible=bool(local_can_start or (available and not reader_busy and not global_busy and eligible_targets)),
+                can_start=bool(local_can_start or (available and not reader_busy and not global_busy and eligible_targets)),
                 active_blocked=bool(reader_busy or global_busy or any(t.get("active_blocked") for t in targets)),
-                blockers=blockers,job=(selected or {}).get("job"),target_book_id=(selected or {}).get("book_id"),
+                blockers=blockers,job=(selected or {}).get("job"),
+                target_book_id=local_target if local_can_start else (selected or {}).get("book_id"),
                 targets=targets,worker_available=available))
         # A current content edit does not change the exact approved target of an
         # already-started job; it may still be observed/stopped by its owner.
@@ -247,6 +230,18 @@ class Gateway:
         row=next((r for r in self.status()["books"] if r["work_id"]==str(work_id)),None)
         if row is None:raise ApiError(404,"当前统一书籍不存在")
         return row
+
+    def preview_local(self,work_id,book_id,book_md5):
+        from ebook_crawler.canonical import reader_snapshot
+        from .local_pool_migration import preview
+        current=reader_snapshot(self.server.service,str(work_id))
+        if current["book_id"]!=str(book_id or "") or current["book_md5"]!=str(book_md5 or ""):
+            raise ApiError(409,"当前书目版本变化，请重新预览")
+        books=read_json_file(self.shelf.books_file,{}).get("books",[])
+        book=next((b for b in books if str(b.get("id"))==str(work_id)),None)
+        if book is None:raise ApiError(404,"本机书目不存在")
+        try:return preview(self.shelf,book,books,current)
+        except (ValueError,OSError,TypeError,KeyError) as exc:raise ApiError(409,str(exc)) from exc
 
     def _start_target(self,target,digest):
         return self._request("/api/v1/reader/books/"+quote(target,safe="")+"/pool-migration",
@@ -275,6 +270,10 @@ class Gateway:
             if (str(payload.get("current_book_id") or "")!=row["book_id"]
                     or str(payload.get("book_md5") or "")!=row["book_md5"]):
                 raise ApiError(409,"当前书籍版本变化，请重新检查旧语料")
+            if target_id==row.get("local_target"):
+                if not row.get("local_can_start"):
+                    raise ApiError(409,"本机旧语料不可安全转换，请重新预览")
+                return self._start_local(work_id,row)
             targets=[t for t in row["targets"] if t.get("can_start") and _int(t.get("eligible_chunks"))]
             if not row["can_start"] or target_id not in {t["book_id"] for t in targets}:
                 raise ApiError(409,"此旧语料不能安全转换，请重新预览")
@@ -304,6 +303,64 @@ class Gateway:
                 raise
             row.update(job=dict(job),target_book_id=target_id,eligible=False,can_start=False,active_blocked=True)
             return row
+
+    def _start_local(self,work_id,row):
+        target=row["local_target"]
+        job=dict(id=uuid.uuid4().hex,status="running",work_id=work_id,book_md5=row["book_md5"],
+                 current_book_id=row["book_id"],targets=[dict(book_id=target,eligible_chunks=row["local_eligible_chunks"])],
+                 target_total=1,target_done=0,current_target=target,total=row["local_eligible_chunks"],
+                 processed=0,converted=0,verified=0,removed_files=0,removed_bytes=0,
+                 matched_sentences=0,unmatched_sentences=0,errors=[],cancel_requested=False,
+                 message="核对旧书目、章指纹与原始分句时间轴")
+        with self.lock:
+            self.jobs[work_id]=job
+            self._save_jobs()
+        threading.Thread(target=self._run_local,args=(work_id,job["id"]),
+                         daemon=True,name="reader-local-pool-migration").start()
+        row.update(job=dict(job),target_book_id=target,eligible=False,can_start=False,active_blocked=True)
+        return row
+
+    def _run_local(self,work_id,plan_id):
+        from ebook_crawler.canonical import reader_snapshot,directory_headers
+        from .local_pool_migration import run
+        with self.lock:
+            job=self.jobs[work_id]
+            if job["id"]!=plan_id:return
+        try:
+            current=reader_snapshot(self.server.service,work_id)
+            if current["book_id"]!=job["current_book_id"] or current["book_md5"]!=job["book_md5"]:
+                raise ValueError("当前书籍版本变化，请重新检查")
+            books=read_json_file(self.shelf.books_file,{}).get("books",[])
+            book=next(b for b in books if str(b.get("id"))==work_id)
+            old_path=self.shelf.resolve_audio(book)
+            def check_current():
+                headers=directory_headers(self.server.service,[work_id])
+                live=read_json_file(self.shelf.books_file,{}).get("books",[])
+                book2=next((b for b in live if str(b.get("id"))==work_id),None)
+                return bool(headers and headers[0].get("revision")==current["revision"] and
+                    book2 and self.shelf.resolve_audio(book2)==old_path and
+                    not any(str(b.get("id"))!=work_id and self.shelf.resolve_audio(b)==old_path for b in live))
+            def cancel():
+                with self.lock:return bool(job["cancel_requested"])
+            def update(counts,failures):
+                with self.lock:
+                    job.update(counts,errors=failures[-50:],message="正在逐块转换，验证共享池及新旧分句索引后移除原件")
+                    self._save_jobs()
+            counts,failures,stopped=run(self.shelf,book,books,current,update,cancel,check_current)
+            if not stopped and counts.get("processed",0)<job["total"]:
+                failures.append(dict(reason="部分预检旧文件已变化或无法验证；请重新扫描，未验证原件保留"))
+            with self.lock:
+                job.update(counts,errors=failures[-50:],target_done=int(not stopped),
+                           status="stopped" if stopped else "completed_with_errors" if failures else "completed",
+                           message=("已停止，剩余原件保留" if stopped else
+                                    "转换有未通过验证的原件保留" if failures else
+                                    "旧版本已转入共享池；当前版本仅引用精确匹配的原句"))
+                self._save_jobs()
+        except Exception as exc:
+            with self.lock:
+                job.update(status="completed_with_errors",message="本机旧语料转换未完成，原件保留",
+                           errors=[*job.get("errors",[]),dict(reason=str(exc)[:500])][-50:])
+                self._save_jobs()
 
     def _monitor(self,work_id,plan_id,worker_job):
         cumulative={k:0 for k in ("processed","converted","verified","removed_files","removed_bytes")}

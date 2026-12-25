@@ -109,25 +109,27 @@ def export(lib,book_id,chapter,voice,indices,chapter_md5):
                     actual=list(db.execute("SELECT position,asset FROM refs WHERE owner=? AND generation=? ORDER BY position",
                                            (manifest["pool_owner"],manifest["pool_generation"])))
                     if [tuple(r) for r in actual]!=[(n,p["asset_id"]) for n,p in enumerate(recipe["parts"])]:continue
-                    aa={};pp={};bb={}
+                    # Batch immutable metadata first. Do not load any BLOB
+                    # beyond the current bounded ZIP budget, even if many
+                    # requested chunks refer to very large compressed packs.
+                    aids={p["asset_id"] for p in recipe["parts"]}-envelope["assets"].keys()
+                    aa={r["id"]:_asset_dict(r) for r in _existing_rows(db,"assets",",".join(_ASSET_FIELDS),aids)}
+                    if set(aa)!=aids:raise TransferError("语料不存在")
+                    def asset(aid):return aa.get(aid) or envelope["assets"][aid]
+                    pids={asset(part["asset_id"])["pack"] for part in recipe["parts"]}-envelope["packs"].keys()
+                    pp={r["id"]:_pack_dict(r) for r in _existing_rows(db,"packs",",".join(_PACK_FIELDS),pids)}
+                    if set(pp)!=pids:raise TransferError("压缩语料不存在")
                     for part in recipe["parts"]:
-                        aid=part["asset_id"]
-                        a=envelope["assets"].get(aid) or aa.get(aid)
-                        if a is None:
-                            r=db.execute("SELECT * FROM assets WHERE id=?",(aid,)).fetchone()
-                            if r is None:raise TransferError("语料不存在")
-                            a=_asset_dict(r);aa[aid]=a
-                        pk=a["pack"];p=envelope["packs"].get(pk) or pp.get(pk)
-                        if p is None:
-                            r=db.execute("SELECT * FROM packs WHERE id=?",(pk,)).fetchone()
-                            if r is None:raise TransferError("压缩语料不存在")
-                            p=_pack_dict(r)
-                            b=r["blob"]
-                            if len(b)!=p["bytes"] or digest(b)!=pk:raise TransferError("压缩语料校验失败")
-                            pp[pk]=p;bb[pk]=b
-                        _check_full(a,p,part,recipe)
-                    extra=sum(map(len,bb.values()))
+                        a=asset(part["asset_id"]);pk=a["pack"]
+                        _check_full(a,pp.get(pk) or envelope["packs"][pk],part,recipe)
+                    extra=sum(p["bytes"] for p in pp.values())
                     if bytes_total+extra>MAX_BUNDLE-MAX_META:break
+                    bb={}
+                    for row in _existing_rows(db,"packs","id,blob",pids):
+                        pk,b=row
+                        if len(b)!=pp[pk]["bytes"] or digest(b)!=pk:raise TransferError("压缩语料校验失败")
+                        bb[pk]=b
+                    if set(bb)!=pids:raise TransferError("压缩语料不存在")
                     # Existing per-chunk timeline is preserved, while internal
                     # source ownership and lookup keys are not copied.
                     public={k:v for k,v in manifest.items() if k not in
@@ -197,6 +199,15 @@ def _load_bundle(data,book_id,remote_chapter,md5,voice,expected):
     except (zipfile.BadZipFile,KeyError,TypeError,OverflowError,AttributeError,UnicodeError,json.JSONDecodeError) as exc:
         raise TransferError("语料包损坏") from exc
 
+def _existing_rows(db, table, columns, ids):
+    # The transport envelope already has a strict byte/row bound. Small IN
+    # slices avoid SQLite's parameter limit without one SELECT per asset.
+    ids=list(ids)
+    for first in range(0,len(ids),400):
+        batch=ids[first:first+400]
+        yield from db.execute(f"SELECT {columns} FROM {table} WHERE id IN ({','.join('?' for _ in batch)})",batch)
+
+
 def receive(pool,data,book_id,remote_chapter,md5,voice,expected,local_chapter,folder,write):
     """Persist exact compressed bytes and local refs first, then manifests.
     Input ZIP is never extracted to disk. Don't import remote global reuse keys.
@@ -210,25 +221,40 @@ def receive(pool,data,book_id,remote_chapter,md5,voice,expected,local_chapter,fo
         db.execute("""CREATE TABLE IF NOT EXISTS imported_asset_proof(
              asset TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
              pack TEXT NOT NULL,source_decoded_hash TEXT NOT NULL)""")
+        # Byte equality is still verified for every reused compressed pack.
+        # Query bounded batches and insert all missing packs together, rather
+        # than traversing the SQLite/Python boundary twice for every sentence.
+        existing_packs={r[0]:tuple(r) for r in _existing_rows(db,"packs","id,blob,rate,count,format,bitrate,bytes",packs)}
+        new_packs=[]
         for pk,p in packs.items():
             want=(pk,blobs[pk],p["rate"],p["count"],p["format"],p["bitrate"],p["bytes"])
-            row=db.execute("SELECT id,blob,rate,count,format,bitrate,bytes FROM packs WHERE id=?",(pk,)).fetchone()
-            if row is None:db.execute("INSERT INTO packs VALUES(?,?,?,?,?,?,?)",want)
-            elif tuple(row)!=want:raise TransferError("本地同 ID 压缩语料不一致")
+            row=existing_packs.pop(pk,None)
+            if row is None:new_packs.append(want)
+            elif row!=want:raise TransferError("本地同 ID 压缩语料不一致")
+        del existing_packs
+        if new_packs:db.executemany("INSERT INTO packs VALUES(?,?,?,?,?,?,?)",new_packs)
+        columns="id,pack,start,count,raw_hash,decoded_hash,partial_hash"
+        existing_assets={r[0]:tuple(r) for r in _existing_rows(db,"assets",columns,assets)}
+        new_assets={};proofs=[]
         for aid,a in assets.items():
             payload=tuple(a[k] for k in _ASSET_FIELDS)
-            row=db.execute("SELECT id,pack,start,count,raw_hash,decoded_hash,partial_hash FROM assets WHERE id=?",(aid,)).fetchone()
-            if row is not None and tuple(row)!=payload:
+            row=new_assets.get(aid) or existing_assets.get(aid)
+            if row is not None and row!=payload:
                 # Same raw waveform can be encoded differently across machines.
                 # Preserve local asset & refs, use deterministic different id.
                 local=digest(dumps(["imported",payload]))
                 payload=(local,*payload[1:])
-                row=db.execute("SELECT id,pack,start,count,raw_hash,decoded_hash,partial_hash FROM assets WHERE id=?",(local,)).fetchone()
+                row=new_assets.get(local) or existing_assets.get(local)
+                if row is None:row=db.execute("SELECT "+columns+" FROM assets WHERE id=?",(local,)).fetchone()
                 if row is not None and tuple(row)!=payload:raise TransferError("本地语料冲突")
             local=payload[0];remap[aid]=local
             if row is None:
-                db.execute("INSERT INTO assets VALUES(?,?,?,?,?,?,?)",payload)
-                db.execute("INSERT INTO imported_asset_proof VALUES(?,?,?)",(local,a["pack"],a["decoded_hash"]))
+                new_assets[local]=payload
+                proofs.append((local,a["pack"],a["decoded_hash"]))
+        if new_assets:
+            db.executemany("INSERT INTO assets VALUES(?,?,?,?,?,?,?)",new_assets.values())
+            db.executemany("INSERT INTO imported_asset_proof VALUES(?,?,?)",proofs)
+        new_refs=[]
         for m in chunks:
             i=m["chunk"];stem=f"c{local_chapter:04d}-{i:03d}"
             path=folder/(stem+".json")
@@ -239,8 +265,7 @@ def receive(pool,data,book_id,remote_chapter,md5,voice,expected,local_chapter,fo
             prior=[tuple(r) for r in db.execute("SELECT position,asset FROM refs WHERE owner=? AND generation=? ORDER BY position",(owner,gen))]
             wanted=[(n,p["asset_id"]) for n,p in enumerate(recipe["parts"])]
             if prior and prior!=wanted:raise TransferError("本地语料索引冲突")
-            db.executemany("INSERT OR IGNORE INTO refs VALUES(?,?,?,?)",
-                           [(owner,gen,n,a) for n,a in wanted])
+            if not prior:new_refs.extend((owner,gen,n,a) for n,a in wanted)
             m.update(chapter=local_chapter,remote_chapter=remote_chapter,pool_owner=owner,pool_generation=gen,portable_pool_transfer=1,
                      source_book_id=book_id,source_chapter_md5=md5,source_variant_id=voice)
             fmt=recipe["format"];ext=".opus" if fmt=="opus" else "."+fmt
@@ -251,6 +276,7 @@ def receive(pool,data,book_id,remote_chapter,md5,voice,expected,local_chapter,fo
             segs=m.get("segments") or []
             receipts[i]=dict(index=i,first=m["first"],count=m["count"],duration_ms=m["duration_ms"],bytes=m["bytes"],
                              file=stem+ext,manifest=stem+".json",sample=str(segs[0].get("text",""))[:200] if segs else "")
+        if new_refs:db.executemany("INSERT INTO refs VALUES(?,?,?,?)",new_refs)
     for path,m in manifests:
         old=None
         if path.is_file():

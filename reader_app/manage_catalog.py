@@ -7,6 +7,7 @@ legacy /state callers retain their complete contract.
 from __future__ import annotations
 
 import threading
+import time
 import sqlite3
 from .server import APP_ID, APP_VERSION, Library, ApiError, now_iso, read_json_file, write_json_file
 
@@ -14,7 +15,7 @@ DETAIL_LIMIT=4
 _LOCK_CREATION=threading.Lock()
 
 
-def _row_inputs(shelf,keys=None):
+def _row_inputs(shelf,keys=None,*,remember=True):
     """Read the directory + reader metadata without reading book bodies or audio."""
     books_doc=read_json_file(shelf.books_file,{"version":1,"books":[]})
     saved=[b for b in books_doc.get("books",[]) if isinstance(b,dict)]
@@ -39,7 +40,7 @@ def _row_inputs(shelf,keys=None):
             snap=dict(snap,identity=verified)
             # Only verified headers are memoized, enabling old remote/detail
             # paths to avoid parsing every book again on first visit.
-            shelf._remember_snapshot(snap)
+            if remember:shelf._remember_snapshot(snap)
         b=shelf._view_row(snap,prior)
         current.append((b,snap,verified is not None or not snap.get("complete")))
     for old in saved:
@@ -63,29 +64,50 @@ def _public(shelf,row,header,identity_ready,progress,*,scan):
 
 
 def directory(shelf):
-    with shelf.lock:
-        book_doc,rows=_row_inputs(shelf)
-        progress_doc=read_json_file(shelf.progress_file,{"version":1,"items":{}})
-        bookmarks_doc=read_json_file(shelf.bookmarks_file,{"version":1,"items":{}})
-        services_doc=read_json_file(shelf.services_file,shelf._seed_services())
-        settings=read_json_file(shelf.settings_file,shelf._seed_settings())
-        progress=progress_doc.get("items") or {}
-        by_id={r[0]["id"]:r for r in rows}
-        ordered=shelf._ordered_books([r[0] for r in rows],book_doc.get("book_order"))
-        public=[_public(shelf,*by_id[r["id"]],progress,scan=False) for r in ordered]
-        services=[shelf._service_public(s) for s in services_doc.get("services",[]) if isinstance(s,dict)]
-        services.sort(key=lambda s:(not bool(s.get("is_default")),str(s.get("created_at") or "")))
+    # Atomic JSON snapshots and one SQL read transaction; no shared writer lock.
+    # Header-only requests never populate or mutate the canonical cache.
+    book_doc,rows=_row_inputs(shelf,remember=False)
+    progress_doc=read_json_file(shelf.progress_file,{"version":1,"items":{}})
+    bookmarks_doc=read_json_file(shelf.bookmarks_file,{"version":1,"items":{}})
+    services_doc=read_json_file(shelf.services_file,shelf._seed_services())
+    settings=read_json_file(shelf.settings_file,shelf._seed_settings())
+    progress=progress_doc.get("items") or {}
+    by_id={r[0]["id"]:r for r in rows}
+    ordered=shelf._ordered_books([r[0] for r in rows],book_doc.get("book_order"))
+    public=[_public(shelf,*by_id[r["id"]],progress,scan=False) for r in ordered]
+    services=[shelf._service_public(s) for s in services_doc.get("services",[]) if isinstance(s,dict)]
+    services.sort(key=lambda s:(not bool(s.get("is_default")),str(s.get("created_at") or "")))
     return dict(app=APP_ID,version=APP_VERSION,server_time=now_iso(),data_dir=str(shelf.dir),directory_only=True,
                 books=public,services=services,progress=progress,bookmarks=bookmarks_doc.get("items") or {},settings=settings,
                 stats=dict(books=len(public),with_audio=None,audio_checked=0,services=len(services),
                            missing_books=sum(not b.get("book_exists") for b in public)))
 
 
+def reader_row(shelf,key):
+    # Resolve explicit saved reader aliases, never a title or fuzzy hash;
+    # currently registered canonical work IDs are the authoritative rows.
+    if getattr(shelf,"canonical_service",None) is not None:
+        key=shelf._resolve_reader_id(key)
+    _,rows=_row_inputs(shelf,[key],remember=False)
+    found=next((entry for entry in rows if str(entry[0].get("id"))==str(key)),None)
+    if found is None:raise ApiError(404,"书库里没有这本书")
+    return found
+
+
+def book_header(shelf,key):
+    row,header,ready=reader_row(shelf,key)
+    progress=read_json_file(shelf.progress_file,{"items":{}}).get("items") or {}
+    return _public(shelf,row,header,ready,progress,scan=False)
+
+
 def _confirm_summaries(shelf,headers,result):
     """Persist only changed, exact current derived summaries; nothing in first paint."""
     if not headers:return
     from ebook_crawler.canonical import directory_headers
-    with shelf.lock:
+    # Derived-summary maintenance may wait until a later refresh. Do not
+    # hold an otherwise completed statistics response behind a writer.
+    if not shelf.lock.acquire(blocking=False):return
+    try:
         current={r["work_id"]:r for r in directory_headers(shelf.canonical_service,list(headers))}
         doc=read_json_file(shelf.books_file,{"version":1,"books":[]});books=doc.setdefault("books",[]);changed=False
         for key,header in headers.items():
@@ -106,9 +128,11 @@ def _confirm_summaries(shelf,headers,result):
             else:prior.update(saved)
             changed=True
         if changed:write_json_file(shelf.books_file,doc,backup=False)
+    finally:shelf.lock.release()
 
 
 def details(shelf,keys):
+    from ebook_crawler.errors import ApiError as CrawlError
     keys=list(dict.fromkeys(k.strip() for k in keys if k.strip()))
     if not keys or len(keys)>DETAIL_LIMIT or any(len(k)>128 for k in keys):
         raise ApiError(400,f"每次查询1–{DETAIL_LIMIT}本书的朗读统计")
@@ -118,27 +142,37 @@ def details(shelf,keys):
         guard=shelf._manage_details_guard
     if not guard.acquire(blocking=False):return dict(books=[],busy=True,retry_after_ms=400)
     try:
-        with shelf.lock:
-            _,rows=_row_inputs(shelf,keys)
-            progress=read_json_file(shelf.progress_file,{"items":{}}).get("items") or {}
-        by_id={r[0]["id"]:r for r in rows};result=[];resolved={}
-        for key in keys:
+        _,rows=_row_inputs(shelf,keys,remember=False)
+        progress=read_json_file(shelf.progress_file,{"items":{}}).get("items") or {}
+        by_id={r[0]["id"]:r for r in rows};result=[];resolved={};deferred=[]
+        started=time.monotonic()
+        for offset,key in enumerate(keys):
+            if result and time.monotonic()-started>=2.0:
+                deferred=keys[offset:];break
             if key not in by_id:
                 result.append(dict(id=key,detail_state="stale"));continue
             row,header,identity_ready=by_id[key]
             try:
                 # Missing derived summaries are computed for this requested
                 # book only, not the entire catalog; no body is sent to UI.
+                needs_persist=False
                 if header is not None and not identity_ready:
-                    header=shelf._canonical_call("canonical_snapshot",header["work_id"])
-                    with shelf.lock:
-                        from ebook_crawler.canonical import directory_headers
-                        fresh=directory_headers(shelf.canonical_service,[header["work_id"]])
-                        if not fresh or fresh[0].get("revision")!=header.get("revision"):
-                            result.append(dict(id=key,detail_state="stale"));continue
-                        shelf._remember_snapshot(header)
-                    row=shelf._view_row(header,row);identity_ready=True
-                    header={k:v for k,v in header.items() if k not in ("text","parsed","chapters","volumes")}
+                    from ebook_crawler.canonical import directory_headers,reader_snapshot
+                    work=header["work_id"]
+                    if header.get("revision"):
+                        header=reader_snapshot(shelf.canonical_service,work)
+                    else:
+                        # A lost authoritative hash needs a real cache commit;
+                        # never block the statistics queue on an occupied writer.
+                        if not shelf.lock.acquire(blocking=False):
+                            raise ApiError(503,"正文身份待确认，写入忙，请稍后刷新")
+                        try:header=shelf._canonical_call("canonical_snapshot",work)
+                        finally:shelf.lock.release()
+                    fresh=directory_headers(shelf.canonical_service,[work])
+                    if not fresh or fresh[0].get("revision")!=header.get("revision"):
+                        result.append(dict(id=key,detail_state="stale"));continue
+                    row=shelf._view_row(header,row);identity_ready=True;needs_persist=True
+                    header={k:v for k,v in header.items() if k not in ("text","parsed","chapters","volumes","registered_chapters","split_offsets")}
                 # Do not hold the crawler/reader write lock across filesystem
                 # traversal, manifest checks or audio interval calculations.
                 public=_public(shelf,row,header,identity_ready,progress,scan=True)
@@ -149,9 +183,9 @@ def details(shelf,keys):
                         result.append(dict(id=key,detail_state="stale"));continue
                 public.update(detail_state="ready",audio_checked_at=now_iso())
                 result.append(public)
-                if header is not None:resolved[key]=header
-            except (ApiError,OSError,ValueError,KeyError,TypeError,sqlite3.Error) as exc:
+                if header is not None and needs_persist:resolved[key]=header
+            except (ApiError,CrawlError,OSError,ValueError,KeyError,TypeError,sqlite3.Error) as exc:
                 result.append(dict(id=key,revision=(header or {}).get("revision"),detail_state="error",error=str(exc)[:300]))
         _confirm_summaries(shelf,resolved,result)
-        return dict(books=result,busy=False)
+        return dict(books=result,busy=False,deferred=deferred)
     finally:guard.release()

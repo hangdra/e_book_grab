@@ -462,7 +462,9 @@ macOS/Linux 手动启动时把 `.\.venv\Scripts\python.exe` 换成 `./.venv/bin/
 
 ## 网络与代理
 
-默认通过本机代理 `http://127.0.0.1:1080` 访问外网（云台书屋、黄金屋中文网、爱下电子书、努努书坊和百度翻译/便民查询转换接口共用）。爱下电子书会拒绝 HTTP/1.1 请求，程序对它使用 HTTP/2 抓取（`requirements.txt` 里的 `httpx[http2]` 依赖）；通过代理时也同样走 HTTP/2。代理地址可通过环境变量修改：
+**现行 Mac 网络规则（2026-12-26）**：只有实际爬取外部网站（分类、排行榜、搜索、目录、正文、站点下载等 `Fetcher` 请求）使用明确配置的代理，默认 `http://127.0.0.1:1080`。HTTP/1.1 使用 requests `trust_env=False` 并传配置代理；爱下电子书 HTTP/2 使用 httpx `trust_env=False` 并传同一配置。两者不读取系统代理或 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY` 环境变量，也不因代理故障偷偷直连。
+
+百度翻译、便民查询简繁转换是清洗步骤，**一律直连**；即使爬取后自动启动转换，也不会继承爬虫代理。阅读、书籍同步、朗读、管理探活、语料下载、模型控制/下载同样直连，公网地址和局域网地址的规则一致。具体非爬虫实现见 [reader.md](reader.md) 网络策略节。此修改不更改 macOS 全局代理、其它应用或 Git 设置。代理地址仅影响爬虫，可通过环境变量修改：
 
 ```powershell
 $env:EBOOK_PROXY_URL = "http://127.0.0.1:1080"
@@ -488,7 +490,7 @@ $env:EBOOK_PROXY_URL = "direct"
 | `EBOOK_PREPROCESS_DIR` | `./deal_e_book` | 「设置 → 预处理脚本」读取 `.py` 脚本的目录 |
 | `EBOOK_BROWSE_URL` | `http://www.b111.net/toplist/class_all.htm` | 「分类阅读」使用的分类入口页 |
 | `EBOOK_RANK_URL` | `http://www.b111.net/toplist/allvisit.htm` | 「排行榜」使用的榜单入口页 |
-| `EBOOK_PROXY_URL` | `http://127.0.0.1:1080` | HTTP 代理；`direct` 表示直连 |
+| `EBOOK_PROXY_URL` | `http://127.0.0.1:1080` | **仅网页爬取**的显式 HTTP/HTTP2 代理；`direct` 表示爬虫直连，其他业务始终直连 |
 | `EBOOK_ALLOWED_HOSTS` | `www.b111.net,b111.net,tw.hjwzw.com,ixdzs8.com,down7.ixdzs8.com,www.kanunu8.com,kanunu8.com` | 允许抓取的域名，逗号分隔；默认同时允许云台书屋、黄金屋中文网、爱下电子书（含 `down*.ixdzs8.com` 下载子域名）和努努书坊（含 `*.kanunu8.com` 子域名） |
 | `EBOOK_REQUEST_DELAY` | `0.35` | 每次抓取后的等待秒数，用于降低站点压力 |
 | `EBOOK_REQUEST_INTERVAL` | `3` | 同一域名两次请求的最小间隔秒数；后台「请求间隔」可再按域名或默认值覆盖 |

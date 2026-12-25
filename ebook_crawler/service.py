@@ -632,14 +632,12 @@ class LibraryService:
                     PROVIDER_BAIDU: BaiduTranslator(
                         chunk_size=settings.translation_chunk_size,
                         delay=settings.translation_delay,
-                        proxy_url=settings.proxy_url,
                         user_agent=settings.user_agent,
                         rate_limiter=self.rate_limiter,
                     ),
                     PROVIDER_BMCX: BmcxTranslator(
                         chunk_size=settings.translation_chunk_size,
                         delay=settings.translation_delay,
-                        proxy_url=settings.proxy_url,
                         user_agent=settings.user_agent,
                         rate_limiter=self.rate_limiter,
                     ),

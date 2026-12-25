@@ -31,7 +31,7 @@ def _complete(book):
     return bool(book["total_chapters"] and book["total_chapters"] == book["crawled_chapters"])
 
 
-def _snapshot(service, key, conn, *, body=True, allow_uncached=True):
+def _snapshot(service, key, conn, *, body=True, allow_uncached=True, persist_identity=True):
     row = conn.execute("SELECT * FROM books WHERE id=?", (key,)).fetchone()
     if row is None:
         raise ApiError("书籍不存在",404)
@@ -67,7 +67,7 @@ def _snapshot(service, key, conn, *, body=True, allow_uncached=True):
         else:
             parsed=bookid.parse_book(text)
             digest=bookid.book_md5_for("",parsed["chapters"])
-        if ready and cached is None:
+        if ready and cached is None and persist_identity:
             conn.execute("INSERT OR REPLACE INTO canonical_identity VALUES(?,?,?,?,?,?,?)",(key,digest,revision,file_md5,text_md5,size,algorithm))
     elif cached is not None:
         digest,revision = cached["book_md5"],cached["revision"]
@@ -121,6 +121,13 @@ def directory_headers(service, keys=None):
         chosen=set(keys) if keys is not None else None
         return [_snapshot(service,row["id"],conn,body=False,allow_uncached=False)
                 for row in rows if chosen is None or row["id"] in chosen]
+
+
+def reader_snapshot(service, work_id):
+    """One stable SQL work, read transaction only; derive but never write a missing cache."""
+    with service.db._connection() as conn:
+        conn.execute("BEGIN")
+        return _snapshot(service,work_id,conn,body=True,persist_identity=False)
 
 
 def install_split_contract(service,work,remote,expected_revision):

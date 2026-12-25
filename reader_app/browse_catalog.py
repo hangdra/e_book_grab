@@ -54,11 +54,44 @@ def _remote_book(raw,book_id,rows,*,known):
             "storage_dir":str(raw.get("storage_dir") or ""),"voices":voices,"stats_known":bool(known)}
 
 
+def local_directory(shelf):
+    """Current identity headers for list matching; never traverse audio or parse bodies."""
+    _,rows=_row_inputs(shelf,remember=False)
+    out=[]
+    for book,header,ready in rows:
+        if header is not None:
+            current=header if header.get("complete") else {}
+            identity=header.get("identity") or {}
+            digest=str(current.get("book_md5") or "")
+            book_id=str(current.get("book_id") or "")
+            file_md5=current.get("file_md5")
+            text_md5=current.get("text_md5")
+            chapters=len(identity.get("chapters") or []) if ready and identity else None
+            exists=True;stale=False
+        else:
+            identity=shelf._cached_identity(book)
+            digest=str(identity.get("book_md5") or "")
+            book_id=str(identity.get("book_id_candidate") or "")
+            file_md5=identity.get("file_md5");text_md5=identity.get("text_md5")
+            chapters=len(identity.get("chapters") or []) if identity else None
+            _,signature=shelf._public_book_signature(book)
+            exists=signature is not None
+            stale=not bool(identity and signature and int(identity.get("file_size") or -1)==signature[0])
+            if stale:digest=book_id="";file_md5=text_md5=None
+        audio=shelf.resolve_user_path(str(book.get("audio_dir") or ""))
+        out.append(dict(id=book["id"],work_id=book.get("work_id"),name=book.get("name") or "",
+                        revision=(header or {}).get("revision") or book.get("revision"),
+                        book_exists=exists,book_md5=digest,book_id_candidate=book_id,
+                        file_md5=str(file_md5 or ""),text_md5=str(text_md5 or ""),
+                        chapters=chapters,identity_cached=bool(ready and identity and not stale),stale=stale,
+                        audio_dir_abs=str(audio or ""),audio_has_data=None,audio_voice_count=None))
+    return out
+
+
 def _candidate(shelf,remote,preferred):
     # SQL-current rows only, no book body or audio directory traversal. Existing
     # explicitly selected local candidate can still align partial matching chapters.
-    with shelf.lock:
-        _,rows=_row_inputs(shelf)
+    _,rows=_row_inputs(shelf,remember=False)
     if preferred:
         found=next((row for row in rows if str(row[0].get("id"))==preferred),None)
         if found:return found
@@ -163,7 +196,7 @@ def _local_cells(shelf,book,chapters,local,identity):
 
 
 def _transport(shelf,service_id,book_id,flag):
-    service=shelf._service_raw(service_id);base=normalize_service_url(service.get("url"));rid=quote(book_id,safe="")
+    service=shelf._service_snapshot(service_id);base=normalize_service_url(service.get("url"));rid=quote(book_id,safe="")
     try:raw=shelf._tts_get_json(base,f"/api/v1/reader/books/{rid}/corpus?{flag}=true")
     except ApiError as exc:
         if exc.extra.get("remote_status") in (400,404,422):return service,None

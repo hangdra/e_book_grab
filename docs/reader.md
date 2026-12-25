@@ -221,11 +221,95 @@ flowchart TD
 | 失败/断点 | 包上限16块/32MiB，目录4MiB。大包未返回的部分拆小再试。SQL事务先保证完整资产及引用，manifest持久发布后才记章节索引；中断后从已验证本地虚拟manifest补索引，不丢成功块；已下载且章身份匹配的旧实体仅复用播放，缺失数据不生成旧实体块。旧目标、未升级切分、仍有旧式语料或无法确认版本，明确升级/Update迁移，不静默回退逐块远程转码。旧实体重新同步时先迁移或明确清理，不自动删除原件。 |
 | 本地播放 | 原压缩包按需解码/组装，不在同步中编解码。不同平台的Opus解码器可能在PCM整数舍入上不同；只对已由导入端验证原BLOB SHA并留下`imported_asset_proof`的便携manifest允许本地解码时这一差异，仍严格验证BLOB、采样几何和时间轴；普通本机生成、语料查重与合成复用的decoded_hash严格校验不变。Reader-only机器可选依赖 `requirements-pool-reader.txt`（NumPy、SoundFile、imageio-ffmpeg，不需模型或GPU）；没有依赖时提示安装，不自动降级旧下载。 |
 | 删除 | 当前Reader配置池根和播放器一致。按本地路径owner+generation精确释放，其他书或音色引用仍然有效；只回收无引用资产，不重复存储压缩BLOB。 |
-| 局域网 | 127.0.0.1/localhost/RFC1918/IPv6 ULA 的明确配置朗读地址直接连接；公网域名/地址沿用用户原代理策略。不会更改系统代理。 |
+| 局域网 | 全部配置朗读地址（公网域名/IP、私网、localhost）明确直连。原压缩包下载拒绝重定向，不读取系统代理，不更改系统代理设置。 |
 
 代码定位：`synthesis/src/novel_tts/services/corpus_transfer.py export/receive`，`api/reader.py chapter_pool_transfer`，`services/asset_pool.py read/_read_asset/materialize_manifest`，`reader_app/server.py _download_pool_chunks/_sync_one_chapter/_reader_pool_roots/_pool_backend/_release_removed_pool_manifests/_tts_bytes`。
 
 **实测（Windows + Mac，2026-12-26）**：旧真实《遮天》仅下载，约33分钟161块，磁盘39MB、约19.5KB/s；新方案不再调用旧每块物化通道。直接LAN静态313,225B耗97ms，3.22MB/s；健康接口11ms；Mac原urllib配置对LAN没有代理绕过。真实Windows只读《遮天》第101章16块，201个独立压缩pack、1139.7秒音频，3,344,999B BLOB，完整ZIP 3,676,615B，在158.9ms内存导出，无生产BLOB写入、实际发送或转码。隔离Windows真实4块8片段原压缩导出3.5ms、导入11.3ms，原物化+manifest 364.2ms，旧流程为对照；Mac同样数据量导出1.6ms、导入3.3ms。真实Windows生成的11,729B测试包供Mac读取，4/4本机解码时间轴正确，源decoded_hash因平台编解码器不同而非逐采样一致；BLOB逐包SHA完全一致。覆盖旧实体续传不重复下载、精确SQL引用、错误MD5/损坏包拒绝、中断后重放、重复导入DB版本/清单mtime不变，删除一个仍保留另外一书的共享引用。未重启正式服务、未恢复已取消同步或用真实整本书测端到端吞吐；一次静态传输和测试环境数据不能当成全书耗时保证。
+
+
+### Mac 局域网原压缩语料下载流水线（2026-12-26，现行 / 模拟远端已验证）
+
+```mermaid
+sequenceDiagram
+    participant U as 下载任务唯一写入者
+    participant N as 单网络预取线程
+    participant S as 选定局域网服务
+    participant DB as 本机共享SQL与清单
+    U->>S: 当前章详情及首个精确16块以内原ZIP
+    S-->>U: 原压缩包
+    U->>N: 预约下一包；末包时预约下一章详情/首包
+    par 网络只读预取
+        N->>S: 下一个已固定书章/音色/MD5请求
+        S-->>N: 最多一个32MiB ZIP
+    and 当前包持久化
+        U->>U: 重新核对本章缺块与固定身份、暂停/停止
+        U->>DB: 校验SHA后单事务资产/引用
+        DB-->>U: 已提交
+        U->>DB: 原子manifest、章节索引
+    end
+    N-->>U: 精确匹配的下一包（错预测则弃用）
+    Note over U,N: 暂停/取消拒绝新预取；已发只读请求自然收尾，不在后台发布
+```
+
+| 环节 | 实现、边界和异常 |
+|---|---|
+| 邻接请求 | 一个 `DownloadAhead` 对象跟随当前下载音色或单音色同步任务，单线程/单future。当前包已收到即启动下一16块请求，当前章末包预取下一章详情和预计缺失的首包；当前章没有新块也可转到下一章。后台不写池、不改变任务暂停/取消状态，不访问GPU。背景请求体按现有32MiB ZIP/4MiB目录上限，正在处理包之外最多一份已预取或在飞ZIP；部分返回的递归补缺保留原分割，仅处理缺项。 |
+| 权威与旧数据 | 主线程重新核对本地文件、合法旧物理及虚拟清单、分块范围，预取书/本地章/远端章/MD5/音色/模式/块列表完全一致才使用；预测不同则仅丢弃未写入ZIP。音色与当前本机索引已固定版不符、远端缺失、书修订变化、损坏包或无旧版本支持时不覆盖、不重新转码。固定canonical ID在包发布前再次核验；预取出错不阻止已有正常包安全落盘。 |
+| SQL批次 | 源端按当前块批量读取资产和压缩pack元数据（每次IN至多400），核验一致、明确包预算后才读BLOB并SHA；接收端对目标已存在pack精确字节逐一比较，批查原资产ID，确定性处理冲突，再在原单包事务内批量插入缺少的packs/assets/proofs/refs。不同书既有引用和合成全局键保持不动。相同包重新提交无SQL改变。 |
+| 已提交与索引 | 只有任务 owner 线程执行完完整SQL事务、manifest原子发布后才计成功、写章节索引；每章仍fsync保留可靠断点。索引仅浅拷贝必要顶层字段并紧凑JSON原子写，章节及其他业务字段不变；不重复深拷贝已有全书块列表。取消及失败保留已成功项，下一次恢复时由可信清单/索引判定缺项。 |
+| 暂停、停止 | 在当前包获取、发布和预取前检查任务状态。暂停停止新请求、恢复后沿原版继续；取消不会使用尚未发布的已预取包。已发HTTP只读请求按原网络超时自然收尾，预取worker关闭后才宣布任务结束，不额外启动真实合成、GPU或写任务。受限内存/超时为安全界限，不宣称网络故障下可立即结束TCP读取。 |
+| LAN | 任何配置的朗读服务地址直接走统一 `direct_urlopen`（`ProxyHandler({})`），原包端点拒绝HTTP重定向；不读取环境或系统代理，不修改系统代理和网卡。Mac→Windows配置IP为192.168.0.120；无需经过1080等Internet代理。 |
+| 可观测 | `job.pool_transfer`：`requests/failed_requests`、`wire_bytes`（已收到的原ZIP，含因预测差异弃用）、`committed_bundles/chunks/committed_wire_bytes`（实际完成本机发布的ZIP量，不代表去重后的物理新增磁盘字节）、`prefetch_hits`、`http_wall_ms`（含源构包及网络）、`persist_wall_ms`（本机校验/SQL/清单）、`index_wall_ms`、`failed_persists`、`wall_ms/wire_mib_s/committed_wire_mib_s`（自首包请求至最近采样，含暂停和等待）。阶段累计可以重叠，不能相加当总墙时；每真实包/索引一次更新，无逐句锁/每秒轮询。 |
+
+定位（2026-12-26源码快照）：`reader_app/pool_download_pipeline.py DownloadAhead`；`reader_app/server.py:3742 _tts_bytes`、`:6642 _save_sync_index`、`:6730 _record_pool_transfer`、`:6742 _pool_prefetch_allowed/_assert_pool_sync_revision`、`:6777 _fetch_pool_chunks`、`:6796 _queue_pool_chapter`、`:6819 _download_pool_chunks`、`:6849 _sync_one_chapter`、`:6990 _run_readaloud_sync`、`:8268 _download_voice`；`synthesis/src/novel_tts/services/corpus_transfer.py:73 export/:202 _existing_rows/:211 receive`。原协议与远端版本兼容，Mac接收侧不依赖远端改造后才使用预取。
+
+**真实本机已下载语料模拟远端实测**（MacBook Air，2026-12-26）：只读打开本机现有已证明Opus SQLite池（105,991原包，1,918,313,310 B压缩BLOB）；抽取23章181块、1,807真实引用、1,776去重压缩包（41,010,501 B）；原manifest路径owner、实际refs、SHA检查，构包使用实际export；用已经固定的书/章/音色元数据模拟源服务，随机高端口HTTP，固定每请求额外等待5ms模拟已测局域网往返量级。未向Windows发起真实原包下载或合成。每轮独立TEMP目的SQL池/文件；ABBA保持相同源、相同41,010,501 B压缩包和44,313,638 B ZIP实际网络内容、相同输出引用数；冷源首跑与暖源重复存在文件页缓存差异，不能将其解释为物理链路极限。
+
+| 路径 | 实际任务墙时 | 原ZIP端到端吞吐（MiB/s） |
+|---|---:|---:|
+| 原串行首跑（优化前） | 1.672 s | 25.28 |
+| 新版SQL/索引优化，流水关闭，两次 | 1.578 / 1.195 s | 26.78 / 35.38 |
+| 同新版，单预取开启，两次 | 0.783 / 0.632 s | 53.98 / 66.89 |
+
+同版对照平均墙时1.3865→0.7075秒，缩短49.0%，每轮22/23包预取命中，下载的原压缩包数、字节量及全部引用相同；本机持久化累计约0.44–0.47秒、网络请求与持久化重叠，实际端到端53.98–66.89 MiB/s（约453–561 Mbit/s，含协议和落盘），不是只统计socket吞吐。原始基线HTTP累计1.084秒，源构包0.735秒、本机接收0.510秒，其中SQL事务0.357秒，故首先消除等待串行，而非单纯增加并发。一份现有252章2,808块索引只读复制到TEMP：旧深拷贝/格式化写26.34/26.75ms，新紧凑原子fsync4.54/4.39ms，章节内容完全一致；磁盘JSON 1,023,692→687,148 B。源端批查询先预算再读取BLOB，接收批量SQL保留每包原子边界；没有增加编码/解码。
+
+**真实LAN核实范围**：Mac执行不经代理的健康GET，实际remote IP 192.168.0.120、TCP连接4.779ms、首字节12.113ms、总17.014ms、路径en0；Mac本机健康GET 2.723ms，正式同步当时为空闲。用户指定用本机合法已下载语料模拟远端，故没有测真实远端大包或网卡最大带宽；上述模拟吞吐不能宣称生产LAN已经跑满或保证整本书速度，Windows源端负载、Wi-Fi实际吞吐与已有去重数据仍会影响表现。
+
+**回归**：`python -B -m unittest tests.test_pool_download_pipeline tests.test_remote_manage_integration tests.test_reader_coverage_bulk tests.test_corpus_transfer -q` 17项中16通过、1项因Mac reader-only未装FastAPI跳过（9.634秒）。包括真实独立Opus压缩包跨章重叠/单写者/断点恢复、暂停阻止新包、取消在飞不写、20块部分包只补缺、坏包不中断其他章、同ID冲突回滚/确定性remap、旧实体拒绝回退、相同包重复无写、代理环境下LAN直连及302拒绝、实际隔离远端管理入口与合规音频播放。模拟源使用只读URI，不改变真实源池、书籍正文或已有语料；测试全部目的文件都在系统TEMP，未修改Windows、未重启本地生产服务、未启动用户同步任务。
+
+
+### 本项目 HTTP 代理隔离（Mac，2026-12-26，现行）
+
+```mermaid
+flowchart TD
+    A["实际HTTP请求"] --> C{"外部小说网站的 Fetcher 抓取？"}
+    C -- 是 --> P{"EBOOK_PROXY_URL 已配置？"}
+    P -- 是 --> Q["HTTP/1.1 或 HTTP/2显式爬虫代理，不继承系统代理"]
+    P -- 否 --> R["爬虫直连"]
+    C -- 否 --> D{"阅读器浏览器是否连接另一个已登记朗读服务？"}
+    D -- 是 --> B["同源 saved service_id + 固定API/方法；后端直连"]
+    D -- 否 --> E["后端直连HTTP客户端或本机相对路径"]
+    B --> F{"允许的服务ID、来源、路径、方法、体积？"}
+    F -- 否 --> X["拒绝；不任意转发"]
+    F -- 是 --> G["只连已存服务原地址、流式范围音频、禁止重定向"]
+    E --> H{"模型/合成独立子进程？"}
+    H -- 是 --> I["仅子进程清除代理变量并设置 NO_PROXY=*"]
+    H -- 否 --> J["直接 opener 或 session，不修改父/系统环境"]
+```
+
+| 范围 | 现行网络规则、代码位置 |
+|---|---|
+| 爬虫网页请求 | `ebook_crawler/fetcher.py _session/_http2_client/_proxies` 是唯一使用 `EBOOK_PROXY_URL` 的入口；`service.py` 只将该配置注入Fetcher。配置代理失败沿原冷却重试、错误记录，不改爬取逻辑；详细见 [crawler.md](crawler.md)。 |
+| 服务间HTTP | `synthesis/src/novel_tts/platform/net.py:98 direct_urlopen/:110 direct_session` 统一使用独立 `ProxyHandler({})` 和 requests `trust_env=False`、空proxies；公网/局域网/回环相同。`reader_app/server.py:3742 _tts_bytes/:8544 probe_service` 覆盖语料/章块/远端状态/管理探活，原包及其重定向仍拒绝；`ebook_crawler/book_sync.py remote`、`narration.py Narration.render`、`translator.py BmcxTranslator/BaiduTranslator` 同一直接session；两种在线简繁的旧 `proxy_url` 兼容参数即使传入，也忽略代理并明确日志。既有服务内部 `http.client.HTTPConnection`（TTS gateway、canonical、revision、迁移及清理）本身直连，无代理继承。 |
+| 阅读器前端 | `reader_app/ds2V2.html:2122 configuredServiceId/:2129 serviceTransportBase/:2136 apiUrl/:2280 saveReaderService/:7738 readerLibraryServiceId` 将可见远端地址与实际通信分离。同源本地服务使用本页路径；异源已登记服务统一用 `/api/library/services/{id}/direct/…`，包括健康检查、语料状态/清单、实际音频、注册/生成、预取创建/查询/取消/音频。未登记地址必须由用户明确点击连接保存才可通信，后端不从查询参数获取任意远端地址；不静默回退到默认音色服务或浏览器直接请求。脱离书库的离线HTML仍可本地阅读，但未登记远端不能通过浏览器直连，需从电子书库打开。服务切换保存按顺序提交，已发旧会话保持原服务ID。 |
+| Reader 受限直连通道 | `reader_app/service_transport.py:40 service_route`，由 `reader_app/server.py Handler._route` 及合并AdminServer的ReaderRequest分发。已登记id查到保存的http/https主机及前缀才连接；方法白名单仅真实Reader的健康/voice/config/shelf/状态/章块/音频/预取、明确注册/生成/停止和已存在的阅读器配置/压缩/删除动作。拒绝未知ID、内部管理路径、跨源来源、无同源Origin的写请求、任意URL/重定向/携带认证头；不给远端转发Cookie、Authorization、Proxy-Authorization、X-Forwarded-For等，远端Set-Cookie/Location不传给本页。 |
+| 音频/限制 | JSON固定请求体最多32MiB，响应JSON最多64MiB、音频512MiB、错误1MiB；按128KiB流式转发，未知长度先有界临时spool校验，Range仅音频单范围并核对206实际长度/位置。Content-Type限制为JSON/text/plain/音频/二进制，nosniff；错误与超限在响应发布前拒绝，浏览器断连时关闭远端HTTP，预取仍走明确同源DELETE取消。无新增开放代理接口。 |
+| 合成及模型 | `platform/net.py:120 direct_child_env` 仅复制给非爬虫子进程的环境，清除大小写各类_*proxy、设置 `NO_PROXY=no_proxy=*`；父进程/系统保持原配置。`reader_app/worker.py LocalSpeech.control`、本地TTS CLI监督/后台子进程、`cli/models.py download` 使用此环境。模型下载独立子进程启动SDK，显式旧 `--proxy` 返回错误提示，不启动下载；健康查询 `cli/main.py _health_ok/_lan_reachable` 与 `cli/doctor.py _port_status` 直连。未改推理/CUDA Graph。本次验收用假SDK，不联网下载模型。 |
+
+此规则针对本项目自身发往其它服务的HTTP。浏览器访问本页的首次连接及系统的透明代理/VPN、用户在浏览器另外打开外站，不由本项目控制；没有修改浏览器或全局网络设置。已保存远端服务如果直连不可达，会按原界面给出失败，不使用爬虫代理补救。
+
+**实际验收（Mac 2026-12-26）**：`tests/test_network_proxy_policy.py` 8项，注入大小写HTTP/HTTPS/ALL_PROXY及系统代理探测故障端，真实HTTP随机端口模拟公开域名/IP、回环、局域网服务；所有非爬虫请求均无一次访问故障代理，只有显式配置的爬虫HTTP/1.1与httpx请求访问专用代理；显式关闭爬虫代理同样直连。实际书籍同步/朗读/简繁、合并AdminServer（本机TTS worker停止仍能访问保存的远端）、探活、音频Range206/错误/非允许路径/非同源/认证头测试、模型假SDK子进程环境通过。真实Chromium故意不能解析远端测试域名，仍经保存service_id同源网关连接；用户新地址显式保存后按新ID连接，不请求浏览器远端URL。最终 `python -B -m unittest tests.test_network_proxy_policy tests.test_fetcher tests.test_urls_and_translator tests.test_rate_limit tests.test_pool_download_pipeline tests.test_remote_manage_integration tests.test_reader_coverage_bulk tests.test_corpus_transfer tests.test_book_sync_bidi tests.test_mock_tts tests.test_reader_canonical_register_ui tests.test_reader_canonical_browser -q` 75项，70通过/5个Mac可选依赖条件skip，29.040秒。正式Mac服务PID34127只读健康GET HTTP200 3.624ms、同步空闲/队列0；未重启、未改生产书库、未真实访问外网/下载模型、未更改Windows或系统代理。
 
 
 ## 11. 查看朗读服务：章节目录与已发布语料矩阵分离
@@ -268,3 +352,92 @@ flowchart TD
 - 本机已持久采用远端分句合同的书，轻目录缓存验证以这本书权威 `book_id_contract` 中的真实 MD5/分句版本、签名、ID、revision及摘要为准，不能强制按本机默认分句重算。缓存缺失不沿用旧摘要。
 - 跨机旧版读取证据：从 Mac 真实服务通过已配置 Windows 服务查询《遮天》1821章，旧右侧3.7045s / 3.5569s（701,999B），旧管理状态496.3ms（15本）。Windows已实现并验证右侧优先；在新的 Windows 代码同步并启动到Mac之前，不宣称Mac线上已改好。
 - Windows真实Chromium 270章73.83ms目录先显示，验证矩阵阻塞切书、全部逐行刷新、旧服务回退、点击刷新时故意延迟完整左书单仍能看到右侧更新。`tests.test_manage_browse_loading` 2/2；远端不同分句合同缓存、原下载升级及校验回归另测。定位 `reader_app/web/manage.html` `refreshBrowseRightFirst` / `loadBrowseDetail`；`reader_app/shelf.py:_verified_persisted_identity`；`ebook_crawler/canonical.py:directory_headers`；对应 `tests/test_manage_browse_loading.py`、`tests/test_remote_split_upgrade.py`。未中断或重启任何Mac服务。
+
+### 11.2 Mac 读书与管理全链路阻塞修复（2026-12-26）
+
+**范围与现状**：Mac 阅读/管理网关；第一阶段已运行验证，第二阶段本地虚拟朗读统计批量校验已实现并通过隔离及实库只读验证。Windows 未修改。旧路径兼容保留，但新页面只使用轻量接口，不让远端可下载提示或本地语料核验成为读书前置条件。
+
+```mermaid
+flowchart TD
+  A[打开阅读器或管理页] --> B[原子JSON快照和SQL只读目录事务]
+  B --> C[立即显示正文书目 / 进度 / 书签]
+  C --> D{继续阅读还是查看朗读服务?}
+  D -- 阅读 --> E[仅当前书header及SQL正文快照]
+  E --> F[严格当前revision/MD5; 返回正文]
+  F --> G[之后异步记录最近阅读/核验选书语料]
+  D -- 朗读服务 --> H[一次远端book list + 本机精确书目匹配]
+  H --> I[立即显示左书单; 未知语料明确待核验]
+  I --> J[选书章节目录, 后台已发布语料矩阵]
+  C --> K[后台本地朗读统计 1–4本]
+  K --> L{传统块还是SQL虚拟清单?}
+  L -- 传统 --> M[文件与索引实际存在]
+  L -- SQL --> N[最多128清单一批元数据校验]
+  N --> O{文件签名与DB/WAL版本完全一致?}
+  O -- 是 --> P[短期复用已验证覆盖]
+  O -- 否 --> N
+  M --> Q[真实句区间覆盖]
+  P --> Q
+  Q --> R[累计墙时达2s后先返回本批已完成书; 余项递延]
+  H --> S[连接失败/超时; 显式刷新重试]
+  K --> T{统计忙或请求超时?}
+  T -- 是 --> U[有限重试后统计未确认; 不显示虚假0]
+  T -- 否 --> R
+```
+
+| 判断条件 | 现行处理与约束 |
+|---|---|
+| 局部读目录 / 已有写锁 | 原子替换的JSON和同一SQL读事务，不获取 crawler/reader 全局写锁，不写canonical cache。管理GET `/api/library/state?directory=1`；阅读HTML的boot，`/api/library/books?directory=1` 与 `/api/library/books/{work_id}?directory=1`。没有经过核验的身份统计明示待确认；不用旧revision。 |
+| 阅读正文 | `/api/library/books/{work_id}/edition` 仅读目标work的SQL一致快照；已保存远端分句合同仍严格校验，一般缓存缺失可仅计算、不写缓存；不重新推送/合成。浏览器核对meta与edition revision。正文先响应，最近打开时间经单后台writer合并记录；进度/书签读取为独立原子快照，写入/迁移继续持锁。 |
+| 远端窗口 | `GET /api/library/services/{id}/browse?directory=1` 只取已配置服务的一份book list和本机身份头；不调用全书 `local_books_brief`、不扫描音频、不请求所有远端corpus。未选书条目的 `downloadable_state=pending`、数量null，选书后由真实chapter matrix更新该书可下载提示。切换/关闭取消旧请求，书单请求18秒超时明确重试，旧服务完整接口兼容。远端available扫描每服务预检并读取一次catalog、每本书一次本地索引，避免全体public读锁与重复查列表，已完成书逐本发布。前台可见页面扫描中每5秒取状态；不从状态接口重复启动扫描。 |
+| 本地统计 | 单guard防止重复多书扫描；每批最多4本，约2秒后先返回已完成书，`deferred` 仅列尚未开始的book ID；UI不标失败或0，对其继续排队。缺失衍生摘要仅计算目标书；确需写入身份缓存且写锁忙时返回可重试失败。已确认统计不会再被不必要的摘要维护写锁拖住。每请求20秒超时（冷态实库大书接近10秒，保留有界余量），忙时最多8次重试，终态“朗读统计失败/待确认，请刷新”，已确认项正常展示；刷新可恢复，不无限转圈。已不存在的旧同步任务404结束状态轮询，不取消或重启其它任务。 |
+| SQL覆盖率 | `_corpus_audio_files` 中物理块只查实际目录；现代虚拟块按128份一批使用 `AssetPool.validate_manifests` 核验已存在owner/generation、资产采样几何及pack字节长度，仅SELECT元数据、不读取波形、不解码。历史无owner/generation特殊记录沿用原逐条校验。校验结果只供统计提示，不授权实际播放/删除。历史第二阶段在候选manifest全有效且文件mtime/ctime/size/inode+pool DB/WAL签名前后完全一致时进程内缓存64目录、60秒；该TTL策略已由§11.3持久、按依赖变化失效的索引替代。空WAL与不存在WAL均表示无新增提交，非空WAL纳入签名。 |
+
+**旧版实际根因与实测**（Mac 15书，2026-12-26）：原 `/remote-availability` 本身只读扫描快照约17ms；真正阻塞的是完整 `/browse`（55s客户端超时）与共享写锁上的多书扫描。原本地目录8.681s，阅读HTML/meta/edition/进度/书签在独立检查均15s超时。已确认同一Windows远端原始book list仅56ms。因此不是网络连不上。新进程真实接口实测：本机目录15本0.212s、Windows远端目录15本0.494s；真实《昆仑 全集》HTML0.214s、目标header0.173s、精确309章/6.96MB edition 1.238s，MD5/ID/revision相符；进度0.001s、书签0.019s、采集台dashboard 1.142s（0任务）。这些均HTTP200。
+
+**第二阶段实测与边界**：新进程本身已恢复阅读和目录，但本地音频统计guard仍被旧 `_corpus_audio_files→virtual_chunk→AssetPool.validate` 单块SQL验证耗住：实际6本共约9430虚拟块；进程采样主要在SQLite B-tree索引与页读取。真实《灵飞经》128份原逐条验证0.484s、128份批处理0.038s（同128全通过）。全书1462份，以相同实际目录及数据库只读元数据在单进程A/B：旧6.053s，新冷2.854s，热缓存0.006s；有效清单集合1462/1462完全一致。真实数据没有进行删除、迁移或音频重编码。第二阶段已在Mac运行并验证15本实际书籍全部统计就绪（没有重置真实语料）。
+
+**隔离验收**：18项reader/manage/header/progress/书签联合通过（第一阶段，28.996s）；真实Chromium在远端故意挂起且另外线程占用全局写锁时，继续阅读270章161.25ms、HTTP HTML/header/edition共20.09ms，两个管理目录共4.99ms。6本管理首屏86.26ms、服务目录/270章首屏79.89ms、统计请求故意卡住8.0s后进入错误终态并可刷新成功；统计余项递延测试通过。另130份隔离真pool引用：现代清单按128+2批查询，不调用单条校验/解码；热缓存复用，释放任一引用、改变manifest立即使该块覆盖失效且保留其它引用。没有启动真实TTS或同步任务。
+
+**实现定位**（当前行号快照 2026-12-26，函数名为准）：`reader_app/manage_catalog.py:66 directory`、`:86 reader_row`、`:97 book_header`、`:134 details`；`ebook_crawler/canonical.py:112 directory_headers`、`:126 reader_snapshot`；`reader_app/shelf.py:856 edition`；`reader_app/server.py:405 _virtual_coverage_names`、`:1233 _corpus_audio_files`、`:1663 _scan_remote_availability`、`:1767 boot`、`:2519 schedule_mark_opened`、`:4863 browse_service`；`reader_app/browse_catalog.py:57 local_directory`；`reader_app/web/manage.html:1574 loadManageDetails`、`:1676 loadRemoteStatus`、`:4825 browseListPhase`；`reader_app/ds2V2.html:3047 loadLibraryShelf`、`:3153 openShelfNovel`、`:8021 checkCanonicalEdition`。回归入口 `tests/test_manage_catalog.py`、`tests/test_manage_browse_loading.py`、`tests/test_reader_coverage_bulk.py`、`tests/test_reader_progress_read_only.py`。
+
+**第二阶段上线校验（真实Mac 2026-12-26）**：15本通过9次单队列请求，9次分批共38.509s（含每批主动让出0.65s），15本全部 `detail_state=ready`、0错误/陈旧/遗漏。冷态《遮天》9.236s、《听雪楼》9.778s超过历史8秒UI限时，故将单请求限时调整到20秒，不影响书目首屏；《灵飞经》5.598s。真实书目目录0.070s、Windows服务15本书单0.110s；《昆仑 全集》目标header0.071s、HTML0.032s、309章edition 1.070s，真实MD5/revision一致；Windows章节目录0.046s、矩阵0.062s（远端309章统计已确认，目录geometry一致）。该书本地旧朗读索引属于不同分句版本，矩阵明确未核验，禁止把旧语料误认成当前分句数据。
+
+20秒限时真实Chromium回归：故意不返回统计，20.04s后显示终态统计失败、总数保持未知而非0；手动重试模拟10.1s冷查询，10.18s正确就绪，未在历史8s限时错误中断。
+
+### 11.3 持久朗读统计索引（Mac源码已实现 / 隔离验证；待部署）
+
+冷统计不是合成：它是读本地索引、计算物理文件大小与时长、核验分句区间是否覆盖全书、检查虚拟清单所引用的SQL资产及owner的真实发布位置。旧管理详情与远端可下载差异扫描各自重复执行这些操作，进程内60秒TTL还会无条件重新读清单、逐资产SQL。历史实测大书单次9秒以上。新机制按实际变化重建，不按时间失效。
+
+```mermaid
+flowchart TD
+  A[书卡统计 / 远端可下载扫描] --> B[当前book_id revision splitter与章摘要]
+  B --> C[每音色一次轻量文件stat指纹]
+  C --> D{持久条目与身份/文件指纹一致?}
+  D -- 否 --> F[同一音色singleflight 合并并发miss]
+  D -- 是 --> E{受监控SQL owner或asset有真实变更?}
+  E -- 否 --> G[复用SQLite已验证音色区间/时长/局部矩阵]
+  E -- 是/日志不可信 --> F
+  F --> H[解析当前索引及实际传统块/虚拟块]
+  H --> I[虚拟块128批元数据及完整owner位置验证]
+  I --> J{分句身份/资产/文件前后均可信?}
+  J -- 否 --> K[明确未核验，不缓存不伪造全覆盖]
+  J -- 是 --> L[原子写入派生stat-index]
+  L --> G
+  G --> M[按音色区间合并书籍统计与本地语料差异]
+  M --> N[先返回已完成的书; 无额外TTS/GPU任务]
+```
+
+| 触发条件 | 处理和判定 |
+|---|---|
+| 首次/进程重启/同一书多音色 | `data/reader/reader-stat-index.sqlite3` 派生缓存按当前work、实际音色目录和版本键保存，不储存PCM、音频BLOB或电子书正文。每音色记录源revision、整书/章节MD5及文件meta签名、索引时长、真实有声块、已覆盖句区间、局部章/音色矩阵，最多4096个键。原子SQLite UPSERT。每书从这些既有音色摘要合并区间，不再重新解析清单。缓存不以TTL失效。 |
+| 正文/分句或文件变化 | 仅对应书/音色的signature改变；目录/文件改名、增加、删除、原地改写（含恢复mtime）、硬链接数量等用文件dev/inode/mode/nlink/size/mtime/ctime检测。没有可信的持久文件事件日志时不能只看上级目录mtime（原地改写不会更新它），因此保留一次轻量`scandir/stat`指纹，而非再读清单内容或音频。核验前后指纹变化不缓存，不声称完整覆盖。 |
+| SQL虚拟块 | 在本机现有pool内 idempotent 建立派生的 `reader_coverage_meta_v1`、`reader_coverage_watch_v1` 及触发器。只注册已经查过的owner和asset ID，最多500,000键；refs/asset/pack在SQLite提交中的实际增删改使相关已跟踪键版本更新，pack变化通过assets.pack索引传给引用该pack的asset。正常未跟踪新出版/下载不改变其他书的缓存；删除旧watch使日志instance轮换。不是无限增长的事件日志，也不自动删除他人可能依赖的watch。达上限不再登记新键，相关结果不作持久可信命中。 |
+| 缓存验证 | 打开只读pool检查DB路径/inode、journal instance、当前epoch和触发器定义；若版本推进，只查revision更新的键并和该音色的依赖集合求交。无相交仍复用并推进水位。owner完整position→asset必须与recipe一致（不再只查owner存在），所有资产长度、采样率、pack几何及字节长度实际验证，仍不读音频BLOB、不解码。外部SQLite正常DML同样经过触发器；删除/改写共享引用只使消费者失效。pool替换、日志缺失/触发器变化、版本回退、同一不可变asset或pack被异常覆盖均不复用旧证明。已跟踪不可变资产异常覆盖标为待核验，不靠同长度假定音质一致。统计不是逐音频内容校验；直接修改SQLite原始页/同尺寸BLOB损坏并非本文所承诺的音质完整性验证。 |
+| 并发、失败 | 同一work/voice及签名只允许一份在途校验，其他调用合并等待（最多16s），不持crawler/reader全局写锁。pool忙时写journal只等0.25s，若未能建立可信追踪，不持久复用虚拟结果；本次只读校验遇到pool版本变化或缺失owner/asset、旧分句、损坏索引，明确“朗读语料待核验”，不伪全覆盖、不缓存失败。如果旧音频仍在但旧版本身份不符，实际物理大小等仍可显示，不假装当前语料已准备完成。未下载章节是已确认的部分覆盖，可以持久保存，不等于核验失败。 |
+| 其它等价周期任务 | 管理详情与remote-availability复用同一局部矩阵和统计索引，不再分别读本地所有index/SQL。远端发布状态可能从另一设备变化，保持原低频网络快照，不能把未查远端时的旧结果当新状态。只读Update检查也使用轻量SQL目录、相同文件指纹持久旧语料inventory，校验共享目录归属后才可复用；明确用户点击Update时的preview/实际转换仍走完整实时位置、分句及音质验证，不用统计缓存授权删除。少量旧版按需播放/预览接口的进程内virtual-name缓存也取消时间TTL，按文件和pool快照变更失效。 |
+
+**验证数据（2026-12-26，真实实库仅只读）**：Mac 15本17,777个实际目录项的完整文件metadata指纹0.2659s；真实《灵飞经》1462份文件反复fingerprint 0.0060/0.0052s，签名一致，无正文或音频读取；真实pool首128条完整owner位置/几何128/128均通过。对512份隔离真实虚拟清单、同一temp SQLite pool，冷验证79.71ms、新Shelf持久热复用2.91ms（同时断言不再调用索引解析或pool校验）。4000条未跟踪ref事务插入测试中位8.01→10.95ms，新增2.94ms约0.74μs/条（仅SQLite元数据写入，不是完整下载端到端）。真实第一阶段历史9.236/9.778秒冷校验仍保留为基准；持久索引部署后应仅变化的音色重新承担冷校验。
+
+**回归**：`tests.test_reader_stats_persistent` 6/6，通过新Python进程冷启动持久命中且禁止重新读index/SQL验证、不同音色/书籍精准失效、真实共享引用外部SQL删除单位置、恢复、无关新发布不失效、原地文件改变并恢复mtime、不可变资产改写、触发器丢失，及并发singleflight和旧语料inventory复用。最终persistent+reader bridge+progress+原bulk+迁移gateway联合17/17，通过。真实Chromium旧目录、继续阅读、20秒超时重试等回归全部通过；另可选真实合成worker迁移测试因Mac未安装uvicorn不能运行，不计为通过。没有在生产pool建立任何journal表/触发器或stats文件（只读sqlite_master核实），没有重启生产服务；待部署后观察book cache hits/misses和实际首/次更新。
+
+**代码定位**（当前快照 2026-12-26）：`reader_app/stats_cache.py:43 folder_snapshot`、`:98 _cached`、`:120 _persist`、`:133 _virtual`、`:187 _singleflight`、`:220 _compute_variant`、`:285 inspect`、`:336 migration_inventory`；`reader_app/coverage_journal.py:19 _trigger`、`:73 watch`、`:123 current`、`:146 exact_refs`；`reader_app/server.py:1374 _book_public`、`:1643 _scan_remote_availability`；`reader_app/audio_migration.py:77 _catalogue`、`:92 _local_scan` 与原 `:234 preview_local`、`:259 start`；`tests/test_reader_stats_persistent.py`。

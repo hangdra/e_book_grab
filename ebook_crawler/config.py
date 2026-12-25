@@ -58,7 +58,7 @@ class Settings:
     connect_timeout: float = 10.0
     read_timeout: float = 30.0
     request_retries: int = 2
-    proxy_url: str | None = "http://127.0.0.1:1080"
+    proxy_url: str | None = "http://127.0.0.1:1080"  # 仅外部网页爬取使用
     translation_chunk_size: int = 2000
     translation_delay: float = 0.05
     user_agent: str = DEFAULT_USER_AGENT

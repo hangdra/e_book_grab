@@ -89,9 +89,7 @@ def _serve_child(args: argparse.Namespace, host: str, port: int) -> int:
 
 def _health_ok(host: str, port: int) -> bool:
     try:
-        import urllib.request  # noqa: PLC0415
-
-        with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=1.5) as resp:
+        with net.direct_urlopen(f"http://{host}:{port}/healthz", timeout=1.5) as resp:
             import json  # noqa: PLC0415
 
             return json.loads(resp.read().decode("utf-8")).get("status") == "ok"
@@ -105,11 +103,9 @@ def _pid_path():
 
 def _lan_reachable(host: str, port: int) -> bool:
     """从本机用局域网地址探一次；监听 127.0.0.1 的实例这里会是 False。"""
-    import urllib.request  # noqa: PLC0415
-
     for url in net.lan_urls(port, host):
         try:
-            with urllib.request.urlopen(url + "healthz", timeout=1.5) as resp:
+            with net.direct_urlopen(url + "healthz", timeout=1.5) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -149,7 +145,8 @@ def _serve_detached(args: argparse.Namespace, host: str, port: int) -> int:
     ]
     if getattr(args, "no_firewall", False):
         cmd.append("--no-firewall")
-    kwargs = {"cwd": str(paths.PROJECT_ROOT), "stdout": out, "stderr": err, "stdin": subprocess.DEVNULL}
+    kwargs = {"cwd": str(paths.PROJECT_ROOT), "stdout": out, "stderr": err, "stdin": subprocess.DEVNULL,
+              "env": net.direct_child_env()}
     proc = None
     try:
         if os.name == "nt":
@@ -231,7 +228,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cmd.append("--no-firewall")
     attempts = 0
     while True:
-        proc = subprocess.Popen(cmd)
+        proc = subprocess.Popen(cmd, env=net.direct_child_env())
         try:
             code = proc.wait()
         except KeyboardInterrupt:
@@ -389,7 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_models = sub.add_parser("models", help="模型下载")
     p_models.add_argument("action", choices=["download"])
     p_models.add_argument("--engine", default="qwen3tts", help="qwen3tts | qwen3tts-custom | all")
-    p_models.add_argument("--proxy", default=None, help="例如 http://127.0.0.1:1080")
+    p_models.add_argument("--proxy", default=None, help="已停用：模型下载仅直连，代理只允许网页爬取")
     p_models.add_argument("--workers", type=int, default=4)
     p_models.set_defaults(func=cmd_models)
 

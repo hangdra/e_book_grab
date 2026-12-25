@@ -2111,8 +2111,30 @@
   /* =========================================================
      6. HTTP 层
      ========================================================= */
+  // Keep the configured peer's visible identity separate from transport.
+  // Remote API/audio uses a saved-service-ID route on this book server.
+  // No untrusted URL/query parameter is sent to an open forwarding endpoint.
+  const readerServiceIds = new Map();
+  function normalizedServiceKey(value){
+    try { const u=new URL(value,location.href);return (u.origin+u.pathname).replace(/\/+$/,''); }
+    catch(e){return '';}
+  }
+  function configuredServiceId(base){
+    const key=normalizedServiceKey(base);
+    const cached=readerServiceIds.get(key);
+    if(cached)return cached;
+    const row=(LIB&&Array.isArray(LIB.services)?LIB.services:[]).find(s=>s&&s.id&&normalizedServiceKey(s.url)===key);
+    return row?String(row.id):'';
+  }
+  function serviceTransportBase(base){
+    const clean=normalizedServiceKey(base);
+    if(clean&&clean===pageOriginBase())return clean;
+    const id=configuredServiceId(base);
+    if(!LIB||!id)throw new Error('请从本机电子书库打开阅读器，并点击连接保存朗读服务地址；禁止浏览器直接访问未登记远端。');
+    return libraryApi('/services/' + encodeURIComponent(id) + '/direct');
+  }
   function apiUrl(path) {
-    return svc.base.replace(/\/+$/, '') + path;
+    return serviceTransportBase(svc.base) + path;
   }
 
   async function fetchWithTimeout(url, options, ms) {
@@ -2249,15 +2271,33 @@
   }
 
   /* 阅读器里换了服务：写回书库的服务地址列表，并设为默认 */
-  function persistServiceToLibrary(base) {
+  let serviceSaveTail=Promise.resolve();
+  function persistServiceToLibrary(base){
+    const next=serviceSaveTail.catch(()=>{}).then(()=>saveReaderService(base));
+    serviceSaveTail=next;
+    return next;
+  }
+  async function saveReaderService(base) {
     if (!LIB || !base) return;
-    try {
-      fetch(libraryApi('/services/touch'), {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ url: base, set_default: true })
-      }).catch(() => {});
-    } catch (e) {}
+    const key=normalizedServiceKey(base);
+    const known=configuredServiceId(base);
+    let actual=base;
+    // A LAN page may display the server's loopback service with the page
+    // host substituted. Use the stored ID's actual URL, not create a duplicate.
+    const alias=(Array.isArray(LIB.services)?LIB.services:[]).find(s=>s&&s.id===known&&s.rewritten_for_host);
+    if(alias){
+      const stored=await fetch(libraryApi('/services/'+encodeURIComponent(known)),{cache:'no-store'});
+      if(!stored.ok)throw new Error('无法读取已登记朗读服务');
+      actual=(await stored.json()).service?.url||base;
+    }
+    const res=await fetch(libraryApi('/services/touch'), {
+      method: 'POST',headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: actual, set_default: true })
+    });
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok||!data.service?.id||normalizedServiceKey(data.service.url)!==normalizedServiceKey(actual))
+      throw new Error(data.error||'朗读服务未保存，未连接远端。');
+    readerServiceIds.set(key,String(data.service.id));
   }
 
   function svcHostLabel(base) {
@@ -2323,8 +2363,8 @@
   function defaultSvcHelp() {
     if (svc.online) return '';
     const page = pageOriginBase();
-    return '局域网也能用：直接填另一台设备的 IP，例如 192.168.1.23:8111（不写端口默认 8111）。\n' +
-      '被连的服务要用 --host 0.0.0.0 启动，并允许来源 ' + (page || 'null') + ' 跨域；https 页面连不了 http 地址。';
+    return '填写朗读服务 IP/地址并点击连接，例如 192.168.1.23:8111（不写端口默认 8111）。\n' +
+      '从电子书库打开后，由本机后端直接连接已保存的朗读服务，不使用系统代理或浏览器跨域网络。';
   }
 
   let svcConnecting = false;
@@ -2332,8 +2372,8 @@
 
   async function svcReachable(base) {
     try {
-      await fetchWithTimeout(base.replace(/\/+$/, '') + '/healthz', { mode: 'no-cors', cache: 'no-store' }, 2500);
-      return true;
+      const res=await fetchWithTimeout(serviceTransportBase(base) + '/healthz', { cache: 'no-store' }, 2500);
+      return res.ok;
     } catch (e) {
       return false;
     }
@@ -2344,7 +2384,7 @@
     const base = svc.base;
     const host = svcHostLabel(base);
     const msg = (err && err.message) || '未知错误';
-    if (location.protocol === 'https:' && /^http:\/\//i.test(base)) {
+    if(!LIB&&location.protocol === 'https:' && /^http:\/\//i.test(base)) {
       return '连不上 ' + host + '：本页是 https，浏览器不允许访问 http 服务（混合内容）。\n' +
         '请改用 http 打开本页，或给朗读服务套一层 https。';
     }
@@ -2352,10 +2392,8 @@
       return '能连到 ' + host + '，但接口返回错误：' + msg + '\n' +
         '请确认这个地址确实是 novel-tts 朗读服务，且版本匹配。';
     }
-    if (await svcReachable(base)) {
-      return '服务 ' + host + ' 其实可达，但被浏览器的跨域(CORS)拦住了。\n' +
-        '需要它允许来源 ' + (pageOriginBase() || 'null') + '（novel-tts 已放行局域网 IP；其它服务或反代请补 Access-Control-Allow-Origin）。';
-    }
+    if(!LIB||(!configuredServiceId(base)&&normalizedServiceKey(base)!==pageOriginBase()))return msg+'\n请点击连接保存朗读服务，或从本机电子书库打开。';
+    if (await svcReachable(base))return '服务 ' + host + ' 可达，但接口未返回有效朗读状态；请检查版本。';
     return '连不上 ' + host + '：服务没启动、端口不对、防火墙拦截，或不在同一局域网。\n' +
       '若服务其实在跑：确认用 --host 0.0.0.0 启动（默认只监听 127.0.0.1），并放行对应端口。';
   }
@@ -3047,7 +3085,7 @@
   async function loadLibraryShelf() {
     if (!LIB) return [];
     try {
-      const res = await fetch(libraryApi('/books'), { cache: 'no-store' });
+      const res = await fetch(libraryApi('/books?directory=1'), { cache: 'no-store' });
       if (!res.ok) return [];
       const data = await res.json();
       if (!Array.isArray(data.books)) return [];
@@ -3155,7 +3193,7 @@
     if (String(id).indexOf('lib:') === 0) {
       const libId = String(id).slice(4);
       try {
-        const metaRes = await fetch(libraryApi('/books/' + encodeURIComponent(libId)), { cache: 'no-store' });
+        const metaRes = await fetch(libraryApi('/books/' + encodeURIComponent(libId) + '?directory=1'), { cache: 'no-store' });
         if (!metaRes.ok) throw new Error('书库记录不存在');
         const metaData = await metaRes.json();
         const book = metaData.book || metaData;
@@ -3261,7 +3299,7 @@
     updateGenUI();
   }
 
-  function setServiceUrl(url) {
+  async function setServiceUrl(url) {
     const typed = String(url == null ? '' : url).trim();
     let clean = normalizeServiceBase(typed);
     const page = pageOriginBase();
@@ -3280,8 +3318,12 @@
       svc.base = clean;
       resetServiceState();
       try { localStorage.setItem(SVC_URL_KEY, clean); } catch (e) {}
-      persistServiceToLibrary(clean);
       logGen('切换朗读服务 → ' + clean);
+    }
+    if(LIB&&(changed||(!configuredServiceId(clean)&&normalizedServiceKey(clean)!==pageOriginBase()))){
+      try{await persistServiceToLibrary(clean);}
+      catch(e){if(svc.base===clean){setSvcHelp(e.message,true);setSvcDot(false,'朗读服务尚未保存');}return false;}
+      if(svc.base!==clean)return false;
     }
     updateSvcSettings();
     setSvcHelp(defaultSvcHelp(), false);
@@ -3974,7 +4016,7 @@
     let ctx=tts.livePrefetch;
     if(ctx && ctx.key===key && !ctx.cancelled)return ctx;
     cancelLivePrefetch();
-    ctx={key,base:svc.base.replace(/\/+$/,''),sessionId:prefetchSessionId(),voiceId,
+    ctx={key,base:serviceTransportBase(svc.base),sessionId:prefetchSessionId(),voiceId,
       bookId:state.libraryId||state.bookId||'',chapter:state.current,revision:state.revision||'',
       speed:Number(svc.speed)||1,texts:state.sentences.map(s=>String(s.text||'').trim()),
       controller:new AbortController(),windows:[],entries:new Map(),cancelled:false,firstWaitMs:null};
@@ -7694,21 +7736,7 @@
      12b. 服务端语料下载：本地缺当前音色时，先下载已有的远程语料再朗读
      ========================================================= */
   function readerLibraryServiceId() {
-    if (!LIB) return '';
-    const services = Array.isArray(LIB.services) ? LIB.services : [];
-    const norm = value => {
-      try {
-        const u = new URL(String(value || ''));
-        return (u.protocol + '//' + u.host + u.pathname).replace(/\/+$/, '');
-      } catch (e) {
-        return String(value || '').replace(/\/+$/, '');
-      }
-    };
-    const want = norm(svc.base);
-    const hit = services.find(s => s && norm(s.url) === want);
-    if (hit && hit.id) return String(hit.id);
-    const def = services.find(s => s && s.is_default);
-    return def && def.id ? String(def.id) : '';
+    return configuredServiceId(svc.base);
   }
 
   async function activeLibrarySyncJob() {
@@ -8025,7 +8053,7 @@
     const libraryId=state.libraryId,rev=state.revision;
     editionRefreshPending=true;
     try{
-      const res=await fetch(libraryApi('/books/'+encodeURIComponent(libraryId)),{cache:'no-store'});
+      const res=await fetch(libraryApi('/books/'+encodeURIComponent(libraryId)+'?directory=1'),{cache:'no-store'});
       if(!res.ok)return;
       const data=await res.json(),book=data.book||data;
       if(state.libraryId!==libraryId || state.revision!==rev)return;

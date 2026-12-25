@@ -10,6 +10,7 @@ import requests
 
 from reader_app import bookid
 from synthesis.src.novel_tts.services import identity
+from synthesis.src.novel_tts.platform.net import direct_session
 from reader_app.server import ApiError as ReaderError, read_json_file
 from .errors import ApiError
 
@@ -39,8 +40,7 @@ def remote(base, operation, payload):
     if len(body) > LIMIT:
         raise ApiError("单本传输数据超过 96 MiB。", 413)
     try:
-        with requests.Session() as client:
-            client.trust_env = False
+        with direct_session() as client:
             with client.post(base + "/api/sync/" + operation, data=body,
                              headers={"Content-Type": "application/json", "Accept-Encoding": "identity"},
                              timeout=(5, 120 if operation in {"receive", "catalog", "export", "owns"} else 8),

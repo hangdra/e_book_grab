@@ -1410,7 +1410,7 @@
     }
     if (!res.ok) {
       const msg = (data && (data.error || data.message)) || (res.status + ' ' + res.statusText);
-      throw new Error(msg);
+      const error=new Error(msg);error.status=res.status;throw error;
     }
     return data;
   }
@@ -1583,16 +1583,26 @@
         const before=new Map(ids.map(id=>[id,S.data.books.find(b=>String(b.id)===id)?.revision||null]));let data=null,error='';
         for(let attempt=0;attempt<8;attempt++){
           if(controller.signal.aborted||generation!==detailGeneration)return;
-          try{data=await api('/api/library/manage-details?ids='+encodeURIComponent(ids.join(',')),{signal:controller.signal});
-            if(!data.busy)break;data=null;await detailWait(400);
-          }catch(e){if(controller.signal.aborted)return;error=e.message;break;}
+          const request=new AbortController(),cancel=()=>request.abort();
+          controller.signal.addEventListener('abort',cancel,{once:true});
+          // Real cold validation of ~3,000 virtual manifests can take ~10s.
+          // Directory and previously completed rows already render; reserve
+          // 20s for this one bounded statistics request, then show failure.
+          const timeout=setTimeout(cancel,20000);
+          try{data=await api('/api/library/manage-details?ids='+encodeURIComponent(ids.join(',')),{signal:request.signal});
+            if(!data?.busy)break;data=null;error='其他书籍正在核验，稍后刷新重试';await detailWait(500);
+          }catch(e){if(controller.signal.aborted)return;error=request.signal.aborted?'朗读统计超时，请刷新重试':e.message;break;}
+          finally{clearTimeout(timeout);controller.signal.removeEventListener('abort',cancel);}
         }
         if(controller.signal.aborted||generation!==detailGeneration)return;
         const byId=new Map((data?.books||[]).map(b=>[String(b.id),b]));
+        const deferred=new Set(byId.size?(data?.deferred||[]).map(String):[]);
         for(const id of ids){
+          if(deferred.has(id)&&!byId.has(id))continue;
           remaining.delete(id);const current=S.data.books.find(b=>String(b.id)===id),incoming=byId.get(id);
           if(!current)continue;
           if(incoming?.detail_state==='stale'||(current.revision&&incoming?.revision&&current.revision!==incoming.revision)){
+            current.audio_stat='error';current.audio_stat_error='正文版本已变化，请刷新重试';
             shouldReload=true;continue;
           }
           if(incoming?.detail_state==='ready'&&(!before.get(id)||incoming.revision===before.get(id))){
@@ -1609,7 +1619,7 @@
       }
     }finally{
       if(generation===detailGeneration){detailRunning=false;detailController=null;
-        if(!document.hidden){const force=!!S.remoteNeedsRefresh;S.remoteNeedsRefresh=false;loadRemoteStatus(force);void refreshLegacyMigrationList();if(shouldReload)setTimeout(()=>{if(generation===detailGeneration)load(true);},500);}
+        if(!document.hidden){const force=!!S.remoteNeedsRefresh;S.remoteNeedsRefresh=false;loadRemoteStatus(force);void refreshLegacyMigrationList();if(shouldReload)S.remoteNeedsRefresh=true;}
       }
     }
   }
@@ -1667,6 +1677,7 @@
   }
 
   async function loadRemoteStatus(force) {
+    if(document.hidden&&!force)return;
     if (S.remoteLoading) {
       if (force) S.remoteForce = true;
       return;
@@ -1681,8 +1692,8 @@
       const prior=S.remote?.books||{};
       S.remote = data || { scanning: false, books: {} };
       if(S.data){const current=S.remote.books||{};queueDetailCards(S.data.books.filter(b=>JSON.stringify(prior[b.id]||null)!==JSON.stringify(current[b.id]||null)).map(b=>b.id));}
-      if (S.remote.scanning) {
-        S.remoteTimer = setTimeout(() => loadRemoteStatus(false), 1500);
+      if (S.remote.scanning && !document.hidden) {
+        S.remoteTimer = setTimeout(() => loadRemoteStatus(false), 5000);
       }
     } catch (e) {
       // 远端扫描失败不影响本地书架展示
@@ -2078,6 +2089,7 @@
     try {
       const data = await api('/api/library/books/' + encodeURIComponent(bookId) +
         '/readaloud/sync/status?job_id=' + encodeURIComponent(entry.jobId));
+      if(S.jobs[bookId]!==entry)return;
       const job = data.job;
       if (!job) {
         stopJobWatch(bookId);
@@ -2101,6 +2113,8 @@
       setTimeout(() => renderCardJob(bookId, null), 6000);
       await loadActiveJobs();
     } catch (err) {
+      if(S.jobs[bookId]!==entry)return;
+      if(err.status===404){stopJobWatch(bookId);return;}
       entry.timer = setTimeout(() => pollWatchJob(bookId), 3000);
     }
   }
@@ -2137,13 +2151,13 @@
         confirmedOld(row)&&row.can_start===true?'<button class="btn small primary" data-act="legacy-update" title="将已验证的旧语料转换到共享池后移除旧文件">'+
         (note?.error?'重试 Update':'Update')+'</button>':'')+'</div>';
     let detail='';
-    if(starting)detail='正在提交转换任务…';
+    if(starting)detail='正在核对旧书目和分句，或提交转换任务…';
     else if(migrationRunning(job))detail='已处理 '+esc(job.processed??'—')+' / '+esc(job.total??'—')+
-      ' 块 · 已验证 '+esc(job.verified??'—')+' · 已移除 '+esc(job.removed_files??'—')+' 个文件'+(job.target_total!=null?' · 语料版本 '+esc(job.target_done??0)+'/'+esc(job.target_total):'');
+      ' 块 · 已验证 '+esc(job.verified??'—')+' · 已移除 '+esc(job.removed_files??'—')+' 个文件'+(job.target_total!=null?' · 语料版本 '+esc(job.target_done??0)+'/'+esc(job.target_total):'')+(job.matched_sentences!=null?' · 当前匹配 '+esc(job.matched_sentences)+' 句 · 仅旧版本 '+esc(job.unmatched_sentences??0)+' 句':'');
     else if(confirmedOld(row)&&row.can_start!==true){
       const reasons=(row.blockers||[]).slice(0,2).map(b=>b.reason).filter(Boolean);
       detail='旧语料暂不可转换'+(row.active_blocked?'：其他合成/迁移任务正在运行':reasons.length?'：'+reasons.join('；'):'：无可安全迁移的块');
-    }else if(confirmedOld(row))detail='可转换 '+eligible+' / '+old+' 块。转换且核验成功才移除对应旧音频。';
+    }else if(confirmedOld(row))detail='可转换 '+eligible+' / '+old+' 块。转换且核验成功才移除对应旧音频。'+(row.local_can_start?' 历史分句不改写，当前分句仅引用全文精确匹配且唯一的句子。':'');
     if(note?.text)detail+=(detail?' · ':'')+note.text;
     const total=Number(job?.total),processed=Number(job?.processed);
     const pct=Number.isFinite(total)&&total>0&&Number.isFinite(processed)?Math.max(0,Math.min(100,processed/total*100)):null;
@@ -2170,10 +2184,11 @@
     const verify=Number(job.verified),converted=Number(job.converted);
     const success=['done','completed'].includes(job.status) && !errors.length && Number.isFinite(verify)&&verify>0 &&
       Number.isFinite(converted)&&verify>=converted;
-    const msg=success?'已验证 '+verify+' 块，移除 '+(job.removed_files??'—')+' 个旧文件。':
+    const localSummary=job.matched_sentences!=null?' 当前分句匹配 '+job.matched_sentences+' 句；仅保留旧版本 '+(job.unmatched_sentences??0)+' 句。':'';
+    const msg=success?'已验证 '+verify+' 块，移除 '+(job.removed_files??'—')+' 个旧文件。'+localSummary:
       '任务'+(job.status==='stopped'?'已停止':'未完全成功')+'；未验证旧文件保留。'+
       (errors.length?' '+errors.slice(0,2).map(e=>typeof e==='string'?e:e.reason||e.error||e.message||'转换错误').join('；'):
-        job.error?' '+job.error:'');
+        job.error?' '+job.error:'')+localSummary;
     legacyMigration.notes.set(id,{text:msg,error:!success});
     // Hide cached eligibility until authoritative scan confirms leftovers.
     legacyMigration.rows.delete(id);
@@ -2236,10 +2251,19 @@
       !confirmedOld(row)||row.can_start!==true)return;
     const md5=book.book_md5||book.identity?.book_md5,contentId=book.tts_book_id||book.book_id;
     if(!md5||!contentId||!row.target_book_id||row.book_id!==contentId||row.book_md5!==md5){toast('书籍内容身份尚未核对，请刷新后重试。',true);return;}
-    if(!confirm('将《'+book.name+'》的旧语料转换为新的分句 SQLite 共享池？\n\n'+
-      '将处理这本书已核验可迁移的全部旧语料版本；仅在新语料已写入并验证成功后移除对应旧音频及关联文件。未核验或转换失败的原件保留。电子书正文不变。确认开始？'))return;
     legacyMigration.starting.add(id);legacyMigration.notes.delete(id);updateLegacyMigrationCards();
     try{
+      let estimate='';
+      if(row.local_can_start && row.target_book_id===row.local_target){
+        const q=new URLSearchParams({preview:'1',book_id:row.book_id,book_md5:row.book_md5});
+        const p=await api(migrationPath(id)+'?'+q.toString());
+        if(!Number(p.validated_chunks))throw new Error('没有通过旧分句几何核验的块，原件保留。');
+        estimate='预检 '+p.validated_chunks+' 块'+(p.blocked_chunks?'，另有 '+p.blocked_chunks+' 块不可转换':'')+
+          '；当前分句全文精确匹配 '+p.matched_sentences+' 句，'+p.unmatched_sentences+' 句仅保留旧版本。\n'+
+          '源音频约 '+p.source_audio_hours+' 小时，预计CPU转换约 '+p.estimated_min+'–'+p.estimated_max+' 分钟（粗估，实际视文件与机器负荷）。\n\n';
+      }
+      if(!confirm('将《'+book.name+'》的旧语料转换为新的分句 SQLite 共享池？\n\n'+estimate+
+        '将处理这本书已核验可迁移的全部旧语料版本；仅在新语料已写入并验证成功后移除对应旧音频及关联文件。未核验或转换失败的原件保留。电子书正文不变。旧分句独立保留，只有准确匹配当前分句的句子才进入当前版本。转换期间建议暂停本书播放。确认开始？'))return;
       const data=await jsonApi(migrationPath(id),'POST',{book_md5:row.book_md5,book_id:row.target_book_id,current_book_id:row.book_id,remove_originals:true});
       const job=migrationJob(data);
       if(!job?.id)throw new Error('服务端没有确认任务编号，请先刷新状态再重试');
@@ -2295,7 +2319,7 @@
     const progressText = progress
       ? '读到第 ' + (Number(progress.chapter) + 1) + ' 章' + (progress.frac ? ' · 本章 ' + Math.round(progress.frac * 100) + '%' : '')
       : '';
-    const audioBadge = !audioReady?'<span class="badge '+(audioStat==='error'?'danger':'accent')+'" title="'+esc(b.audio_stat_error||'正在后台核验朗读数据')+'">'+(audioStat==='error'?'朗读统计失败':audioPrevious?'朗读数据更新中':'朗读统计中')+'</span>':b.audio_has_data ? '<span class="badge ok">朗读数据就绪</span>'
+    const audioBadge = !audioReady?'<span class="badge '+(audioStat==='error'?'danger':'accent')+'" title="'+esc(b.audio_stat_error||'正在后台核验朗读数据')+'">'+(audioStat==='error'?'朗读统计失败':audioPrevious?'核对语料变化':'朗读统计中')+'</span>':b.audio_has_data ? (b.audio_coverage_known===false?'<span class="badge accent" title="'+esc(b.audio_coverage_error||'正文分句或共享语料待核验')+'">朗读语料待核验</span>':'<span class="badge ok" title="'+esc(b.audio_cache_misses===0&&b.audio_cache_hits>0?'复用已验证统计（目录与语料引用未变化）':'当前语料核验通过')+'">朗读数据就绪</span>')
       : b.audio_exists ? '<span class="badge accent">目录待生成</span>'
       : '<span class="badge">未建朗读目录</span>';
     const badge = missing ? '<span class="badge danger">电子书缺失</span>' : audioBadge;
@@ -2311,7 +2335,7 @@
       ? (b.book_size != null ? fmtBytes(b.book_size) : '') + (b.book_modified ? ' · ' + fmtDate(b.book_modified) : '')
       : '文件不存在';
     const bookChars = Number(b.identity && b.identity.chars) || 0;
-    const bookCharsHtml = b.identity_pending?'<div class="sub">正文统计中…</div>':bookChars > 0
+    const bookCharsHtml = b.identity_pending?'<div class="sub">'+(audioStat==='error'?'正文统计待确认':'正文统计中…')+'</div>':bookChars > 0
       ? '<div class="book-chars"><span class="chars-label">全书</span>' +
         '<span class="chars-num">' + esc(bookChars.toLocaleString('zh-CN')) + '</span>' +
         '<span class="chars-unit">字</span></div>'
@@ -4769,6 +4793,7 @@
       return;
     }
     if(S.browse?.detailController)S.browse.detailController.abort();
+    if(S.browse?.listController)S.browse.listController.abort();
     S.browse = {
       service: service,
       books: [],
@@ -4810,6 +4835,37 @@
     loadBrowseBooks();
   }
 
+  async function browseListPhase(b){
+    b.listController?.abort();
+    const controller=new AbortController();b.listController=controller;
+    const timer=setTimeout(()=>controller.abort(),18000);
+    try {
+      const data=await api('/api/library/services/'+encodeURIComponent(b.service.id)+'/browse?directory=1',{signal:controller.signal});
+      if(!data||!Array.isArray(data.books))throw new Error('服务未返回有效书单');
+      return data;
+    }catch(err){
+      if(controller.signal.aborted)throw new Error('读取服务端书单超时或已取消，请刷新重试');
+      throw err;
+    }finally{clearTimeout(timer);if(b.listController===controller)b.listController=null;}
+  }
+
+  function mergeBrowseDirectory(b,data){
+    const prior=new Map(b.books.map(row=>[row.book_id,row]));
+    b.books=(data.books||[]).map(row=>{
+      const old=prior.get(row.book_id);
+      // Preserve an independently refreshed selected book's verified hint,
+      // but never reuse it if the current remote/local content ID changed.
+      if(row.downloadable_state==='pending'&&old?.downloadable_state==='ready'&&
+          old.md5===row.md5&&old.local_book_id===row.local_book_id&&
+          old.local_candidates?.find(c=>c.id===old.local_book_id)?.revision===
+          row.local_candidates?.find(c=>c.id===row.local_book_id)?.revision){
+        for(const key of Object.keys(old))if(key.startsWith('downloadable_'))row[key]=old[key];
+      }
+      return row;
+    });
+    b.localBooks=data.local_books||[];
+  }
+
   async function loadBrowseBooks(preserveSelection) {
     const b = S.browse;
     if (!b) return;
@@ -4823,10 +4879,9 @@
     $('#browseNote').textContent = '正在读取服务端书单…';
     $('#browseBooks').innerHTML = '<div class="sync-empty">读取中…</div>';
     try {
-      const data = await api('/api/library/services/' + encodeURIComponent(b.service.id) + '/browse');
+      const data = await browseListPhase(b);
       if(S.browse!==b||token!==b.requestToken||!$('#browseDialog').open)return;
-      b.books = data.books || [];
-      b.localBooks = data.local_books || [];
+      mergeBrowseDirectory(b,data);
       b.loading = false;
       if (data.error) {
         $('#browseNote').className = 'sync-note warn';
@@ -4835,7 +4890,7 @@
         return;
       }
       $('#browseNote').textContent = '服务端共 ' + b.books.length + ' 本书。选择一本查看 AI 音色与章节，' +
-        '本地书库有内容 md5 匹配的书时可以直接下载；本地没有的书可一键下载电子书和全部朗读数据。';
+        '书单先读取正文目录；选择书籍后独立核验可下载语料，不等待全部书籍统计。本地没有的书可一键下载电子书和全部朗读数据。';
       renderBrowseBooks();
       if (b.books.length) {
         const current = b.books.find(row => row.book_id === b.bookId);
@@ -4867,10 +4922,10 @@
     await loadBrowseDetail(true);
     if(!valid())return;
     try{
-      const data=await api('/api/library/services/'+encodeURIComponent(b.service.id)+'/browse');
+      const data=await browseListPhase(b);
       if(!valid())return;
       if(data.error)throw new Error(data.error);
-      b.books=data.books||[];b.localBooks=data.local_books||[];renderBrowseBooks();
+      mergeBrowseDirectory(b,data);renderBrowseBooks();
       $('#browseNote').className='sync-note';$('#browseNote').textContent='服务端共 '+b.books.length+' 本书。已更新当前书籍和书单。';
       if(!b.books.some(row=>row.book_id===selected)){
         if(b.books.length)await selectBrowseBook(b.books[0].book_id,false);
@@ -4917,7 +4972,7 @@
         : relatedSource?'<span>本地有同源旧分句</span>':candidates.some(row => row.match_reason === 'work_id')
           ? '<span>本地有其他版本</span>' : '<span>本地没有</span>';
       const dlChapters = Number(book.downloadable_chapters) || 0;
-      let hint = '';
+      let hint = book.downloadable_state==='pending'?'<span class="browse-book-hint">可下载数据待核验 · 选书查看</span>':'';
       if (dlChapters > 0) {
         const cells = Number(book.downloadable_cells) || 0;
         const voices = (book.downloadable_voices || []).length;
@@ -4985,6 +5040,30 @@
     if(!res.ok){const err=new Error(data.error||data.message||String(res.status));err.status=res.status;throw err;}
     return data;
   }
+  function updateSelectedBrowseSummary(b,data){
+    const book=b.books.find(row=>row.book_id===b.bookId);
+    if(!book||data.stats_known!==true||book.md5!==data.remote_book?.md5)return;
+    const local=data.local;
+    if(local&&(!local.mapping_known||!local.local_stats_known||local.error))return;
+    const chapters=new Set(),voices=new Set();let cells=0,chunks=0,bytes=0,duration=0;
+    for(const row of data.chapters||[]){
+      // Same-source chapters never align merely by ordinal. For a local
+      // candidate only confirmed chapter-MD5 matches are counted.
+      if(local&&row.local_index==null)continue;
+      if(row.stats_known!==true||(local&&row.local_stats_known!==true))return;
+      for(const cell of row.voices||[]){
+        const done=Number(cell.chunks_done)||0;if(done<=0)continue;
+        const localDone=Math.max(0,...(row.local_voices||[]).filter(v=>v.voice_id&&v.voice_id===cell.voice_id).map(v=>Number(v.chunks)||0));
+        const missing=Math.max(0,done-localDone);if(!missing)continue;
+        chapters.add(row.index);if(cell.voice_id)voices.add(cell.voice_id);
+        cells++;chunks+=missing;bytes+=Math.round((Number(cell.bytes)||0)*missing/done);duration+=Math.round((Number(cell.duration_ms)||0)*missing/done);
+      }
+    }
+    Object.assign(book,{downloadable_state:'ready',downloadable_chapters:chapters.size,downloadable_cells:cells,
+      downloadable_chunks:chunks,downloadable_duration_ms:duration,downloadable_bytes:bytes,downloadable_voices:[...voices]});
+    const box=$('#browseBooks'),scroll=box.scrollTop;renderBrowseBooks();box.scrollTop=scroll;
+  }
+
   function acceptBrowseDetail(b,data,preserveChapters,preserveVoices){
     b.detail=data;b.localBooks=data.local_books||b.localBooks;
     b.localBookId=data.local?.book_id?String(data.local.book_id):'';
@@ -5034,7 +5113,7 @@
       if(final.geometry_token!==data.geometry_token)throw new Error('书籍版本已变化，请刷新目录');
       acceptBrowseDetail(b,final,b.chaptersTouched,b.voicesTouched);
       b.statsLoading=false;b.statsError=final.stats_known===false?'有音色统计未确认，请刷新重试':'';
-      renderBrowseDetail(true);
+      renderBrowseDetail(true);updateSelectedBrowseSummary(b,final);
     }catch(err){
       if(!valid())return;b.loading=false;b.statsLoading=false;b.statsPatching=false;b.statsError=err.message;
       if(!b.detail){$('#browseBookInfo').innerHTML='';$('#browseChapters').innerHTML='<div class="sync-empty">目录读取失败</div>';}
@@ -5465,7 +5544,12 @@
           }
           if (entry.remoteBookId) refreshBooks = true;
         }
-      } catch (e) {}
+      } catch (e) {
+        if(e.status===404){
+          entry.job=Object.assign({},entry.job,{status:'error',message:'任务已不存在（服务可能重启过）'});
+          entry.finishedAt=Date.now();entry.notified=true;
+        }
+      }
     }
     const now = Date.now();
     Object.keys(S.browseTasks.jobs).forEach(id => {
@@ -5703,7 +5787,7 @@
 
   function closeBrowseDialog() {
     // Only cancel the read-only detail request, never a download/synthesis job.
-    if(S.browse){S.browse.detailController?.abort();S.browse.requestToken++;S.browse.refreshSerial=(S.browse.refreshSerial||0)+1;S.browse.loading=false;S.browse.statsLoading=false;S.browse.statsPatching=false;}
+    if(S.browse){S.browse.detailController?.abort();S.browse.listController?.abort();S.browse.requestToken++;S.browse.refreshSerial=(S.browse.refreshSerial||0)+1;S.browse.loading=false;S.browse.statsLoading=false;S.browse.statsPatching=false;}
     return true;
   }
 

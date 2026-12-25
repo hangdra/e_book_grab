@@ -62,7 +62,10 @@ class ReaderRequest(Handler):
             if migration:
                 key,stop=migration.groups()
                 key=self.library._resolve_reader_id(key)
-                if method=="GET" and not stop:return self._send_json(gateway.detail(key))
+                if method=="GET" and not stop:
+                    if str(query.get("preview") or "")=="1":
+                        return self._send_json(gateway.preview_local(key,query.get("book_id"),query.get("book_md5")))
+                    return self._send_json(gateway.detail(key))
                 if method=="POST" and not stop:return self._send_json(gateway.start(key,self._read_json()))
                 if method=="DELETE" or (method=="POST" and stop):
                     body=self._read_json() if method=="POST" else {}
@@ -75,8 +78,11 @@ class ReaderRequest(Handler):
                 return self._send_json(self.library.link_version(key,self._read_json().get("parent")))
             if method == "GET" and action == "edition":
                 result = self.library.edition(key)
-                self.library.mark_opened(key)
-                return self._send_json(result)
+                # Recency bookkeeping is not a prerequisite to returning the
+                # already verified edition; send first, then persist recency.
+                self._send_json(result)
+                self.library.schedule_mark_opened(key)
+                return
             if method == "POST" and action == "sentence-audio":
                 return self._send_json(sentence_audio(self.library, self.server.narration, key, self._read_json()))
             if method == "POST" and action == "heading":
