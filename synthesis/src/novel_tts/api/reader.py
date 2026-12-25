@@ -754,6 +754,20 @@ def link_version(book_id: str, parent: str) -> dict:
         raise _bad_request(exc) from exc
 
 
+@router.get("/books/{book_id}/split-contract")
+def book_split_contract(book_id: str):
+    """Exact pinned canonical source and sentence geometry; read-only, no synthesis."""
+    try:
+        from ..services import identity
+        book_id=library.validate_id(book_id);meta=library._read_book(book_id)
+        if not meta or meta.get("retired") or not meta.get("canonical_ref") or not meta.get("canonical_content_sha256") or meta.get("id_version")!=2:
+            raise HTTPException(404,"该登记没有可验证的规范分句合同")
+        library._validate_canonical_snapshot_header(meta)
+        chapters=[dict(index=int(k),title=c.get("title",""),sentences=c["sentences"],md5=identity.chapter_md5(c["sentences"])) for k,c in sorted(meta["chapters"].items(),key=lambda item:int(item[0]))]
+        return dict(version=1,id_version=2,book_id=meta["id"],book_md5=meta["md5"],book_id_contract=meta["book_id_contract"],source_sha256=meta["canonical_content_sha256"],revision=meta["canonical_revision"],work_id=meta["canonical_ref"],chapters=chapters)
+    except (ValueError,KeyError) as exc:raise HTTPException(409,str(exc)) from exc
+
+
 @router.get("/books/{book_id}/chapters")
 def book_chapter_catalog(book_id: str) -> dict:
     """Return only the registered, pinned text directory; no corpus audit."""
@@ -851,11 +865,12 @@ def delete_book_voice(book_id: str, variant: str) -> dict:
 
 
 @router.get("/books/{book_id}/corpus")
-def book_corpus(book_id: str, directory_only: bool=False, summary_only: bool=False) -> dict:
+def book_corpus(book_id: str, directory_only: bool=False, summary_only: bool=False, published_only: bool=False) -> dict:
     """后台「语料管理」：一本书的章节列表、AI 音色版本与逐章语料分布。"""
     try:
-        if directory_only and summary_only:raise ValueError("目录与汇总模式不能同时启用")
+        if sum((directory_only,summary_only,published_only))>1:raise ValueError("目录、汇总和已发布语料模式不能同时启用")
         if summary_only:return library.corpus_book_summary(book_id)
+        if published_only:return library.corpus_detail(book_id,published_only=True)
         return library.corpus_detail(book_id,directory_only=directory_only)
     except ValueError as exc:
         raise _bad_request(exc) from exc
@@ -1341,6 +1356,20 @@ def chapter_detail(
     try:
         return library.chapter_detail(book_id, chapter, voice)
     except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.get("/books/{book_id}/chapters/{chapter}/pool-transfer")
+def chapter_pool_transfer(book_id: str, chapter: int, voice: str, chunks: str, md5: str) -> Response:
+    """Original compressed sentence packs, exact current chapter/variant, no codec."""
+    from ..services import corpus_transfer
+    try:
+        indices=[int(c) for c in chunks.split(",")]
+        package=corpus_transfer.export(library,book_id,chapter,voice,indices,md5)
+        return Response(package,media_type="application/zip",headers=_NO_STORE)
+    except (ValueError,TypeError) as exc:
         raise _bad_request(exc) from exc
     except FileNotFoundError as exc:
         raise _not_found(exc) from exc

@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 import uuid
 from .book_text import render_book_text
 from .database import now_utc, now_utc_precise
 from .errors import ApiError
-from reader_app import bookid
+from reader_app import bookid,split_contract
 from synthesis.src.novel_tts.services import identity
 
 ALGORITHM = "book-id-v2:"+identity.splitter_signature()
@@ -30,25 +31,35 @@ def _complete(book):
     return bool(book["total_chapters"] and book["total_chapters"] == book["crawled_chapters"])
 
 
-def _snapshot(service, key, conn, *, body=True):
+def _snapshot(service, key, conn, *, body=True, allow_uncached=True):
     row = conn.execute("SELECT * FROM books WHERE id=?", (key,)).fetchone()
     if row is None:
         raise ApiError("书籍不存在",404)
     book = dict(row)
     ready = _complete(book)
-    cached = conn.execute("SELECT * FROM canonical_identity WHERE work_id=? AND algorithm=?", (key,ALGORITHM)).fetchone()
-    parsed = text = identity_summary = None
+    override_row=conn.execute("SELECT "+("proof" if body else "contract,remote_revision")+" FROM canonical_split_overrides WHERE work_id=?",(key,)).fetchone()
+    proof=(json.loads(override_row["proof"]) if body else dict(contract=json.loads(override_row["contract"]),remote_revision=override_row["remote_revision"])) if override_row else None
+    contract=proof["contract"] if proof else identity.book_id_contract()
+    algorithm="book-id-v2:"+split_contract.signature(contract)
+    cached = conn.execute("SELECT * FROM canonical_identity WHERE work_id=? AND algorithm=?", (key,algorithm)).fetchone()
+    parsed = text = identity_summary = registered = None
     file_md5 = text_md5 = size = None
-    if body or (ready and cached is None):
+    if proof and cached is None and (body or allow_uncached):raise ApiError("持久化分句身份索引缺失",409)
+    if body or (ready and cached is None and allow_uncached):
         rows = service.db.get_all_chapters(key, connection=conn)
         text = render_book_text(book, rows)
         payload=text.encode("utf-8")
         file_md5=hashlib.md5(payload).hexdigest()
         text_md5=bookid.text_md5(text)
         size=len(payload)
-        revision=hashlib.sha256((ALGORITHM+"\0"+text).encode("utf-8")).hexdigest()
+        revision=hashlib.sha256((algorithm+"\0"+text).encode("utf-8")).hexdigest()
         revision=hashlib.sha256((revision+"\0"+book["title"]).encode("utf-8")).hexdigest()
-        if body:
+        if proof:
+            try:parsed,registered=split_contract.restore(text,proof)
+            except ValueError as exc:raise ApiError(str(exc),409) from exc
+            identity_summary=proof["summary"];digest=identity_summary["book_md5"]
+            if cached is None or cached["revision"]!=revision or cached["book_md5"]!=digest:raise ApiError("已保存远端分句与当前权威版本不匹配",409)
+        elif body:
             full=bookid.parse_book_identity(text,file_md5)
             identity_summary=full["summary"]
             digest=identity_summary["book_md5"]
@@ -57,7 +68,7 @@ def _snapshot(service, key, conn, *, body=True):
             parsed=bookid.parse_book(text)
             digest=bookid.book_md5_for("",parsed["chapters"])
         if ready and cached is None:
-            conn.execute("INSERT OR REPLACE INTO canonical_identity VALUES(?,?,?,?,?,?,?)",(key,digest,revision,file_md5,text_md5,size,ALGORITHM))
+            conn.execute("INSERT OR REPLACE INTO canonical_identity VALUES(?,?,?,?,?,?,?)",(key,digest,revision,file_md5,text_md5,size,algorithm))
     elif cached is not None:
         digest,revision = cached["book_md5"],cached["revision"]
         file_md5,text_md5,size=cached["file_md5"],cached["text_md5"],cached["size"]
@@ -68,16 +79,18 @@ def _snapshot(service, key, conn, *, body=True):
         digest=None
         if not body:
             revision=None
-    content_id = bookid.book_id_from_md5(digest) if digest else None
+    content_id = identity.book_id_from_md5(digest,**contract) if digest else None
     out = dict(id=key,work_id=key,canonical_row_id=key,book_id=content_id,tts_book_id=content_id,
-               book_md5=digest,id_version=2,splitter_signature=identity.splitter_signature(),revision=revision,revision_ns=int(revision[:13],16) if revision else 0,
+               book_md5=digest,id_version=2,splitter_signature=split_contract.signature(contract),book_id_contract=contract,revision=revision,revision_ns=int(revision[:13],16) if revision else 0,
                file_md5=file_md5,text_md5=text_md5,size=size,title=book["title"],name=book["title"],
                author=book["author"] or "",status=book["status"],ready=ready,complete=ready,
-               source_url=book["source_url"],total_chapters=book["total_chapters"],
+               source_url=book["source_url"],created_at=book.get("created_at"),updated_at=book.get("updated_at"),total_chapters=book["total_chapters"],
                crawled_chapters=book["crawled_chapters"])
     out["sources"] = [r[0] for r in conn.execute("SELECT DISTINCT source FROM canonical_aliases WHERE work_id=? ORDER BY source",(key,))]
+    if proof:out.update(remote_split=True,remote_split_revision=proof["remote_revision"])
     if body:
         out.update(text=text,chapters=parsed["chapters"],volumes=parsed["volumes"],parsed=parsed,identity=identity_summary)
+        if proof:out["registered_chapters"]=registered;out["split_offsets"]=proof["offsets"]
     return out
 
 
@@ -89,11 +102,46 @@ def summary(service, key):
         book=conn.execute("SELECT total_chapters,crawled_chapters FROM books WHERE id=?",(key,)).fetchone()
         if book is None:
             raise ApiError("书籍不存在",404)
-        if not _complete(book) or conn.execute("SELECT 1 FROM canonical_identity WHERE work_id=? AND algorithm=?",(key,ALGORITHM)).fetchone():
+        if not _complete(book) or conn.execute("SELECT 1 FROM canonical_identity WHERE work_id=? AND (algorithm=? OR EXISTS(SELECT 1 FROM canonical_split_overrides WHERE work_id=?))",(key,ALGORITHM,key)).fetchone():
             return _snapshot(service,key,conn,body=False)
     with service.db._connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         return _snapshot(service,key,conn,body=False)
+
+
+def directory_headers(service, keys=None):
+    """Current SQL directory from a single read transaction; never render bodies.
+
+    A missing/invalidated identity is unknown, not a stale previous hash. The
+    caller may subsequently resolve that one book's current snapshot.
+    """
+    with service.db._connection() as conn:
+        conn.execute("BEGIN")
+        rows=conn.execute("SELECT id FROM books ORDER BY id").fetchall()
+        chosen=set(keys) if keys is not None else None
+        return [_snapshot(service,row["id"],conn,body=False,allow_uncached=False)
+                for row in rows if chosen is None or row["id"] in chosen]
+
+
+def install_split_contract(service,work,remote,expected_revision):
+    """Atomically install positions only, never a second source body or a new work."""
+    with service._state_lock,service.db._connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current=_snapshot(service,work,conn)
+        if not current.get("complete") or current.get("revision")!=expected_revision:raise ApiError("本地正文或分句版本已更新，请重试",409)
+        try:proof=split_contract.validate(current["text"].encode("utf8"),remote)
+        except (ValueError,TypeError,KeyError,UnicodeError) as exc:raise ApiError(str(exc),409) from exc
+        old_contract=current["book_id_contract"];new_contract=proof["contract"]
+        if new_contract["splitter_version"]<old_contract["splitter_version"]:raise ApiError("禁止降级为旧分句规则",409)
+        if proof["book_id"]==current["book_id"]:return dict(current,split_changed=False)
+        if new_contract==old_contract:raise ApiError("同一分句合同产生不同内容ID，禁止覆盖",409)
+        algorithm="book-id-v2:"+split_contract.signature(new_contract);text=current["text"]
+        revision=hashlib.sha256((algorithm+"\0"+text).encode("utf8")).hexdigest();revision=hashlib.sha256((revision+"\0"+current["title"]).encode("utf8")).hexdigest()
+        # UPDATE, not REPLACE/DELETE: this is a geometry upgrade of the same
+        # source, not a body edit or an implicit remote synthesis request.
+        conn.execute("UPDATE canonical_identity SET book_md5=?,revision=?,algorithm=? WHERE work_id=?",(proof["summary"]["book_md5"],revision,algorithm,work))
+        conn.execute("INSERT INTO canonical_split_overrides(work_id,proof,contract,remote_revision) VALUES (?,?,?,?) ON CONFLICT(work_id) DO UPDATE SET proof=excluded.proof,contract=excluded.contract,remote_revision=excluded.remote_revision",(work,json.dumps(proof,ensure_ascii=False,separators=(",",":")),split_contract.signature(new_contract),proof["remote_revision"]))
+        return dict(_snapshot(service,work,conn),split_changed=True,previous_book_id=current["book_id"],previous_book_md5=current["book_md5"])
 
 
 def list_books(service):
@@ -188,12 +236,20 @@ def import_book(service, text, title, *, source="reader", alias=None, author="")
                 old=conn.execute("SELECT work_id FROM canonical_aliases WHERE alias=?",(alias,)).fetchone()
             if old:
                 old_snapshot=snapshot(service,old["work_id"])
-                if (old_snapshot["book_md5"]!=digest
+                if ((old_snapshot["book_md5"]!=digest and not (old_snapshot.get("remote_split") and old_snapshot["text"]==text))
                     or [c["title"] for c in old_snapshot["chapters"]] != [c["title"] for c in parsed["chapters"]]
                     or [v["title"] for v in old_snapshot["volumes"]] != [v["title"] for v in parsed["volumes"]]):
                     raise ApiError("该书籍已有不同本地修订，请检查冲突后再同步",409)
                 return dict(old_snapshot,reused=True)
         key=_find(service,digest)
+        if not key:
+            with service.db._connection() as conn:
+                candidates=conn.execute("SELECT i.work_id FROM canonical_identity i JOIN canonical_split_overrides s USING(work_id) WHERE i.file_md5=? ORDER BY i.work_id",(hashlib.md5(text.encode("utf8")).hexdigest(),)).fetchall()
+            for candidate in candidates:
+                saved=snapshot(service,candidate["work_id"])
+                if saved["text"]==text:
+                    _annotate(service,candidate["work_id"],alias,source)
+                    return dict(saved,reused=True)
         if key:
             saved=snapshot(service,key)
             if source in {"sync","migration","legacy"}:

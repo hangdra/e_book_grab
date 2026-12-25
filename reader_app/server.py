@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -55,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, build_opener, ProxyHandler
 
 from . import bookid
 
@@ -322,16 +323,32 @@ def read_json_file(path: Path, default):
         return copy.deepcopy(default)
 
 
-def _pool_backend():
-    # Optional dependency: standalone Reader keeps handling ordinary audio.
+def _reader_pool_roots():
     try:
-        from novel_tts.services.asset_pool import AssetPool, materialize_manifest
         from novel_tts.platform import paths
     except ImportError:
-        from synthesis.src.novel_tts.services.asset_pool import AssetPool, materialize_manifest
         from synthesis.src.novel_tts.platform import paths
-    root = paths.readaloud_dir() / "asset-pool"
-    if not AssetPool.exists(root):
+    default=paths.readaloud_dir()/"asset-pool"
+    if os.environ.get("NOVEL_TTS_DATA_DIR"):return (default,)
+    configured=Path(os.environ.get("EBOOK_TTS_DATA_DIR") or
+        (Path(os.environ.get("EBOOK_DATA_DIR") or ROOT.parent/"data")/"synthesis")).expanduser().resolve()
+    standard=configured/"readaloud"/"asset-pool"
+    return tuple(dict.fromkeys((standard,default)))
+
+
+def _pool_backend(create=False, expected_root=None):
+    # Reader-only Mac and the optional worker use the same configured pool.
+    try:
+        from novel_tts.services.asset_pool import AssetPool, materialize_manifest
+    except ImportError:
+        from synthesis.src.novel_tts.services.asset_pool import AssetPool, materialize_manifest
+    roots=_reader_pool_roots()
+    if expected_root is not None and roots[0].resolve()!=Path(expected_root).resolve():
+        raise ApiError(409,"阅读库与本机共享语料配置目录不一致，拒绝写入其他书库",{"fatal_pool_transfer":True})
+    if create and len(roots)>1 and not AssetPool.exists(roots[0]) and AssetPool.exists(roots[1]):
+        raise ApiError(409,"检测到旧共享池位置，请先迁移到当前服务配置的数据目录",{"fatal_pool_transfer":True})
+    root=roots[0] if create else next((candidate for candidate in roots if AssetPool.exists(candidate)),roots[0])
+    if not create and not AssetPool.exists(root):
         raise FileNotFoundError("shared asset pool is unavailable")
     return _open_pool(AssetPool, root), materialize_manifest, root
 
@@ -406,14 +423,9 @@ def _owned_pool_manifest(path: Path):
 
 def _protected_pool_directory(directory: Path, *, recursive: bool = False) -> bool:
     try:
-        try:
-            from novel_tts.platform import paths
-        except ImportError:
-            from synthesis.src.novel_tts.platform import paths
-        pool = paths.readaloud_dir() / "asset-pool"
-        return (is_within(directory, pool) or
-                (recursive and is_within(pool, directory)))
-    except (ImportError, OSError, ValueError, RuntimeError):
+        return any(is_within(directory,pool) or (recursive and is_within(pool,directory))
+                   for pool in _reader_pool_roots())
+    except (ImportError,OSError,ValueError,RuntimeError):
         return False
 
 
@@ -450,13 +462,18 @@ def _release_removed_pool_manifests(rows):
     if not removed:
         return
     try:
-        try:
-            from novel_tts.services.pool_corpus import release_removed
-        except ImportError:
-            from synthesis.src.novel_tts.services.pool_corpus import release_removed
-        release_removed(removed)
-    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):
-        LOG.warning("已删除虚拟清单，引用暂留待安全核对", exc_info=True)
+        # Must release from the same resolved DB used by Reader import and
+        # playback, not the worker's default path when its env is absent.
+        pool,_materialize,_root=_pool_backend()
+        released=0
+        for path,m in removed:
+            owner=hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()
+            if m.get("pool_owner")!=owner or not m.get("pool_generation"):continue
+            if not path.exists():released+=pool.release(owner,m["pool_generation"])
+        if released and os.environ.get("NOVEL_TTS_POOL_GC_ON_DELETE","1")!="0":
+            pool.gc(dry_run=False)
+    except (ImportError,OSError,ValueError,TypeError,KeyError,RuntimeError,sqlite3.Error):
+        LOG.warning("已删除虚拟清单，引用暂留待安全核对",exc_info=True)
 
 
 def write_json_file(path: Path, data, backup: bool = True) -> None:
@@ -1286,33 +1303,38 @@ class Library:
                 continue
         return indexes
 
-    def _book_public(self, book: dict, progress_items: dict) -> dict:
+    def _book_public(self, book: dict, progress_items: dict, *, audio_scan=True, canonical_header=None) -> dict:
         raw_book = str(book.get("book_path") or "")
         raw_audio = str(book.get("audio_dir") or "")
         book_abs = self.resolve_user_path(raw_book)
         audio_abs = self.resolve_user_path(raw_audio)
-        _source, source_sig = self._public_book_signature(book)
-        storage = self.content_storage(book)
-        book_exists = source_sig is not None
-        audio_exists = bool(audio_abs and audio_abs.is_dir())
+        if canonical_header is not None:
+            storage="sqlite"
+            size=canonical_header.get("size");stamp=canonical_header.get("revision_ns")
+            source_sig=(int(size),int(stamp or 0)) if size is not None else None
+        else:
+            _source, source_sig = self._public_book_signature(book)
+            storage = self.content_storage(book)
+        book_exists = canonical_header is not None or source_sig is not None
+        audio_exists = bool(audio_abs and audio_abs.is_dir()) if audio_scan else None
         book_in_data = storage == "sqlite" or bool(book_abs and is_within(book_abs, self.dir))
         audio_in_data = bool(audio_abs and is_within(audio_abs, self.dir))
         book_size = None
         book_modified = None
         file_name = book_abs.name if book_abs else (Path(raw_book).name if raw_book else "")
-        if book_exists:
+        if source_sig is not None:
             book_size, stamp = source_sig
             book_modified = ts_iso(stamp / 1_000_000_000)
             if storage == "sqlite":
                 file_name = str((book.get("content") or {}).get("file_name") or file_name)
-        has_data, has_index = False, False
+        has_data, has_index, legacy_data = False, False, False
         audio_size = 0
         audio_duration_ms = 0
         voice_dirs: list[str] = []
         voice_data_dirs: list[str] = []
         coverage = {"full_cover": False, "full_voice": None, "voices": {}}
         content = book.get("content") if isinstance(book.get("content"), dict) else {}
-        if audio_exists:
+        if audio_exists and audio_scan:
             audio_size = self._tree_size(audio_abs)
             legacy_data = self._legacy_has_data(audio_abs)
             voice_dirs = [path.name for path in self._iter_voice_dirs(audio_abs)]
@@ -1343,7 +1365,7 @@ class Library:
                         if isinstance(chunk, dict):
                             audio_duration_ms += as_int(chunk.get("duration_ms"), 0)
             coverage = self._local_coverage(book, content, audio_abs, corpus_indexes)
-        voice_count = (1 if audio_exists and self._legacy_has_data(audio_abs) else 0) + len(voice_data_dirs)
+        voice_count = (1 if legacy_data else 0) + len(voice_data_dirs)
         bid = str(book.get("id") or "")
         progress = progress_items.get(f"lib:{bid}") if bid else None
         identity = None
@@ -1378,14 +1400,15 @@ class Library:
             "audio_dir": raw_audio,
             "audio_dir_abs": str(audio_abs) if audio_abs else "",
             "audio_exists": audio_exists,
-            "audio_has_data": has_data,
-            "audio_has_index": has_index,
-            "audio_size": audio_size,
-            "audio_duration_ms": audio_duration_ms,
-            "audio_voice_count": voice_count,
-            "audio_voice_dirs": voice_data_dirs,
-            "audio_full_cover": bool(coverage.get("full_cover")),
+            "audio_has_data": has_data if audio_scan else None,
+            "audio_has_index": has_index if audio_scan else None,
+            "audio_size": audio_size if audio_scan else None,
+            "audio_duration_ms": audio_duration_ms if audio_scan else None,
+            "audio_voice_count": voice_count if audio_scan else None,
+            "audio_voice_dirs": voice_data_dirs if audio_scan else None,
+            "audio_full_cover": bool(coverage.get("full_cover")) if audio_scan else None,
             "audio_full_cover_voice": coverage.get("full_voice"),
+            "audio_stat": "ready" if audio_scan else "pending",
             "audio_remote_downloadable": False,
             "audio_remote_services": [],
             "book_in_data": book_in_data,
@@ -1615,7 +1638,7 @@ class Library:
             coverage = self._local_coverage(
                 book, content, audio, self._local_corpus_indexes(book, audio)
             )
-            entry = {"downloadable": False, "services": []}
+            entry = {"downloadable": False, "services": [], "revision":book.get("revision")}
             for service in service_rows:
                 try:
                     data = self.readaloud_corpora(book_id, service_id=service["id"])
@@ -2656,6 +2679,10 @@ class Library:
             if not corpus_dir.is_dir():
                 raise ApiError(404, "这个音色的朗读数据目录不存在")
             index = self._scan_corpus_index(book, corpus_dir, key)
+        expected=(book.get("content") or {}).get("book_md5") or book.get("book_md5")
+        stored=index.get("book_md5")
+        if expected and stored and stored!=expected:raise ApiError(409,"朗读索引属于不同分句版本，禁止播放")
+        if book.get("remote_split") and expected and (not stored or index.get("book_id")!=(book.get("content",{}).get("book_id_candidate") or book.get("book_id"))):raise ApiError(409,"朗读索引不属于当前分句合同，禁止播放")
         index.setdefault("name", book.get("name"))
         index["voice_key"] = key
         index["legacy"] = key == "legacy"
@@ -2929,7 +2956,7 @@ class Library:
                                 pass
                         if total + expected > limit:
                             raise OSError("shared audio temporary cache is full")
-                        materialize(manifest, dest, root, fmt="wav")
+                        materialize(manifest, dest, root, fmt="wav",pool=_pool)
                     os.utime(dest, None)
                 return dest
             except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError, sqlite3.Error) as exc:
@@ -3645,7 +3672,18 @@ class Library:
             headers["Content-Type"] = "application/json"
         try:
             req = Request(url, data=body, headers=headers, method=method)
-            with urlopen(req, timeout=timeout) as resp:
+            # A local configured speech service must not travel through the
+            # system/HTTP proxy intended for Internet destinations. Public
+            # services retain the user's established proxy behavior.
+            host=urlsplit(base).hostname or ""
+            try:
+                ip=ipaddress.ip_address(host)
+                local=ip.is_loopback or any(ip in ipaddress.ip_network(net) for net in
+                    ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","fc00::/7"))
+            except ValueError:
+                local=host.lower()=="localhost"
+            opened=build_opener(ProxyHandler({})).open(req,timeout=timeout) if local else urlopen(req,timeout=timeout)
+            with opened as resp:
                 data = resp.read(limit + 1)
                 if len(data) > limit:
                     raise ApiError(502, "朗读服务返回的数据超过大小限制")
@@ -4376,16 +4414,6 @@ class Library:
             local = chapter_seeds[local_index]
             md5 = str(local.get("md5") or "")
             remote_entry = chapter_map.get(md5)
-            if source_matched and (
-                remote_entry is None or not (remote_entry.get("cells") or {})
-            ):
-                # 源文件一致、仅分句版本不同：按章节序号对齐（标题一致时）。
-                candidate = remote_by_index.get(local_index)
-                if candidate is not None:
-                    remote_title = str(candidate.get("title") or "").strip()
-                    local_title = str(local.get("title") or "").strip()
-                    if not remote_title or not local_title or remote_title == local_title:
-                        remote_entry = candidate
             cells: list[dict] = []
             local_cells: list[dict] = []
             if remote_entry:
@@ -5003,18 +5031,6 @@ class Library:
         aligned_by_source = 0
         for chapter in chapters:
             chapter["local_index"] = by_md5.get(str(chapter.get("md5") or ""))
-            if chapter["local_index"] is None and source_match:
-                # 整本书源文件一致但分句版本变了（book_md5 / chapter_md5 都变了）：
-                # 章节顺序和标题仍然一致时按同一序号对齐，仍可下载同内容的语料。
-                remote_index = as_int(chapter.get("index"), -1)
-                local_row = by_index.get(remote_index)
-                remote_title = str(chapter.get("title") or "").strip()
-                local_title = str((local_row or {}).get("title") or "").strip()
-                if local_row is not None and (
-                    not remote_title or not local_title or remote_title == local_title
-                ):
-                    chapter["local_index"] = int(local_row.get("index"))
-                    aligned_by_source += 1
             chapter["local_voices"] = []
             if chapter["local_index"] is None:
                 continue
@@ -5289,6 +5305,23 @@ class Library:
             pass
         return target
 
+    def _remote_split_contract(self,base,remote_id):
+        return self._tts_get_json(base,f"/api/v1/reader/books/{quote(remote_id,safe='')}/split-contract")
+
+    def _ensure_remote_split(self,book,base,remote_id,status=None):
+        """Before download, upgrade only an exact same-source pinned split contract."""
+        local,note=self.identity_for_book(book)
+        if not local.get("book_md5"):raise ApiError(409,note or "本地书籍正文指纹不可用")
+        status=status or self._tts_get_json(base,f"/api/v1/reader/books/{quote(remote_id,safe='')}/status")
+        actual=str(status.get("book_md5") or status.get("md5") or "");current_id=str(local.get("book_id_candidate") or "")
+        if actual==local["book_md5"] and (remote_id==current_id or status.get("id_version")!=2):return False
+        if not actual:raise ApiError(409,"远端没有可验证的整书分句MD5")
+        remote=self._remote_split_contract(base,remote_id)
+        if remote.get("book_id")!=remote_id or remote.get("book_md5")!=actual:raise ApiError(409,"远端分句合同与选中书目不一致")
+        adopt=getattr(self,"adopt_remote_split",None)
+        if not adopt:raise ApiError(409,"本地书库无法保存版本化分句，请更新程序")
+        return adopt(book,remote)
+
     def download_all_from_service(self, service_id: str,
                                   remote_book_id: str) -> dict:
         """把朗读服务端的一本书（电子书 + 全部已有朗读数据）下载到本地书库。
@@ -5339,12 +5372,13 @@ class Library:
             )
             built_md5 = str(built["summary"].get("book_md5") or "")
             if remote_md5 and built_md5 != remote_md5:
-                raise ApiError(
-                    502,
-                    "下载的电子书内容指纹与服务端 md5 不一致，无法对齐朗读数据",
-                )
+                from .split_contract import validate
+                try:
+                    proof=validate(raw,self._remote_split_contract(base,remote_book_id))
+                    if proof["book_id"]!=remote_book_id or proof["summary"]["book_md5"]!=remote_md5:raise ValueError("远端书籍ID不一致")
+                except (ValueError,TypeError,KeyError) as exc:raise ApiError(409,str(exc)) from exc
             matched, _matched_by = self.find_matching_book(built["summary"])
-            if matched is not None:
+            if matched is not None and self.book_bytes(matched)==raw:
                 book = matched
                 reused = True
             else:
@@ -5358,6 +5392,9 @@ class Library:
             book = self._save_book_fields(local_book_id,work_id=work_id(remote_md5,status["work_id"]))
         if not local_book_id:
             raise ApiError(500, "下载电子书后没有生成本地书籍记录")
+        if not status.get("audio_unavailable") and remote_md5:
+            self._ensure_remote_split(book,base,remote_book_id,status)
+            book=self.get_book_raw(local_book_id)
         self._remember_remote_book(
             book, base,
             {"book_id": remote_book_id, "md5": remote_md5},
@@ -5426,6 +5463,7 @@ class Library:
                     "mode": "missing",
                     "download_only": True,
                     "confirm_synth": False,
+                    "remote_book_id": remote_book_id,
                     "voices": voices_payload,
                 })
                 job = started.get("job")
@@ -5820,6 +5858,8 @@ class Library:
         remote_done = as_int(status.get("done_chapters"), 0)
         payload["remote"] = {
             "book_id": remote_id,
+            "book_md5": str(status.get("book_md5") or status.get("md5") or ""),
+            "id_version": status.get("id_version"),
             "name": remote_name,
             "total_chapters": remote_total,
             "done_chapters": remote_done,
@@ -5919,6 +5959,7 @@ class Library:
                 "title": str(row.get("title") or (local_chapter or {}).get("title") or ""),
                 "remote": {
                     "has_data": has_data,
+                    "md5":str(row.get("md5") or ""),
                     "ready": bool(row.get("ready")),
                     "chunks_done": chunks_done,
                     "chunks_total": chunks_total,
@@ -6236,6 +6277,11 @@ class Library:
         if not remote:
             raise ApiError(400, preview.get("error") or "没有找到可同步的服务端书籍")
         remote_id = str(remote.get("book_id"))
+        base=normalize_service_url(self._service_raw(service_id).get("url"))
+        if self._ensure_remote_split(book,base,remote_id):
+            book=self.get_book_raw(book_id);preview=self.sync_preview(book_id,service_id,remote_id);remote=preview.get("remote") or {}
+        pinned,_=self.identity_for_book(book)
+        by_chapter={int(c["index"]):c["md5"] for c in pinned.get("chapters") or []}
         remote_rows = {
             int(row["index"]): row
             for row in preview.get("chapters") or []
@@ -6279,6 +6325,7 @@ class Library:
                 "index": chapter_index,
                 "title": str(row.get("title") or ""),
                 "remote_chunks": as_int((row.get("remote") or {}).get("chunks_done"), 0),
+                "md5":by_chapter.get(chapter_index,""),
             })
 
         service = preview.get("service") or self._service_public(self._service_raw(service_id))
@@ -6293,6 +6340,7 @@ class Library:
             "service_name": str(service.get("name") or service.get("url") or ""),
             "remote_book_id": remote_id,
             "remote_book_name": str(remote.get("name") or ""),
+            "pinned_book_md5":pinned.get("book_md5"),"pinned_book_id":pinned.get("book_id_candidate"),
             "voice_id": str(target_voice.get("voice_id") or remote.get("voice_id") or ""),
             "voice_name": str(target_voice.get("voice_name") or remote.get("voice_name") or ""),
             "voice_key": str(target_voice.get("key") or ""),
@@ -6560,140 +6608,56 @@ class Library:
     def _delete_local_chapter(self, audio: Path, chapter_index: int, chapter: dict | None) -> int:
         return self._remove_local_chapter_files(audio, chapter_index, chapter)[0]
 
-    def _download_remote_chunk(self, base: str, audio: Path, remote_id: str, chapter_index: int,
-                               chunk: dict, existing: dict | None, need_audio: bool,
-                               need_manifest: bool, voice: str = "",
-                               remote_chapter: int | None = None) -> dict:
-        # remote_chapter 与 chapter_index 不同：跨版本按章节 md5 对齐时，
-        # 服务端章节号可能和本地章节号不一样；文件名按本地章节号，URL 用服务端章节号。
-        remote_index = chapter_index if remote_chapter is None else int(remote_chapter)
-        params = {"voice": voice} if voice else {}
-        if chunk.get("storage_kind") == "pool_manifest_v1":
-            fmt = str(chunk.get("format") or "").lower()
-            if not need_audio and isinstance(existing, dict):
-                fmt = audio_format_from_filename(existing.get("file") or "") or fmt
-            if fmt in ("opus", "wav", "flac", "m4a", "mp3"):
-                params["format"] = fmt
-            # A physical download replaces an invalid virtual reference and needs
-            # the actual output manifest, even if the old JSON still exists.
-            if need_audio:
-                need_manifest = True
-        voice_query = "?" + urlencode(params) if params else ""
-        chunk_index = as_int(chunk.get("index"), 0)
-        stem = f"c{int(chapter_index):04d}-{chunk_index:03d}"
-        existing = existing if isinstance(existing, dict) else {}
-        manifest = None
-        if need_audio:
-            data, headers = self._tts_get_bytes(
-                base,
-                f"/api/v1/reader/books/{quote(remote_id, safe='')}/chapters/{remote_index}"
-                f"/chunks/{chunk_index}/audio{voice_query}",
-                timeout=TTS_AUDIO_TIMEOUT,
-                limit=MAX_SYNC_AUDIO_BYTES,
-            )
-            if not data:
-                raise ApiError(502, f"服务端返回的第 {chapter_index + 1} 章第 {chunk_index} 块音频为空")
-            fmt = headers.get("format")
-            ctype = headers.get("content_type")
-            strong = bool(audio_ext_for_format(fmt)) or str(ctype or "").lower().startswith("audio/") \
-                or bool(sniff_audio_ext(data))
-            if not strong:
-                raise ApiError(502, f"服务端返回的第 {chapter_index + 1} 章第 {chunk_index} 块不是音频文件")
-            ext = audio_ext_from_response(data, fmt, ctype)
-            file_name = stem + ext
-            atomic_write_bytes(audio / file_name, data)
-            for other_ext in AUDIO_EXTENSIONS:
-                if other_ext == ext:
-                    continue
-                other = audio / (stem + other_ext)
-                if other.is_file():
-                    try:
-                        other.unlink()
-                    except OSError:
-                        pass
-        else:
-            file_name = str(existing.get("file") or "")
-            if (not file_name or "/" in file_name or "\\" in file_name
-                    or not (audio / file_name).is_file()):
-                raise ApiError(500, "本地音频文件在同步过程中消失了")
-
-        if need_manifest:
-            raw, _ = self._tts_get_bytes(
-                base,
-                f"/api/v1/reader/books/{quote(remote_id, safe='')}/chapters/{remote_index}"
-                f"/chunks/{chunk_index}/manifest{voice_query}",
-                timeout=TTS_META_TIMEOUT,
-                limit=16 * 1024 * 1024,
-            )
-            try:
-                manifest = json.loads(raw.decode("utf-8-sig"))
-            except (ValueError, UnicodeError) as exc:
-                raise ApiError(502, f"第 {chapter_index + 1} 章第 {chunk_index} 块的分段索引不是有效 JSON") from exc
-            if not isinstance(manifest, dict):
-                raise ApiError(502, f"第 {chapter_index + 1} 章第 {chunk_index} 块的分段索引结构不对")
-            if remote_index != chapter_index:
-                manifest = dict(manifest)
-                manifest["chapter"] = chapter_index
-                manifest["remote_chapter"] = remote_index
-            manifest_name = stem + ".json"
-            # Remote downloads have their own real audio file, no external pool dependency.
-            if chunk.get("storage_kind") == "pool_manifest_v1" or manifest.get("storage_kind") == "pool_manifest_v1":
-                for field in ("storage_kind", "pool", "owner", "generation",
-                              "logical_bytes", "pool_owner", "pool_generation",
-                              "recipe", "asset_recipe", "pending_checkpoint"):
-                    manifest.pop(field, None)
-                manifest["format"] = audio_format_from_filename(file_name)
-                manifest["ext"] = Path(file_name).suffix.lower().lstrip(".")
-                manifest["bytes"] = (audio / file_name).stat().st_size
-            manifest=public_readaloud_manifest(manifest)
-            atomic_write_bytes(
-                audio / manifest_name,
-                (json.dumps(manifest, ensure_ascii=False) + "\n").encode("utf-8"),
-            )
-            old_manifest = str(existing.get("manifest") or "")
-            if old_manifest and old_manifest != manifest_name \
-                    and "/" not in old_manifest and "\\" not in old_manifest:
-                old_path = audio / old_manifest
-                if is_within(old_path, audio) and old_path.is_file():
-                    try:
-                        old_path.unlink()
-                    except OSError:
-                        pass
-        else:
-            manifest_name = str(existing.get("manifest") or "")
-            if manifest_name:
-                try:
-                    with open(audio / manifest_name, "r", encoding="utf-8") as fh:
-                        manifest = json.load(fh)
-                except (OSError, ValueError):
-                    manifest = None
-
+    def _download_pool_chunks(self, job_id, base, audio, remote_id, chapter_index,
+                              remote_index, chapter_md5, voice, candidates):
+        """Prefer exact compressed bundles when both sides can use the pool."""
+        unsupported=getattr(self,"_pool_sync_unsupported",None)
+        if unsupported is None:
+            unsupported=self._pool_sync_unsupported=set()
+        key=(job_id,base)
+        if key in unsupported:
+            raise ApiError(409,"目标服务不支持原压缩语料同步，请先升级",{"fatal_pool_transfer":True})
+        if not voice or not chapter_md5:raise ApiError(409,"无法确认音色和分句身份",{"fatal_pool_transfer":True})
+        if not candidates:return {}
         try:
-            size = (audio / file_name).stat().st_size
-        except OSError:
-            size = as_int(chunk.get("bytes"), as_int(existing.get("bytes"), 0))
-        if (need_manifest or need_audio) and hasattr(self, "clips"):
-            self.clips.next_scan = 0
-        duration_ms = as_int(
-            (manifest or {}).get("duration_ms"),
-            as_int(chunk.get("duration_ms"), as_int(existing.get("duration_ms"), 0)),
-        )
-        sample = ""
-        segments = (manifest or {}).get("segments")
-        if isinstance(segments, list) and segments and isinstance(segments[0], dict):
-            sample = str(segments[0].get("text") or "")[:200]
-        if not sample:
-            sample = str(existing.get("sample") or "")
-        return {
-            "index": chunk_index,
-            "first": as_int(chunk.get("first"), as_int(existing.get("first"), 0)),
-            "count": as_int(chunk.get("count"), as_int(existing.get("count"), 0)),
-            "duration_ms": duration_ms,
-            "bytes": size,
-            "file": file_name,
-            "manifest": manifest_name,
-            "sample": sample,
-        }
+            import soundfile  # noqa: F401 - check Reader playback capability
+            try:
+                from novel_tts.services import corpus_transfer as transfer
+                from novel_tts.platform import audio as codec
+                from novel_tts.services.asset_pool import AssetPool  # noqa: F401
+            except ImportError:
+                from synthesis.src.novel_tts.services import corpus_transfer as transfer
+                from synthesis.src.novel_tts.platform import audio as codec
+                from synthesis.src.novel_tts.services.asset_pool import AssetPool  # noqa: F401
+            if not codec.ffmpeg_available():raise ImportError("FFmpeg unavailable")
+        except ImportError:
+            if len(unsupported)>64:unsupported.clear()
+            raise ApiError(409,"本机缺少共享语料播放依赖，请安装 requirements-pool-reader.txt",{"fatal_pool_transfer":True})
+        expected={int(row["index"]):row for row in candidates}
+        args=urlencode(dict(voice=voice,md5=chapter_md5,chunks=",".join(map(str,expected))))
+        try:
+            raw,_headers=self._tts_get_bytes(base,
+                f"/api/v1/reader/books/{quote(remote_id,safe='')}/chapters/{remote_index}/pool-transfer?{args}",
+                timeout=TTS_AUDIO_TIMEOUT,limit=transfer.MAX_BUNDLE)
+        except ApiError as exc:
+            if exc.extra.get("remote_status") in (404,405):
+                if len(unsupported)>64:unsupported.clear()
+                unsupported.add(key)
+                raise ApiError(409,"目标朗读服务未支持原压缩语料同步，请升级后再下载",{"fatal_pool_transfer":True}) from exc
+            raise
+        if not self._job_wait_while_paused(job_id):raise SyncCancelled()
+        # Do not create a pool or alter references until the remote response
+        # has been obtained. Corrupt/version-mismatched packages are errors,
+        # not a reason to silently bind the old chapter to new audio.
+        data=Path(os.environ.get("NOVEL_TTS_DATA_DIR") or os.environ.get("EBOOK_TTS_DATA_DIR") or self.dir.parent/"synthesis").expanduser().resolve()
+        pool,_materialize,_root=_pool_backend(create=True,expected_root=data/"readaloud"/"asset-pool")
+        try:
+            rows=transfer.receive(pool,raw,remote_id,remote_index,chapter_md5,voice,
+                                  expected,chapter_index,audio,atomic_write_bytes)
+        except transfer.TransferError as exc:
+            raise ApiError(409,str(exc)) from exc
+        if rows and hasattr(self,"clips"):self.clips.next_scan=0
+        return rows
 
     def _sync_one_chapter(self, job_id: str, book: dict, base: str, remote_id: str,
                           audio: Path, index: dict, chapter_map: dict[int, dict],
@@ -6701,139 +6665,102 @@ class Library:
                           voice_id: str = "", voice_name: str = "",
                           voice_key: str = "", voice: str = "",
                           remote_chapter: int | None = None,
-                          display_title: str = "") -> dict:
-        remote_index = chapter_index if remote_chapter is None else int(remote_chapter)
-        label = display_title or title
-        voice_query = f"?voice={quote(voice, safe='')}" if voice else ""
-        detail = self._tts_get_json(
-            base,
-            f"/api/v1/reader/books/{quote(remote_id, safe='')}/chapters/{remote_index}{voice_query}",
-        )
-        remote_chunks = [c for c in (detail.get("chunks") or []) if isinstance(c, dict)]
-        ready_chunks = [c for c in remote_chunks if c.get("ready")]
-        if not ready_chunks:
-            raise ApiError(422, "服务端这一章还没有可下载的分段")
-        remote_by_index = {as_int(c.get("index"), -1): c for c in remote_chunks}
-        existing = chapter_map.get(chapter_index)
-        existing_chunks = (existing or {}).get("chunks") if isinstance(existing, dict) else []
-        existing_chunks = existing_chunks if isinstance(existing_chunks, list) else []
-
-        existing_by_index: dict[int, dict] = {}
-        if mode != "resync" and existing:
-            for chunk in existing_chunks:
-                if not isinstance(chunk, dict):
-                    continue
-                chunk_index = as_int(chunk.get("index"), -1)
-                remote_chunk = remote_by_index.get(chunk_index)
-                if (remote_chunk is None
-                        or as_int(remote_chunk.get("first"), -1) != as_int(chunk.get("first"), -2)
-                        or as_int(remote_chunk.get("count"), -1) != as_int(chunk.get("count"), -2)):
-                    raise ApiError(
-                        409,
-                        "本地章节分块与服务端不一致，请先删除这一章再重新下载",
-                    )
-                existing_by_index[chunk_index] = chunk
-        elif mode == "resync":
-            self._delete_local_chapter(audio, chapter_index, existing)
-            chapter_map.pop(chapter_index, None)
-            self._save_sync_index(
-                audio, index, chapter_map, book, remote_id,
-                voice_id=voice_id, voice_name=voice_name, voice_key=voice_key,
-                variant_id=voice,
-            )
-
-        downloaded = 0
-        cancelled = False
+                          display_title: str = "", expected_chapter_md5: str = "") -> dict:
+        remote_index=chapter_index if remote_chapter is None else int(remote_chapter)
+        label=display_title or title
+        if not expected_chapter_md5:
+            raise ApiError(409,"无法核验本地分句身份，请更新书库后重新选择下载",{"fatal_pool_transfer":True})
+        query=f"?voice={quote(voice,safe='')}" if voice else ""
+        detail=self._tts_get_json(base,f"/api/v1/reader/books/{quote(remote_id,safe='')}/chapters/{remote_index}{query}")
+        if detail.get("md5")!=expected_chapter_md5:
+            raise ApiError(409,"远端章节正文或分句已变化，请重新核验书籍版本")
+        ready=[c for c in detail.get("chunks",[]) if isinstance(c,dict) and c.get("ready")]
+        remote_chunks=detail.get("chunks") or []
+        if not ready:raise ApiError(422,"服务端这一章还没有可下载的分段")
+        remote_by_index={as_int(c.get("index"),-1):c for c in remote_chunks}
+        existing=chapter_map.get(chapter_index)
+        existing_by_index={}
+        if existing:
+            if existing.get("md5")!=expected_chapter_md5:
+                raise ApiError(409,"本地已有语料的分句身份不同或未知，旧语料已保留；请先迁移或明确清理这一章")
+            for c in existing.get("chunks") or []:
+                if not isinstance(c,dict):continue
+                i=as_int(c.get("index"),-1);r=remote_by_index.get(i)
+                if not r or c.get("first")!=r.get("first") or c.get("count")!=r.get("count"):
+                    raise ApiError(409,"本地章节分块与服务端不一致，旧语料已保留")
+                existing_by_index[i]=c
+        downloaded=0;recovered=False
         try:
-            for remote_chunk in ready_chunks:
-                if not self._job_wait_while_paused(job_id):
-                    cancelled = True
-                    break
-                chunk_index = as_int(remote_chunk.get("index"), -1)
-                if chunk_index < 0:
-                    continue
-                current = existing_by_index.get(chunk_index) or {}
-                audio_name = str(current.get("file") or "")
-                manifest_name = str(current.get("manifest") or "")
-                audio_ok = False
-                if audio_name and (audio / audio_name).is_file():
-                    try:
-                        audio_ok = (audio / audio_name).stat().st_size > 0
-                    except OSError:
-                        audio_ok = False
-                if not audio_ok and audio_name and Path(audio_name).name == audio_name:
-                    audio_ok = virtual_audio_manifest(audio / audio_name) is not None
-                manifest_ok = False
-                if manifest_name and (audio / manifest_name).is_file():
-                    try:
-                        manifest_ok = (audio / manifest_name).stat().st_size > 0
-                    except OSError:
-                        manifest_ok = False
-                if audio_ok and manifest_ok:
-                    continue
-                self._job_update(
-                    job_id,
-                    current={
-                        "index": chapter_index,
-                        "title": label,
-                        "chunk": chunk_index,
-                        "chunk_total": len(remote_chunks),
-                        "chunks_done": len(ready_chunks),
-                    },
-                    message=f"{label} · 第 {chunk_index + 1}/{len(remote_chunks)} 块",
-                )
-                entry = self._download_remote_chunk(
-                    base, audio, remote_id, chapter_index, remote_chunk, current,
-                    need_audio=not audio_ok, need_manifest=not manifest_ok,
-                    voice=voice, remote_chapter=remote_index,
-                )
-                existing_by_index[chunk_index] = entry
-                downloaded += 1
+            candidates=[]
+            for r in ready:
+                i=as_int(r.get("index"),-1)
+                if i<0:continue
+                stem=f"c{chapter_index:04d}-{i:03d}"
+                current=existing_by_index.get(i) or {}
+                phys=[audio/(stem+ext) for ext in AUDIO_EXTENSIONS if (audio/(stem+ext)).is_file()]
+                manifest_path=audio/(stem+".json")
+                m=read_json_file(manifest_path,{}) if manifest_path.is_file() else {}
+                geometry=bool(m and m.get("first")==r["first"] and m.get("count")==r["count"])
+                if current and phys:
+                    name=str(current.get("file") or "")
+                    mn=str(current.get("manifest") or "")
+                    verified=(name in {p.name for p in phys} and mn==manifest_path.name and
+                              geometry and (audio/name).stat().st_size>0)
+                    if mode!="resync" and verified:continue
+                    raise ApiError(409,"本地旧式实体音频保留：重新同步或缺少可信索引时，请先迁移或明确删除该章")
+                if phys:
+                    raise ApiError(409,"发现无可信索引的旧式本地实体音频，已保留；请先迁移或明确清理该章")
+                if geometry and mode!="resync":
+                    virtual=virtual_chunk(manifest_path,m)
+                    if virtual is not None and (current or
+                            (m.get("source_chapter_md5")==expected_chapter_md5 and m.get("source_variant_id")==voice)):
+                        if not current:
+                            # Crash recovery: durable manifest and pool refs
+                            # may have been published before the index receipt.
+                            fmt=str(m.get("format") or "opus")
+                            existing_by_index[i]=dict(index=i,first=r["first"],count=r["count"],
+                                duration_ms=m["duration_ms"],bytes=m.get("bytes",0),
+                                file=stem+audio_ext_for_format(fmt),manifest=manifest_path.name,
+                                sample=str((m.get("segments") or [{}])[0].get("text",""))[:200])
+                            recovered=True
+                        continue
+                if r.get("storage_kind")!="pool_manifest_v1":
+                    raise ApiError(409,"服务端这一章仍有旧式实体语料；请先在源服务执行 Update 迁移为单句压缩共享池再下载")
+                candidates.append(r)
+            # No automatic legacy audio/materialize download. Source may
+            # return a subset because of the bounded package size. Commit
+            # the valid subset first and bisect the missing requests.
+            def download(batch):
+                nonlocal downloaded
+                if not batch:return
+                if not self._job_wait_while_paused(job_id):raise SyncCancelled()
+                self._job_update(job_id,current={"index":chapter_index,"title":label,"chunk":batch[0]["index"],
+                    "chunk_total":len(remote_chunks),"chunks_done":len(existing_by_index)},
+                    message=f"{label} · 原压缩语料包 {len(batch)} 块")
+                rows=self._download_pool_chunks(job_id,base,audio,remote_id,chapter_index,
+                    remote_index,expected_chapter_md5,voice,batch)
+                existing_by_index.update(rows);downloaded+=len(rows)
+                remaining=[r for r in batch if r["index"] not in rows]
+                if not remaining:return
+                if len(batch)==1:
+                    raise ApiError(409,"该块不是可直接传输的独立压缩语料，或源索引不完整；请先在源服务执行 Update 迁移或修复语料")
+                middle=max(1,len(remaining)//2)
+                download(remaining[:middle]);download(remaining[middle:])
+            for start in range(0,len(candidates),16):
+                download(candidates[start:start+16])
         finally:
-            # 同步中途取消/失败时也把已下载的分块写进索引，避免留下“有文件没索引”的孤儿数据。
-            if existing_by_index:
-                chunks = []
-                for key in sorted(existing_by_index):
-                    entry = existing_by_index[key]
-                    remote_chunk = remote_by_index.get(key)
-                    if remote_chunk:
-                        entry = dict(entry)
-                        if not entry.get("duration_ms"):
-                            entry["duration_ms"] = as_int(remote_chunk.get("duration_ms"), 0)
-                        if not entry.get("bytes"):
-                            entry["bytes"] = as_int(remote_chunk.get("bytes"), 0)
-                        entry["index"] = key
-                        entry["first"] = as_int(remote_chunk.get("first"), as_int(entry.get("first"), 0))
-                        entry["count"] = as_int(remote_chunk.get("count"), as_int(entry.get("count"), 0))
-                        existing_by_index[key] = entry
-                    chunks.append(entry)
-                sample = ""
-                for entry in chunks:
-                    sample = str(entry.get("sample") or "")
-                    if sample:
-                        break
-                chapter = {
-                    "index": chapter_index,
-                    "title": str(detail.get("title") or title or (existing or {}).get("title") or ""),
-                    "md5": str(detail.get("md5") or (existing or {}).get("md5") or ""),
-                    "remote_index": remote_index if remote_index != chapter_index else chapter_index,
-                    "sample": sample or str((existing or {}).get("sample") or ""),
-                    "chunks": chunks,
-                }
-                chapter_map[chapter_index] = chapter
-                self._save_sync_index(
-                    audio, index, chapter_map, book, remote_id,
-                    voice_id=voice_id, voice_name=voice_name, voice_key=voice_key,
-                    variant_id=voice,
-                )
-        if cancelled:
-            raise SyncCancelled()
-        if not existing_by_index:
-            raise ApiError(422, "没有可用的分段")
-        return {
-            "downloaded_chunks": downloaded,
-            "skipped": downloaded == 0 and mode != "resync",
-        }
+            # Publish actual successful occurrences even after cancellation or
+            # later item failure. A repeated all-complete request does no writes.
+            if (downloaded or recovered) and existing_by_index:
+                chunks=[existing_by_index[i] for i in sorted(existing_by_index)]
+                chapter_map[chapter_index]=dict(index=chapter_index,
+                    title=str(detail.get("title") or title or (existing or {}).get("title") or ""),
+                    md5=expected_chapter_md5,remote_index=remote_index,
+                    sample=next((str(c.get("sample")) for c in chunks if c.get("sample")),""),chunks=chunks)
+                self._save_sync_index(audio,index,chapter_map,book,remote_id,voice_id=voice_id,
+                                      voice_name=voice_name,voice_key=voice_key,variant_id=voice)
+        if not existing_by_index:raise ApiError(422,"没有可用的分段")
+        return dict(downloaded_chunks=downloaded,skipped=not downloaded and not recovered and mode!="resync")
 
     def _run_readaloud_sync(self, job_id: str) -> None:
         with self.sync_guard:
@@ -6851,8 +6778,11 @@ class Library:
             service = self._service_raw(job["service_id"])
             base = normalize_service_url(service.get("url"))
             remote_id = str(job["remote_book_id"])
+            identity,_=self.identity_for_book(book)
+            if job.get("pinned_book_md5") and (job["pinned_book_md5"]!=identity.get("book_md5") or job.get("pinned_book_id")!=identity.get("book_id_candidate")):
+                raise ApiError(409,"同步期间正文/分句合同已改变")
             index, _, audio, _audio_files, voice_key = self._read_local_sync_index(
-                book, create=True,
+                book, create=True,edition_md5=identity.get("book_md5", ""),
                 voice_id=str(job.get("voice_id") or ""),
                 voice_name=str(job.get("voice_name") or ""),
             )
@@ -6877,6 +6807,9 @@ class Library:
                 if chapter_index < 0:
                     continue
                 title = str(item.get("title") or "")
+                if book.get("canonical_ref") and getattr(self,"canonical_service",None):
+                    live=self.canonical_service.canonical_summary(book["canonical_ref"])
+                    if live.get("book_id")!=job.get("pinned_book_id"):raise ApiError(409,"同步期间正文/分句合同已改变")
                 self._job_update(
                     job_id,
                     current={"index": chapter_index, "title": title},
@@ -6888,13 +6821,14 @@ class Library:
                         chapter_index, title, mode,
                         voice_id=str(job.get("voice_id") or ""),
                         voice_name=str(job.get("voice_name") or ""),
-                        voice_key=voice_key,
+                        voice_key=voice_key,expected_chapter_md5=str(item.get("md5") or ""),
                     )
                 except SyncCancelled:
                     status = "cancelled"
                     message = "已取消"
                     break
                 except Exception as exc:  # noqa: BLE001
+                    if isinstance(exc,ApiError) and exc.extra.get("fatal_pool_transfer"):raise
                     failed += 1
                     LOG.warning("同步第 %s 章失败：%s", chapter_index + 1, exc)
                     self._job_add_error(job_id, chapter_index, title, str(getattr(exc, "message", exc)))
@@ -7131,6 +7065,12 @@ class Library:
         if not corpora.get("remote", {}).get("available"):
             raise ApiError(502, corpora.get("error") or "朗读服务不可用")
         identity = corpora.get("identity") or {}
+        remote_info=corpora.get("remote") or {};base=normalize_service_url(self._service_raw(service_id).get("url"))
+        requested_remote=clean_text(payload.get("remote_book_id"),120);candidate=requested_remote or str(remote_info.get("book_id") or "")
+        matched=set(remote_info.get("matched_by") or [])
+        if candidate and (requested_remote or matched & {"file_md5","text_md5","book_md5","remote_book_md5"}):
+            if self._ensure_remote_split(book,base,candidate):
+                book=self.get_book_raw(book_id);corpora=self.readaloud_corpora(book_id,service_id);identity=corpora.get("identity") or {}
         if not identity.get("book_md5") or not identity.get("chapters"):
             raise ApiError(
                 400,
@@ -7379,6 +7319,7 @@ class Library:
             "remote_book_id": str(corpora.get("remote", {}).get("book_id") or ""),
             "remote_book_name": str(corpora.get("remote", {}).get("name") or ""),
             "book_md5": str(identity.get("book_md5") or ""),
+            "pinned_book_id":str(identity.get("book_id_candidate") or ""),
             "voices": plans,
             "voice_id": plans[0]["voice_id"],
             "voice_name": plans[0]["voice_name"],
@@ -7475,6 +7416,8 @@ class Library:
             service = self._service_raw(job["service_id"])
             base = normalize_service_url(service.get("url"))
             identity, identity_note = self.identity_for_book(book)
+            if job.get("book_md5") and (job["book_md5"]!=identity.get("book_md5") or (job.get("pinned_book_id") and job["pinned_book_id"]!=identity.get("book_id_candidate"))):
+                raise ApiError(409,"同步期间正文/分句合同已改变")
             if identity_note:
                 with self.sync_guard:
                     target = self.sync_jobs.get(job_id)
@@ -8121,6 +8064,9 @@ class Library:
             for task in tasks:
                 if not self._job_wait_while_paused(job_id):
                     raise SyncCancelled()
+                if book.get("canonical_ref") and getattr(self,"canonical_service",None):
+                    live=self.canonical_service.canonical_summary(book["canonical_ref"])
+                    if live.get("book_id")!=job.get("pinned_book_id"):raise ApiError(409,"同步期间正文/分句合同已改变")
                 chapter_index = as_int(task.get("index"), -1)
                 if chapter_index < 0:
                     if task in remaining:
@@ -8171,11 +8117,12 @@ class Library:
                         voice_key=voice_key,
                         voice=str(voice_state.get("variant_id") or ""),
                         remote_chapter=as_int(task.get("remote_index"), chapter_index),
-                        display_title=display_title,
+                        display_title=display_title,expected_chapter_md5=str(task.get("md5") or ""),
                     )
                 except SyncCancelled:
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    if isinstance(exc,ApiError) and exc.extra.get("fatal_pool_transfer"):raise
                     voice_state["failed"] = as_int(voice_state.get("failed"), 0) + 1
                     self._job_add_error(
                         job_id, chapter_index, title, str(getattr(exc, "message", exc))
@@ -9399,7 +9346,15 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 return
             if path == "/api/library/state":
-                self._send_json(self.library.state())
+                if str(query.get("directory") or "") == "1":
+                    from .manage_catalog import directory
+                    self._send_json(directory(self.library),cache="no-store")
+                else:
+                    self._send_json(self.library.state())
+                return
+            if path == "/api/library/manage-details":
+                from .manage_catalog import details
+                self._send_json(details(self.library,str(query.get("ids") or "").split(",")),cache="no-store")
                 return
             if path == "/api/library/remote-availability":
                 force = str(query.get("refresh") or "").lower() in ("1", "true", "yes")

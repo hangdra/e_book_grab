@@ -207,7 +207,7 @@ class AssetPool:
                     self._pcm_cache_bytes -= old.nbytes
         return decoded
 
-    def _read_asset(self, db, asset_id, cache):
+    def _read_asset(self, db, asset_id, cache, *, portable=False):
         row = db.execute("""SELECT a.*,p.rate,p.count AS pack_count,p.format,p.bytes
                              FROM assets a JOIN packs p ON p.id=a.pack WHERE a.id=?""",
                          (asset_id,)).fetchone()
@@ -219,8 +219,17 @@ class AssetPool:
                 raise ValueError(f"asset BLOB corrupted: {row['pack']}")
             cache[row["pack"]] = self._cached_decode(row["pack"], blob, row["rate"], row["pack_count"], row["format"])
         piece = cache[row["pack"]][row["start"]:row["start"] + row["count"]]
-        if len(piece) != row["count"] or _hash_pcm(piece) != row["decoded_hash"]:
-            raise ValueError(f"asset verification failed: {asset_id}")
+        if len(piece) != row["count"]:
+            raise ValueError(f"asset sample verification failed: {asset_id}")
+        if _hash_pcm(piece) != row["decoded_hash"]:
+            # Only exact SHA-verified imported compressed packs may be decoded
+            # by another platform's codec. Its integer PCM rounding can differ.
+            # Native generation/reuse keeps the original strict hash policy.
+            proof = None
+            if portable and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='imported_asset_proof'").fetchone():
+                proof=db.execute("SELECT 1 FROM imported_asset_proof WHERE asset=? AND pack=? AND source_decoded_hash=?",
+                                 (asset_id,row["pack"],row["decoded_hash"])).fetchone()
+            if not proof:raise ValueError(f"asset verification failed: {asset_id}")
         return piece.copy(), row["rate"]
 
     def prepare(self, pcm, rate, parts, gain=1.0, fmt="opus", bitrate=0):
@@ -1234,14 +1243,15 @@ class AssetPool:
             return db.execute("DELETE FROM refs WHERE owner=? AND generation=?",
                               (str(owner), str(generation))).rowcount
 
-    def read(self, recipe):
-        with self._tx() as db:
+    def read(self, recipe, *, portable=False):
+        with closing(self._checkpoint_connection()) as db:
+            db.execute("BEGIN")
             self._validate(db, recipe)
             cache = {}
             output = np.zeros(recipe["count"], dtype=np.float32)
             for row in recipe["parts"]:
                 start, count = row["start"], row["count"]
-                output[start:start+count] = self._read_asset(db, row["asset_id"], cache)[0]
+                output[start:start+count] = self._read_asset(db, row["asset_id"], cache, portable=portable)[0]
             return output * np.float32(recipe["gain"])
 
     def lookup(self, requests, rate, semantic=False, *, fmt=None, bitrate=None):
@@ -1340,14 +1350,14 @@ class AssetPool:
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         return report
 
-def materialize_manifest(manifest, dest, root, fmt="wav", bitrate=None):
+def materialize_manifest(manifest, dest, root, fmt="wav", bitrate=None, *, pool=None):
     """Materialize a shared manifest to an explicit disposable/export path."""
     if manifest.get("storage_kind") not in ("pool_manifest_v1", "asset_pool"):
         raise ValueError("not a shared asset pool manifest")
     recipe = manifest.get("pool") or manifest.get("recipe") or manifest.get("asset_recipe")
     if not isinstance(recipe, dict) or not AssetPool.exists(root):
         raise ValueError("shared pool recipe/database missing")
-    pool = AssetPool(root)
+    pool = pool or AssetPool(root)
     native = pool.read_native(recipe, fmt) if bitrate is None or int(bitrate) == int(recipe.get("bitrate",0)) else None
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1356,7 +1366,7 @@ def materialize_manifest(manifest, dest, root, fmt="wav", bitrate=None):
         if native is not None:
             tmp.write_bytes(native)
         else:
-            pcm = pool.read(recipe)
+            pcm = pool.read(recipe, portable=manifest.get("portable_pool_transfer")==1)
             audio.save_encoded(tmp, pcm, int(recipe["sample_rate"]), fmt, bitrate)
         os.replace(tmp, dest)
     return dest

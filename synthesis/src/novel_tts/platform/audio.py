@@ -316,6 +316,11 @@ def find_ffmpeg() -> str | None:
         hits = sorted(glob.glob(pattern))
         if hits:
             return hits[-1]
+    try:
+        import imageio_ffmpeg
+        exe=imageio_ffmpeg.get_ffmpeg_exe()
+        if Path(exe).is_file():return exe
+    except (ImportError,OSError,RuntimeError):pass
     return None
 
 

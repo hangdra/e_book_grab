@@ -746,7 +746,7 @@
 
   <section class="stats">
     <div class="stat"><div class="ico">📖</div><div><div class="num" id="statBooks">0</div><div class="lab">书架上的书</div></div></div>
-    <div class="stat"><div class="ico">🎧</div><div><div class="num" id="statAudio">0</div><div class="lab">朗读数据就绪</div></div></div>
+    <div class="stat"><div class="ico">🎧</div><div><div class="num" id="statAudio">—</div><div class="lab">朗读数据就绪</div></div></div>
     <div class="stat"><div class="ico">🔊</div><div><div class="num" id="statServices">0</div><div class="lab">朗读服务</div></div></div>
   </section>
   <p class="hint" id="lanHint" hidden style="margin-bottom:12px"></p>
@@ -1543,19 +1543,101 @@
     if (hint) hint.textContent = '已填回默认值，点「保存朗读停顿设置」生效';
   }
 
+  let detailGeneration=0,detailController=null,detailRunning=false,detailPatchTimer=null;
+  const detailPatches=new Set();
+  const detailWait=(ms)=>new Promise(resolve=>setTimeout(resolve,ms));
+  function updateAudioSummary(){
+    if(S.data&&!S.data.directory_only){$('#statAudio').textContent=String(S.data.stats.with_audio??'—');return;}
+    const rows=S.data?.books||[],ready=rows.filter(b=>!b.audio_stat||b.audio_stat==='ready');
+    const checked=ready.length,total=rows.length,known=ready.filter(b=>b.audio_has_data===true).length;
+    const out=$('#statAudio');out.textContent=checked===total?String(known):checked?known+' / '+checked:'—';
+    out.title=checked===total?'已核验全部本地朗读统计':`已核验 ${checked}/${total} 本（${known} 本有数据）；其余待统计或重试`;
+    if(S.data?.directory_only){S.data.stats.with_audio=checked===total?known:null;S.data.stats.audio_checked=checked;}
+  }
+  function queueDetailCards(ids){
+    ids.forEach(id=>detailPatches.add(String(id)));clearTimeout(detailPatchTimer);
+    if(dragBook){S.bookRenderPending=true;return;}
+    const selection=getSelection(),box=$('#books'),cards=[...box.querySelectorAll('.book-card')];
+    const anchor=cards.find(el=>el.getBoundingClientRect().bottom>0),oldTop=anchor?.getBoundingClientRect().top;
+    const anchorId=anchor?.dataset.id;
+    for(const old of cards){
+      const id=old.dataset.id;if(!detailPatches.has(id))continue;
+      if((selection&&!selection.isCollapsed&&(old.contains(selection.anchorNode)||old.contains(selection.focusNode)))||old.contains(document.activeElement))continue;
+      const b=S.data?.books.find(row=>String(row.id)===id);detailPatches.delete(id);if(!b)continue;
+      const temp=document.createElement('template');temp.innerHTML=bookCard(b);const next=temp.content.firstElementChild;
+      if(next&&old.outerHTML!==next.outerHTML){old.replaceWith(next);const job=S.jobs[id]?.job;if(job)renderCardJob(id,job);}
+    }
+    for(const id of [...detailPatches])if(!cards.some(el=>el.dataset.id===id))detailPatches.delete(id);
+    if(anchorId&&Number.isFinite(oldTop)){const next=[...box.querySelectorAll('.book-card')].find(el=>el.dataset.id===anchorId);if(next){const delta=next.getBoundingClientRect().top-oldTop;if(Math.abs(delta)>1)window.scrollBy(0,delta);}}
+    if(detailPatches.size)detailPatchTimer=setTimeout(()=>queueDetailCards([]),500);
+  }
+  async function loadManageDetails(generation){
+    const controller=new AbortController();detailController=controller;detailRunning=true;
+    const remaining=new Set((S.data?.books||[]).map(b=>String(b.id)));let shouldReload=false;
+    try{
+      while(remaining.size&&generation===detailGeneration&&!document.hidden){
+        // On search/scroll, prefer currently visible rows; one request at a time,
+        // at most four items, with a brief yield before the next batch.
+        const visible=[...$('#books').querySelectorAll('.book-card')].filter(el=>{const r=el.getBoundingClientRect();return r.bottom>0&&r.top<innerHeight;}).map(el=>el.dataset.id);
+        const ids=[...new Set([...visible,...remaining])].filter(id=>remaining.has(id)).slice(0,4);
+        const before=new Map(ids.map(id=>[id,S.data.books.find(b=>String(b.id)===id)?.revision||null]));let data=null,error='';
+        for(let attempt=0;attempt<8;attempt++){
+          if(controller.signal.aborted||generation!==detailGeneration)return;
+          try{data=await api('/api/library/manage-details?ids='+encodeURIComponent(ids.join(',')),{signal:controller.signal});
+            if(!data.busy)break;data=null;await detailWait(400);
+          }catch(e){if(controller.signal.aborted)return;error=e.message;break;}
+        }
+        if(controller.signal.aborted||generation!==detailGeneration)return;
+        const byId=new Map((data?.books||[]).map(b=>[String(b.id),b]));
+        for(const id of ids){
+          remaining.delete(id);const current=S.data.books.find(b=>String(b.id)===id),incoming=byId.get(id);
+          if(!current)continue;
+          if(incoming?.detail_state==='stale'||(current.revision&&incoming?.revision&&current.revision!==incoming.revision)){
+            shouldReload=true;continue;
+          }
+          if(incoming?.detail_state==='ready'&&(!before.get(id)||incoming.revision===before.get(id))){
+            // Keep current ordering and user-facing metadata from this request's
+            // generation, but replace the verified identity and local statistics.
+            const oldId=current.book_id,oldRev=current.revision;
+            Object.assign(current,incoming);
+            if(oldId!==current.book_id||oldRev!==current.revision)window.notifyBookCatalogChanged?.({work_id:current.work_id,book_md5:current.book_md5});
+          }else{
+            current.audio_stat='error';current.audio_stat_error=incoming?.error||error||'朗读统计暂不可用，请重试';
+          }
+        }
+        updateAudioSummary();queueDetailCards(ids);await detailWait(80);
+      }
+    }finally{
+      if(generation===detailGeneration){detailRunning=false;detailController=null;
+        if(!document.hidden){const force=!!S.remoteNeedsRefresh;S.remoteNeedsRefresh=false;loadRemoteStatus(force);void refreshLegacyMigrationList();if(shouldReload)setTimeout(()=>{if(generation===detailGeneration)load(true);},500);}
+      }
+    }
+  }
+
   async function load(silent) {
     if (S.loading) return;
     S.loading = true;
     try {
-      const data = await api('/api/library/state');
+      const data = await api('/api/library/state?directory=1');
       const signature=rows=>JSON.stringify((rows||[]).map(b=>[b.work_id||b.id,b.book_md5||b.identity?.book_md5||null,b.revision||null]));
       const changed=!!S.data && signature(S.data.books)!==signature(data.books);
+      if(changed&&data.directory_only)S.remoteNeedsRefresh=true;
+      if(detailController)detailController.abort();const generation=++detailGeneration;detailRunning=false;
+      if(data.directory_only&&S.data){
+        const prior=new Map(S.data.books.map(b=>[String(b.id),b]));
+        for(const book of data.books){const old=prior.get(String(book.id));
+          if(!old||!book.revision||old.revision!==book.revision||old.audio_dir!==book.audio_dir||old.audio_stat!=='ready')continue;
+          for(const key of Object.keys(old))if(key.startsWith('audio_')&&key!=='audio_stat'&&key!=='audio_stat_error')book[key]=old[key];
+          book.audio_stat='refreshing';
+        }
+      }
       S.data = data;
       if(changed)window.notifyBookCatalogChanged?.();
       $('#fatal').hidden = true;
       renderAll();
       loadActiveJobs();
-      void refreshLegacyMigrationList();
+      if(data.directory_only)requestAnimationFrame(()=>setTimeout(()=>{if(generation===detailGeneration)void loadManageDetails(generation);},0));
+      else void refreshLegacyMigrationList();
       if (!silent) {
         // 初次加载时不做额外提示
       }
@@ -1596,8 +1678,9 @@
     }
     try {
       const data = await api('/api/library/remote-availability' + (force ? '?refresh=1' : ''));
+      const prior=S.remote?.books||{};
       S.remote = data || { scanning: false, books: {} };
-      if (S.data) renderBooks();
+      if(S.data){const current=S.remote.books||{};queueDetailCards(S.data.books.filter(b=>JSON.stringify(prior[b.id]||null)!==JSON.stringify(current[b.id]||null)).map(b=>b.id));}
       if (S.remote.scanning) {
         S.remoteTimer = setTimeout(() => loadRemoteStatus(false), 1500);
       }
@@ -1615,7 +1698,7 @@
   function renderAll() {
     if (!S.data) return;
     $('#statBooks').textContent = S.data.stats.books;
-    $('#statAudio').textContent = S.data.stats.with_audio;
+    updateAudioSummary();
     $('#statServices').textContent = S.data.stats.services;
     $('#tabBookCount').textContent = S.data.stats.books;
     $('#tabServiceCount').textContent = S.data.stats.services;
@@ -1623,7 +1706,7 @@
     renderBooks();
     renderServices();
     renderPauseSettings();
-    loadRemoteStatus(false);
+    if(!S.data.directory_only)loadRemoteStatus(false);
   }
 
   /* ---------------- 书架 ---------------- */
@@ -1646,7 +1729,7 @@
       S.bookRenderPending = true;
       return;
     }
-    S.bookRenderPending = false;
+    S.bookRenderPending = false;detailPatches.clear();
     const books = S.data.books.filter(bookMatches);
     const box = $('#books');
     box.innerHTML = books.map(bookCard).join('');
@@ -2176,9 +2259,12 @@
     const missing = !b.book_exists;
     const first = String(b.name || '书').trim().charAt(0) || '书';
     const progress = b.progress;
-    const remoteStatus = (S.remote && S.remote.books && S.remote.books[b.id]) || null;
+    const cachedRemote = (S.remote && S.remote.books && S.remote.books[b.id]) || null;
+    // A previous revision's available data is not evidence for current source.
+    const remoteStatus=S.data?.directory_only&&b.canonical_ref&&(!b.revision||cachedRemote?.revision!==b.revision)?null:cachedRemote;
     const remoteDownloadable = !!(remoteStatus && remoteStatus.downloadable);
-    const fullCover = !!b.audio_full_cover;
+    const audioStat=b.audio_stat||'ready',audioReady=audioStat==='ready',audioPrevious=audioStat==='refreshing';
+    const fullCover = audioReady&&!!b.audio_full_cover;
     const audioBlockClass = 'path-block clickable audio-block' +
       (fullCover ? ' full-cover' : remoteDownloadable ? ' remote-available' : '');
     const remoteServiceNames = ((remoteStatus && remoteStatus.services) || [])
@@ -2209,14 +2295,14 @@
     const progressText = progress
       ? '读到第 ' + (Number(progress.chapter) + 1) + ' 章' + (progress.frac ? ' · 本章 ' + Math.round(progress.frac * 100) + '%' : '')
       : '';
-    const audioBadge = b.audio_has_data ? '<span class="badge ok">朗读数据就绪</span>'
+    const audioBadge = !audioReady?'<span class="badge '+(audioStat==='error'?'danger':'accent')+'" title="'+esc(b.audio_stat_error||'正在后台核验朗读数据')+'">'+(audioStat==='error'?'朗读统计失败':audioPrevious?'朗读数据更新中':'朗读统计中')+'</span>':b.audio_has_data ? '<span class="badge ok">朗读数据就绪</span>'
       : b.audio_exists ? '<span class="badge accent">目录待生成</span>'
       : '<span class="badge">未建朗读目录</span>';
     const badge = missing ? '<span class="badge danger">电子书缺失</span>' : audioBadge;
     const voiceCount = Number(b.audio_voice_count) || 0;
     const audioSize = Number(b.audio_size) || 0;
     const audioDuration = Number(b.audio_duration_ms) || 0;
-    const audioSub = b.audio_exists
+    const audioSub = !audioReady?(audioStat==='error'?'统计未确认，请重试':audioPrevious?'正在更新上次核验结果':'后台核验中…'):b.audio_exists
       ? (b.audio_has_data
           ? '有朗读数据' + (voiceCount > 1 ? ' · ' + voiceCount + ' 个音色' : '')
           : '目录存在，暂无数据')
@@ -2225,7 +2311,7 @@
       ? (b.book_size != null ? fmtBytes(b.book_size) : '') + (b.book_modified ? ' · ' + fmtDate(b.book_modified) : '')
       : '文件不存在';
     const bookChars = Number(b.identity && b.identity.chars) || 0;
-    const bookCharsHtml = bookChars > 0
+    const bookCharsHtml = b.identity_pending?'<div class="sub">正文统计中…</div>':bookChars > 0
       ? '<div class="book-chars"><span class="chars-label">全书</span>' +
         '<span class="chars-num">' + esc(bookChars.toLocaleString('zh-CN')) + '</span>' +
         '<span class="chars-unit">字</span></div>'
@@ -2264,10 +2350,11 @@
             '<button type="button" data-act="open-audio">打开</button>' +
             '<button type="button" data-act="copy-audio" ' + (b.audio_dir ? '' : 'disabled') + '>复制</button>' +
           '</div>' +
-          '<div class="audio-total"><span>本地朗读数据总大小</span><strong>' + esc(fmtBytes(audioSize)) + '</strong>' +
-            '<span>总朗读时间</span><strong>' + esc(fmtDuration(audioDuration) || '—') + '</strong>' +
-            '<button type="button" data-act="compact-audio" ' + (b.audio_has_data ? '' : 'disabled') +
+          '<div class="audio-total"><span>本地朗读数据总大小</span><strong>' + esc(audioReady||audioPrevious?fmtBytes(audioSize):'待统计') + '</strong>' +
+            '<span>总朗读时间</span><strong>' + esc(audioReady||audioPrevious?(fmtDuration(audioDuration)||'—'):'待统计') + '</strong>' +
+            '<button type="button" data-act="compact-audio" ' + (audioReady&&b.audio_has_data ? '' : 'disabled') +
               ' title="把本地历史朗读数据转成所选格式（逐块原子替换，可中断后重跑）">压缩历史数据…</button>' +
+            (audioStat==='error'?'<button type="button" data-act="retry-detail">重试统计</button>':'')+
           '</div>' +
         '</div>' +
         (b.identity && b.identity.book_md5
@@ -2277,7 +2364,7 @@
                     '\ntext_md5: ' + (b.identity.text_md5 || '')) + '">' +
                 esc(b.identity.book_md5) + '</code></div>' +
               '<div class="path-meta"><span class="dot ok"></span>' +
-                esc((b.identity.chapters || 0) + ' 章 · ' + (b.identity.sentences || 0) + ' 句') +
+                esc(b.identity_pending?'章节/分句摘要待统计':(b.identity.chapters || 0) + ' 章 · ' + (b.identity.sentences || 0) + ' 句') +
                 (b.identity.stale ? '<span style="color:var(--danger)">文件已变化，打开对话框会重算</span>' : '') +
                 '<span class="spacer"></span>' +
                 '<button type="button" data-act="copy-md5">复制</button>' +
@@ -2316,7 +2403,9 @@
     if (!book) return;
     const act = btn.dataset.act;
     try {
-      if (act === 'legacy-update') {
+      if (act === 'retry-detail') {
+        await load(true);
+      } else if (act === 'legacy-update') {
         await startLegacyMigration(book);
       } else if (act === 'view-audio') {
         openVoicesDialog(book);
@@ -4675,9 +4764,11 @@
       $('#browseDialog').showModal();
       loadBrowseActiveTasks();
       scheduleBrowseTasksPoll();
-      loadBrowseBooks(true);
+      if(S.browse.bookId&&S.browse.books.length)void refreshBrowseRightFirst();
+      else void loadBrowseBooks(true);
       return;
     }
+    if(S.browse?.detailController)S.browse.detailController.abort();
     S.browse = {
       service: service,
       books: [],
@@ -4722,8 +4813,10 @@
   async function loadBrowseBooks(preserveSelection) {
     const b = S.browse;
     if (!b) return;
+    if(b.detailController)b.detailController.abort();
+    b.refreshSerial=(b.refreshSerial||0)+1;
     const token = ++b.requestToken;
-    b.loading = true;
+    b.loading = true;b.statsLoading=false;b.statsPatching=false;
     $('#btnBrowseRefresh').disabled = true;
     $('#browseError').hidden = true;
     $('#browseNote').className = 'sync-note';
@@ -4731,7 +4824,7 @@
     $('#browseBooks').innerHTML = '<div class="sync-empty">读取中…</div>';
     try {
       const data = await api('/api/library/services/' + encodeURIComponent(b.service.id) + '/browse');
-      if (token !== b.requestToken) return;
+      if(S.browse!==b||token!==b.requestToken||!$('#browseDialog').open)return;
       b.books = data.books || [];
       b.localBooks = data.local_books || [];
       b.loading = false;
@@ -4754,14 +4847,36 @@
         $('#browseBooks').innerHTML = '<div class="sync-empty">服务端还没有登记任何书</div>';
       }
     } catch (err) {
-      if (token !== b.requestToken) return;
+      if(S.browse!==b||token!==b.requestToken||!$('#browseDialog').open)return;
       b.loading = false;
       $('#browseNote').className = 'sync-note warn';
       $('#browseNote').textContent = '读取服务端书单失败：' + err.message;
       $('#browseBooks').innerHTML = '<div class="sync-empty">读取失败</div>';
     } finally {
-      if (token === b.requestToken) $('#btnBrowseRefresh').disabled = false;
+      if(S.browse===b&&token===b.requestToken)$('#btnBrowseRefresh').disabled=false;
     }
+  }
+
+  async function refreshBrowseRightFirst(){
+    const b=S.browse;if(!b||b.loading)return;
+    if(!b.bookId||!b.books.length){await loadBrowseBooks(true);return;}
+    const selected=b.bookId,serial=b.refreshSerial=(b.refreshSerial||0)+1;
+    const valid=()=>S.browse===b&&b.refreshSerial===serial&&b.bookId===selected&&$('#browseDialog').open;
+    // A slow remote whole-service catalogue must not gate the selected book.
+    // Fetch the right-hand directory/matrix first, then refresh left-hand hints.
+    await loadBrowseDetail(true);
+    if(!valid())return;
+    try{
+      const data=await api('/api/library/services/'+encodeURIComponent(b.service.id)+'/browse');
+      if(!valid())return;
+      if(data.error)throw new Error(data.error);
+      b.books=data.books||[];b.localBooks=data.local_books||[];renderBrowseBooks();
+      $('#browseNote').className='sync-note';$('#browseNote').textContent='服务端共 '+b.books.length+' 本书。已更新当前书籍和书单。';
+      if(!b.books.some(row=>row.book_id===selected)){
+        if(b.books.length)await selectBrowseBook(b.books[0].book_id,false);
+        else{$('#browseBookInfo').innerHTML='';$('#browseVoices').innerHTML='';$('#browseChapters').innerHTML='<div class="sync-empty">服务端没有已登记的书</div>';b.detail=null;}
+      }
+    }catch(err){if(valid()){$('#browseNote').className='sync-note warn';$('#browseNote').textContent='书单更新失败：'+err.message+'（右侧已独立刷新）';}}
   }
 
   function renderBrowseBooks() {
@@ -4785,8 +4900,9 @@
     }
     $('#browseBooks').innerHTML = books.map(book => {
       const candidates = book.local_candidates || [];
-      const localMatched = book.local_matched === true ||
-        candidates.some(row => row.content_match);
+      const localMatched = book.local_matched === true || candidates.some(row=>
+        (row.book_id_candidate&&row.book_id_candidate===book.book_id)||(row.book_md5&&row.book_md5===book.md5));
+      const relatedSource=!localMatched&&candidates.some(row=>row.content_match||(book.file_md5&&row.file_md5===book.file_md5)||(book.text_md5&&row.text_md5===book.text_md5));
       const matchedRow = localMatched
         ? (candidates.find(row => String(row.id) === String(book.local_book_id)) ||
            candidates.find(row => row.content_match) || candidates[0])
@@ -4798,7 +4914,7 @@
       const localTag = localMatched
         ? '<span class="ok">本地：' + esc((matchedRow && matchedRow.name) || '') +
           matchLabel + '</span>'
-        : candidates.some(row => row.match_reason === 'work_id')
+        : relatedSource?'<span>本地有同源旧分句</span>':candidates.some(row => row.match_reason === 'work_id')
           ? '<span>本地有其他版本</span>' : '<span>本地没有</span>';
       const dlChapters = Number(book.downloadable_chapters) || 0;
       let hint = '';
@@ -4836,7 +4952,7 @@
             'data-browse-download-all="' + esc(book.book_id) + '"' +
             (busy ? ' disabled' : '') +
             ' title="下载电子书和对应的全部朗读数据到本地书库">' +
-            (busy ? '正在下载…' : '下载全部内容到本地服务') + '</button>'
+            (busy?'正在下载…':relatedSource?'同步当前正文并下载全部':'下载全部内容到本地服务') + '</button>'
           : '') +
         '</div>';
     }).join('');
@@ -4862,67 +4978,106 @@
     await loadBrowseDetail(!!preserveSelection);
   }
 
+  async function browsePhase(path,signal){
+    const res=await fetch(path,{cache:'no-store',signal});
+    if([404,405].includes(res.status))return {legacy:true};
+    let data;try{data=await res.json();}catch(e){throw new Error('朗读服务返回无效统计');}
+    if(!res.ok){const err=new Error(data.error||data.message||String(res.status));err.status=res.status;throw err;}
+    return data;
+  }
+  function acceptBrowseDetail(b,data,preserveChapters,preserveVoices){
+    b.detail=data;b.localBooks=data.local_books||b.localBooks;
+    b.localBookId=data.local?.book_id?String(data.local.book_id):'';
+    const chapters=data.chapters||[],variants=data.remote_book?.voices||[];
+    const selectable=new Set(chapters.filter(row=>row.local_index!=null).map(row=>Number(row.local_index)));
+    b.selectedChapters=preserveChapters?new Set([...b.selectedChapters].filter(i=>selectable.has(i))):selectable;
+    const voiceIds=new Set(variants.map(row=>row.variant_id));
+    b.selectedVoices=preserveVoices?new Set([...b.selectedVoices].filter(id=>voiceIds.has(id))):
+      new Set(variants.filter(row=>row.stats_known!==false&&((row.done_chapters||0)>0||(row.chunks_done||0)>0)).map(row=>row.variant_id));
+  }
   async function loadBrowseDetail(preserveSelection) {
-    const b = S.browse;
-    if (!b || !b.bookId) return;
-    const token = ++b.requestToken;
-    b.loading = true;
-    $('#browseBookInfo').innerHTML = '<div class="row"><span>正在读取服务端章节…</span></div>';
-    $('#browseVoices').innerHTML = '';
-    $('#browseChapters').innerHTML = '<div class="sync-empty">读取中…</div>';
-    $('#btnBrowseDownload').disabled = true;
-    $('#btnBrowseDownloadOnly').disabled = true;
-    $('#btnBrowseDelete').disabled = true;
-    $('#browseError').hidden = true;
-    try {
-      const params = new URLSearchParams();
-      if (b.localBookId) params.set('local_book_id', b.localBookId);
-      const data = await api('/api/library/services/' + encodeURIComponent(b.service.id) +
-        '/browse/' + encodeURIComponent(b.bookId) + '?' + params.toString());
-      if (token !== b.requestToken) return;
-      b.detail = data;
-      b.localBooks = data.local_books || b.localBooks;
-      // 以服务端重新匹配的结果为准：本地记录被删除后旧 id 不能再沿用。
-      if (data.local && data.local.book_id && !data.local.error) {
-        b.localBookId = String(data.local.book_id);
-      } else if (!data.local || data.local.error) {
-        b.localBookId = '';
+    const b=S.browse;if(!b||!b.bookId||!$('#browseDialog').open)return;
+    if(b.detailController)b.detailController.abort();
+    const token=++b.requestToken,controller=new AbortController();b.detailController=controller;
+    const valid=()=>S.browse===b&&token===b.requestToken&&!controller.signal.aborted&&$('#browseDialog').open;
+    b.loading=true;b.statsLoading=false;b.statsPatching=false;b.statsError='';
+    b.chaptersTouched=!!preserveSelection;b.voicesTouched=!!preserveSelection;
+    b.detail=null;
+    $('#browseBookInfo').innerHTML='<div class="row"><span>正在读取服务端章节目录…</span></div>';
+    $('#browseVoices').innerHTML='';$('#browseChapters').innerHTML='<div class="sync-empty">目录读取中…</div>';
+    $('#browseMatchHint').textContent='';$('#browseChapterHint').textContent='';$('#browseSelectedLabel').textContent='目录读取中';
+    $('#btnBrowseDownload').disabled=true;$('#btnBrowseDownloadOnly').disabled=true;$('#btnBrowseDelete').disabled=true;$('#browseError').hidden=true;
+    const base='/api/library/services/'+encodeURIComponent(b.service.id)+'/browse/'+encodeURIComponent(b.bookId);
+    const params=new URLSearchParams();if(b.localBookId)params.set('local_book_id',b.localBookId);
+    const fallback=async()=>{const data=await api(base+'?'+params.toString(),{signal:controller.signal});
+      if(!valid())return;b.loading=false;b.statsLoading=false;b.statsError='';acceptBrowseDetail(b,data,b.chaptersTouched,b.voicesTouched);renderBrowseDetail();};
+    try{
+      const data=await browsePhase(base+'/directory?'+params,controller.signal);
+      if(!valid())return;if(data.legacy){await fallback();return;}
+      if(!data.directory_only||!data.geometry_token)throw new Error('服务端目录身份未确认');
+      acceptBrowseDetail(b,data,b.chaptersTouched,b.voicesTouched);
+      b.loading=false;b.statsLoading=true;renderBrowseDetail();
+      // Paint the complete, selectable chapter directory before scanning audio.
+      await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
+      if(!valid())return;
+      const check=new URLSearchParams({geometry_token:data.geometry_token});
+      if(data.local?.book_id)check.set('local_book_id',data.local.book_id);
+      if(data.local?.revision)check.set('local_revision',data.local.revision);
+      let final=null;
+      for(let attempt=0;attempt<80&&valid();attempt++){
+        const response=await browsePhase(base+'/matrix?'+check,controller.signal);
+        if(!valid())return;if(!response.busy){final=response;break;}
+        await new Promise(resolve=>setTimeout(resolve,Math.max(100,Number(response.retry_after_ms)||350)));
       }
-      b.loading = false;
-      const chapters = data.chapters || [];
-      const variants = (data.remote_book && data.remote_book.voices) || [];
-      if (preserveSelection) {
-        const selectable = new Set(
-          chapters.filter(row => row.local_index != null).map(row => Number(row.local_index))
-        );
-        b.selectedChapters = new Set(
-          Array.from(b.selectedChapters).filter(index => selectable.has(Number(index)))
-        );
-        const variantIds = new Set(variants.map(row => row.variant_id));
-        b.selectedVoices = new Set(
-          Array.from(b.selectedVoices).filter(id => variantIds.has(id))
-        );
-      } else {
-        b.selectedChapters = new Set(
-          chapters.filter(row => row.local_index != null).map(row => Number(row.local_index))
-        );
-        b.selectedVoices = new Set(
-          variants.filter(row => (row.done_chapters || 0) > 0 || (row.chunks_done || 0) > 0)
-            .map(row => row.variant_id)
-        );
-      }
-      renderBrowseDetail();
-    } catch (err) {
-      if (token !== b.requestToken) return;
-      b.loading = false;
-      $('#browseBookInfo').innerHTML = '';
-      $('#browseChapters').innerHTML = '<div class="sync-empty">读取失败</div>';
-      $('#browseError').textContent = '读取服务端书籍失败：' + err.message;
-      $('#browseError').hidden = false;
-    }
+      if(!valid())return;if(!final)throw new Error('其他书籍正在核验，点击刷新重试');
+      if(final.legacy){await fallback();return;}
+      if(final.geometry_token!==data.geometry_token)throw new Error('书籍版本已变化，请刷新目录');
+      acceptBrowseDetail(b,final,b.chaptersTouched,b.voicesTouched);
+      b.statsLoading=false;b.statsError=final.stats_known===false?'有音色统计未确认，请刷新重试':'';
+      renderBrowseDetail(true);
+    }catch(err){
+      if(!valid())return;b.loading=false;b.statsLoading=false;b.statsPatching=false;b.statsError=err.message;
+      if(!b.detail){$('#browseBookInfo').innerHTML='';$('#browseChapters').innerHTML='<div class="sync-empty">目录读取失败</div>';}
+      $('#browseError').textContent=(b.detail?'目录已显示，朗读统计未确认：':'读取服务端书籍失败：')+err.message;
+      $('#browseError').hidden=false;updateBrowseSelection();$('#btnBrowseRefresh').disabled=false;
+    }finally{if(valid()&&b.detailController===controller)b.detailController=null;}
   }
 
-  function renderBrowseDetail() {
+  function browseChapterMarkup(row,b){
+    const localIndex=row.local_index,selectable=localIndex!=null,checked=selectable&&b.selectedChapters.has(Number(localIndex))?' checked':'';
+    const cells=(row.voices||[]).filter(cell=>Number(cell.chunks_done)>0);
+    const voiceTags=row.stats_known===false?'<span class="tag accent">'+(b.statsError?'服务端统计未确认':'服务端朗读统计中')+'</span>':cells.map(cell=>
+      '<span class="tag ok" title="'+esc(cell.variant_id)+'">'+esc(cell.voice_name||cell.voice_id)+' · '+(cell.chunks_done||0)+'/'+(cell.chunks_total||0)+'</span>').join('')||'<span class="tag">还没有音频</span>';
+    const localTags=row.mapping_known===false?'<span class="tag accent">本地章节待核对</span>':selectable&&row.local_stats_known===false?'<span class="tag accent">本地语料待统计</span>':(row.local_voices||[]).map(cell=>
+      '<span class="tag">本地 '+esc(cell.voice_name||cell.voice_id)+' · '+(cell.chunks||0)+' 块</span>').join('');
+    const tag=selectable?'<span class="tag ok browse-chapter-match">本地第 '+(Number(localIndex)+1)+' 章</span>':
+      '<span class="tag browse-chapter-match">'+(row.mapping_known===false?'本地章节待核对':'章节 md5 未对上')+'</span>';
+    return '<label class="sync-chapter'+(selectable?'':' disabled')+'" data-browse-remote-index="'+Number(row.index)+'">'+
+      '<input type="checkbox" data-browse-chapter="'+(selectable?Number(localIndex):'')+'"'+checked+(selectable?'':' disabled')+'>'+
+      '<span class="info"><strong>服务端第 '+(Number(row.index)+1)+' 章'+(row.title?' · '+esc(row.title):'')+'</strong>'+
+      '<span class="sub"><span class="voices-matrix">md5 '+esc(String(row.md5||'').slice(0,12))+'…</span>'+voiceTags+localTags+'</span></span>'+tag+'</label>';
+  }
+  async function patchBrowseChapters(b,chapters){
+    const token=b.requestToken,box=$('#browseChapters'),nodes=new Map([...box.querySelectorAll('[data-browse-remote-index]')].map(el=>[Number(el.dataset.browseRemoteIndex),el]));
+    if(nodes.size!==chapters.length){box.innerHTML=chapters.map(row=>browseChapterMarkup(row,b)).join('');b.statsPatching=false;updateBrowseSelection();return;}
+    b.statsPatching=true;updateBrowseSelection();
+    for(let offset=0;offset<chapters.length;offset+=128){
+      if(S.browse!==b||b.requestToken!==token||!$('#browseDialog').open)return;
+      for(const row of chapters.slice(offset,offset+128)){
+        const old=nodes.get(Number(row.index));if(!old)continue;
+        const tmp=document.createElement('template');tmp.innerHTML=browseChapterMarkup(row,b);const next=tmp.content.firstElementChild;
+        const input=old.querySelector('input'),incoming=next.querySelector('input');
+        input.dataset.browseChapter=incoming.dataset.browseChapter;input.checked=incoming.checked;input.disabled=incoming.disabled;
+        old.classList.toggle('disabled',next.classList.contains('disabled'));
+        old.querySelector('.info .sub').replaceWith(next.querySelector('.info .sub'));
+        old.querySelector('.browse-chapter-match').replaceWith(next.querySelector('.browse-chapter-match'));
+      }
+      if(offset+128<chapters.length)await new Promise(resolve=>setTimeout(resolve,0));
+    }
+    if(S.browse===b&&b.requestToken===token){b.statsPatching=false;updateBrowseSelection();}
+  }
+
+  function renderBrowseDetail(progressive=false) {
     const b = S.browse;
     const d = b && b.detail;
     if (!d) return;
@@ -4949,66 +5104,39 @@
     } else {
       $('#browseVoices').innerHTML = variants.map(voice => {
         const checked = b.selectedVoices.has(voice.variant_id) ? ' checked' : '';
-        const hasData = (voice.done_chapters || 0) > 0 || (voice.chunks_done || 0) > 0;
+        const voiceKnown=voice.stats_known!==false;
+        const hasData=voiceKnown&&((voice.done_chapters||0)>0||(voice.chunks_done||0)>0);
         return '<label class="voice-row">' +
           '<input type="checkbox" data-browse-voice="' + esc(voice.variant_id) + '"' + checked + '>' +
             '<span class="info"><strong>' + esc(voice.voice_name || voice.voice_id || voice.variant_id) + '</strong>' +
             '<span class="sub"><span>' + esc(voice.variant_id || voice.voice_id || '') + '</span>' +
-              '<span>' + esc(hasData
+              '<span>' + esc(!voiceKnown?'朗读统计中…':hasData
                 ? '已生成 ' + (voice.done_chapters || 0) + ' 章 · ' + (voice.chunks_done || 0) + ' 块'
                 : '还没有生成') + '</span>' +
               '<span>语速 ' + esc(String(voice.speed || 1)) + '</span>' +
             '</span>' +
           '</span>' +
-          (hasData ? '<span class="tag ok">可下载</span>' : '<span class="tag">未生成</span>') +
+          (!voiceKnown?'<span class="tag accent">待核验</span>':hasData?'<span class="tag ok">可下载</span>':'<span class="tag">未生成</span>') +
         '</label>';
       }).join('');
     }
 
-    if (!chapters.length) {
-      $('#browseChapters').innerHTML = '<div class="sync-empty">这本书没有已登记的章节</div>';
-    } else {
-      $('#browseChapters').innerHTML = chapters.map(row => {
-        const localIndex = row.local_index;
-        const selectable = localIndex != null;
-        const checked = selectable && b.selectedChapters.has(Number(localIndex)) ? ' checked' : '';
-        const cells = (row.voices || []).filter(cell => Number(cell.chunks_done) > 0);
-        const voiceTags = cells.map(cell =>
-          '<span class="tag ok" title="' + esc(cell.variant_id) + '">' +
-            esc(cell.voice_name || cell.voice_id) + ' · ' + (cell.chunks_done || 0) +
-            '/' + (cell.chunks_total || 0) + '</span>'
-        ).join('') || '<span class="tag">还没有音频</span>';
-        const localTags = (row.local_voices || []).map(cell =>
-          '<span class="tag">本地 ' + esc(cell.voice_name || cell.voice_id) + ' · ' +
-            (cell.chunks || 0) + ' 块</span>'
-        ).join('');
-        const tag = selectable
-          ? '<span class="tag ok">本地第 ' + (Number(localIndex) + 1) + ' 章</span>'
-          : '<span class="tag">章节 md5 未对上</span>';
-        return '<label class="sync-chapter' + (selectable ? '' : ' disabled') + '">' +
-          '<input type="checkbox" data-browse-chapter="' + (selectable ? Number(localIndex) : '') + '"' +
-            checked + (selectable ? '' : ' disabled') + '>' +
-          '<span class="info"><strong>服务端第 ' + (Number(row.index) + 1) + ' 章' +
-            (row.title ? ' · ' + esc(row.title) : '') + '</strong>' +
-            '<span class="sub"><span class="voices-matrix">md5 ' +
-              esc(String(row.md5 || '').slice(0, 12)) + '…</span>' +
-              voiceTags + localTags +
-            '</span>' +
-          '</span>' + tag + '</label>';
-      }).join('');
-    }
+    if(!chapters.length){$('#browseChapters').innerHTML='<div class="sync-empty">这本书没有已登记的章节</div>';b.statsPatching=false;}
+    else if(progressive)void patchBrowseChapters(b,chapters);
+    else $('#browseChapters').innerHTML=chapters.map(row=>browseChapterMarkup(row,b)).join('');
 
     const hint = $('#browseMatchHint');
     if (!local) {
       hint.textContent = '没有找到内容 md5 匹配的本地书籍，无法下载';
     } else if (local.error) {
       hint.innerHTML = '<span style="color:var(--danger)">' + esc(local.error) + '</span>';
+    } else if(local.mapping_known===false){
+      hint.textContent='本地《'+(local.name||'')+'》章节身份待核对';
     } else {
       hint.textContent = '本地《' + (local.name || '') + '》对上 ' +
         (local.chapters_matched || 0) + '/' + (local.chapters_total || 0) + ' 章' +
         (local.aligned ? '（整本一致）' :
-          local.match_kind === 'source_md5' ? '（源文件内容一致，按章节序号对齐）' :
-          local.match_kind === 'chapter_md5+source_md5' ? '（按章节 md5 + 源文件内容对齐）' :
+          local.source_identity_match&&!local.aligned?'（同源分句版本不同；仅精确章节MD5可匹配，必要时在左侧同步当前正文再下载）':
           !local.chapters_matched ? '（章节 md5 未匹配，无法下载）' : '');
     }
     updateBrowseSelection();
@@ -5075,7 +5203,9 @@
     $('#browseSelectedLabel').textContent = '已选 ' + selected.length + ' 章';
     const local = b.detail.local || {};
     const download = $('#btnBrowseDownload');
-    const stats = (selected.length && b.selectedVoices.size)
+    const known=b.detail.stats_known!==false&&!b.statsLoading&&!b.statsPatching&&!b.statsError;
+    const localKnown=!local.error&&local.local_stats_known!==false&&local.mapping_known!==false;
+    const stats = (known&&localKnown&&selected.length&&b.selectedVoices.size)
       ? browseSelectionStats(selected, b.selectedVoices)
       : null;
     const allLocal = !!stats && stats.total > 0 && stats.local >= stats.total;
@@ -5088,10 +5218,11 @@
       (row.local_voices || []).some(cell => selectedVoiceIds.has(cell.voice_id))
     );
     const busy = browseLocalBookBusy(b.localBookId);
-    download.disabled = b.loading || !b.localBookId ||
+    download.disabled = !known||!localKnown||b.loading || !b.localBookId ||
       !selected.length || !b.selectedVoices.size || allLocal;
     let disabledReason = '';
-    if (!b.loading) {
+    if(!known||!localKnown)disabledReason=b.statsError||'朗读数据/本地章节尚未核验完成';
+    else if (!b.loading) {
       if (!b.localBookId) disabledReason = '没有找到内容 md5 / 章节 md5 匹配的本地书籍，无法下载';
       else if (!selected.length) disabledReason = '先勾选要下载的章节（章节 md5 未对上的会被禁用）';
       else if (!b.selectedVoices.size) disabledReason = '先勾选要下载的音色';
@@ -5103,7 +5234,7 @@
       ? '已全部下载到本地'
       : (count ? '下载所选（' + count + ' 个音色）' : '下载所选');
     const onlyDownload = $('#btnBrowseDownloadOnly');
-    onlyDownload.disabled = b.loading || !b.localBookId ||
+    onlyDownload.disabled = !known||!localKnown||b.loading || !b.localBookId ||
       !selected.length || !b.selectedVoices.size ||
       !stats || !stats.canDownload;
     let onlyReason = '';
@@ -5114,7 +5245,7 @@
     }
     onlyDownload.title = onlyReason || '只下载服务端已经有的朗读数据，不触发合成';
     const del = $('#btnBrowseDelete');
-    del.disabled = b.loading || busy || !b.localBookId ||
+    del.disabled = !known||!localKnown||b.loading || busy || !b.localBookId ||
       !selected.length || !b.selectedVoices.size || !canDelete;
     del.title = busy
       ? '这本书还有下载任务在运行，等完成或取消后再删除'
@@ -5122,10 +5253,11 @@
         ? '删除所选音色在所选章节下的本地朗读数据'
         : '所选音色在所选章节下没有本地朗读数据');
     $$('#browseVoices input[data-browse-voice]').forEach(cb => { cb.disabled = !!b.loading; });
-    $$('#browseChapters input[data-browse-chapter]').forEach(cb => { cb.disabled = !!b.loading; });
+    $$('#browseChapters input[data-browse-chapter]').forEach(cb=>{cb.disabled=!!b.loading||cb.dataset.browseChapter==='';});
     $('#btnBrowseRefresh').disabled = !!b.loading;
     const hint = $('#browseChapterHint');
-    if (stats) {
+    if(!known||!localKnown){hint.textContent=b.statsError?'朗读统计未确认 · 点击刷新重试':b.statsPatching?'统计已返回，正在更新列表…':!localKnown&&!b.statsLoading?'本地章节或语料未确认':'章节目录已加载 · 正在后台核验朗读数据…';hint.title=hint.textContent;}
+    else if (stats) {
       const unit = stats.voices > 1 ? '项' : '章';
       const total = stats.voices > 1 ? selected.length : stats.total;
       let text = '共 ' + total + ' 章' +
@@ -5347,7 +5479,7 @@
       else if (now - entry.finishedAt > 12000) delete S.browseTasks.jobs[id];
     });
     renderBrowseTasks();
-    if (refreshDetail && S.browse && S.browse.detail) {
+    if (refreshDetail && S.browse && S.browse.detail && dialogOpen) {
       try { await loadBrowseDetail(true); } catch (e) {}
       renderBrowseTasks();
     }
@@ -5366,7 +5498,7 @@
 
   async function startBrowseDownload(downloadOnly) {
     const b = S.browse;
-    if (!b || !b.detail || b.loading) return;
+    if(!b||!b.detail||b.loading||b.statsLoading||b.statsPatching||b.statsError||b.detail.stats_known===false||b.detail.local?.local_stats_known===false||b.detail.local?.mapping_known===false)return;
     if (!b.localBookId) {
       toast('没有找到内容 md5 / 章节 md5 匹配的本地书籍，请先把同一本书导入书库', true);
       return;
@@ -5498,7 +5630,7 @@
 
   async function deleteBrowseSelected() {
     const b = S.browse;
-    if (!b || b.loading || !b.detail) return;
+    if(!b||!b.detail||b.loading||b.statsLoading||b.statsPatching||b.statsError||b.detail.stats_known===false||b.detail.local?.local_stats_known===false||b.detail.local?.mapping_known===false)return;
     if (!b.localBookId) {
       toast('没有找到内容 md5 / 章节 md5 匹配的本地书籍', true);
       return;
@@ -5570,7 +5702,8 @@
   }
 
   function closeBrowseDialog() {
-    // 关闭对话框不打断后台任务，也不弹确认；可以随时重新打开「查看」继续查看进度。
+    // Only cancel the read-only detail request, never a download/synthesis job.
+    if(S.browse){S.browse.detailController?.abort();S.browse.requestToken++;S.browse.refreshSerial=(S.browse.refreshSerial||0)+1;S.browse.loading=false;S.browse.statsLoading=false;S.browse.statsPatching=false;}
     return true;
   }
 
@@ -5593,13 +5726,15 @@
   $('#browseVoices').addEventListener('change', e => {
     const cb = e.target.closest('input[data-browse-voice]');
     if (!cb || !S.browse) return;
+    S.browse.voicesTouched=true;
     if (cb.checked) S.browse.selectedVoices.add(cb.dataset.browseVoice);
     else S.browse.selectedVoices.delete(cb.dataset.browseVoice);
     updateBrowseSelection();
   });
   $('#browseChapters').addEventListener('change', e => {
     const cb = e.target.closest('input[data-browse-chapter]');
-    if (!cb || !S.browse || !cb.value) return;
+    if (!cb || !S.browse || cb.dataset.browseChapter==='') return;
+    S.browse.chaptersTouched=true;
     const index = Number(cb.dataset.browseChapter);
     if (!Number.isFinite(index)) return;
     if (cb.checked) S.browse.selectedChapters.add(index);
@@ -5609,16 +5744,18 @@
   $('#browseAllChapters').addEventListener('change', e => {
     const b = S.browse;
     if (!b || !b.detail) return;
+    b.chaptersTouched=true;
     const selectable = (b.detail.chapters || []).filter(row => row.local_index != null);
     selectable.forEach(row => {
       const index = Number(row.local_index);
       if (e.target.checked) b.selectedChapters.add(index);
       else b.selectedChapters.delete(index);
     });
-    renderBrowseDetail();
+    $$('#browseChapters input[data-browse-chapter]').forEach(cb=>{if(cb.dataset.browseChapter!=='')cb.checked=b.selectedChapters.has(Number(cb.dataset.browseChapter));});
+    updateBrowseSelection();
   });
   $('#btnBrowseRefresh').addEventListener('click', () => {
-    if (S.browse && !S.browse.loading) loadBrowseBooks();
+    if(S.browse&&!S.browse.loading)void refreshBrowseRightFirst();
   });
   $('#btnBrowseDownload').addEventListener('click', () => startBrowseDownload(false));
   $('#btnBrowseDownloadOnly').addEventListener('click', () => startBrowseDownload(true));
@@ -5874,7 +6011,7 @@
 
   // 定时静默刷新（有对话框打开时不打断）
   setInterval(() => {
-    if (document.visibilityState === 'visible' && !$('dialog[open]')) load(true);
+    if (document.visibilityState === 'visible' && !detailRunning && !$('dialog[open]')) load(true);
   }, 30000);
 })();
 </script>

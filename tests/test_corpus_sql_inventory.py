@@ -90,6 +90,26 @@ class CorpusSQLTests(unittest.TestCase):
         self.assertEqual(self.pc.valid_many(manifests[:3],cached=False),[False]*3)
         self.assertFalse(pool.validate(recipe))
 
+    def test_published_browse_matrix_matches_status_and_omits_pending(self):
+        from novel_tts.platform import audio
+        wave=self.lib.chunk_audio_path("sqlbooka",self.var,0,0,"wav")
+        wave.parent.mkdir(parents=True,exist_ok=True);audio.save_wav(wave,self.pcm,24000)
+        h=self.lib._hash_sentences(self.lines)
+        self.lib._write_summary("sqlbooka",self.var,0,{"hash":h,"chunks":{"0":{"first":0,"count":3,"hash":h,"bytes":wave.stat().st_size,"duration_ms":100}}})
+        self.lib._touch_variant("sqlbooka",self.var)
+        status=self.client.get("/api/v1/reader/books/sqlbooka/status?voice="+self.var).json()
+        with (patch.object(self.lib.corpus_inventory,"state",side_effect=AssertionError("published browse scanned pending")),
+              patch.object(self.lib,"_partial_stats",side_effect=AssertionError("published browse walked partial files"))):
+            data=self.client.get(self.base,params={"published_only":True})
+        self.assertEqual(data.status_code,200,data.text);result=data.json();self.assertTrue(result["published_only"])
+        self.assertEqual(result["voices"][0]["chunks_done"],1)
+        cells=result["voices"][0]["chapters"]
+        for row in status["chapters"]:
+            self.assertEqual(cells[str(row["index"])],{k:row[k] for k in ("chunks_done","chunks_total","duration_ms","bytes","ready")})
+            self.assertNotIn("checkpoint_parts",cells[str(row["index"])])
+        directory=self.client.get(self.base,params={"directory_only":True}).json()
+        self.assertEqual(directory["chapters"],result["chapters"]);self.assertFalse(directory["stats_known"])
+
     def test_mixed_inventory_list_without_blob_and_preview(self):
         self.put(self.a,2,wrong=True);self.put(self.checkpoint("sqlbooka",1,group="wrong-group"),0)
         old=self.a.pool._checkpoint_connection

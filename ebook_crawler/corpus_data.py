@@ -69,6 +69,8 @@ def _canonical_fingerprints(service,work,revision):
         row=db.execute("SELECT * FROM books WHERE id=?",(work,)).fetchone()
         if row is None or not _complete(row):return None
         book=dict(row);text=render_book_text(book,service.db.get_all_chapters(work,connection=db))
+        pinned=db.execute("SELECT contract FROM canonical_split_overrides WHERE work_id=?",(work,)).fetchone()
+        if pinned:ALGORITHM="book-id-v2:"+pinned[0]
     actual=hashlib.sha256((ALGORITHM+"\0"+text).encode("utf8")).hexdigest()
     actual=hashlib.sha256((actual+"\0"+book["title"]).encode("utf8")).hexdigest()
     if actual!=revision:raise ApiError("authority revision changed",409)
@@ -87,7 +89,7 @@ def _authority_rows_readonly(server):
     with svc.db._connection() as db:
         db.execute("BEGIN")
         for b in db.execute("SELECT id,total_chapters,crawled_chapters,title FROM books ORDER BY id").fetchall():
-            if _complete(b) and not db.execute("SELECT 1 FROM canonical_identity WHERE work_id=? AND algorithm=?",(b["id"],ALGORITHM)).fetchone():
+            if _complete(b) and not db.execute("SELECT 1 FROM canonical_identity WHERE work_id=? AND (algorithm=? OR EXISTS(SELECT 1 FROM canonical_split_overrides WHERE work_id=?))",(b["id"],ALGORITHM,b["id"])).fetchone():
                 # Identity is not available without reprocessing. Fail closed until the normal authority refreshes it.
                 items.append(dict(work_id=b["id"],title=b["title"],name=b["title"],book_id=None,book_md5=None,complete=False,identity_pending=True));continue
             items.append(_snapshot(svc,b["id"],db,body=False))

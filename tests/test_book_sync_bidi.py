@@ -115,8 +115,20 @@ class BidirectionalBookSync(ApiTestBase):
                 c=CDP(ws); c.call("Page.enable"); c.call("Runtime.enable")
                 c.call("Page.navigate",url=self.base_url+"/static/sync.html")
                 c.until("document.querySelector('#handshake') && typeof document.querySelector('#connect').onsubmit==='function'")
+                # Typed address survives a new visit; old history is a fallback, not an automatic connection.
+                c.js("localStorage.setItem('syncTargets',JSON.stringify(['http://user:secret@10.0.0.1:8111','10.0.1.8:8111'])); localStorage.removeItem('syncLastTarget')")
+                c.call("Page.reload")
+                c.until("document.querySelector('#address')?.value==='10.0.1.8:8111'")
+                self.assertTrue(c.js("document.querySelector('#books').hidden && !localStorage.getItem('syncTargets').includes('secret')"))
+                c.js("document.querySelector('#address').value='192.168.7.2:8111'; document.querySelector('#address').dispatchEvent(new Event('input'))")
+                c.js("document.querySelector('#address').value='http://user:password@192.168.7.3:8111/?token=secret'; document.querySelector('#address').dispatchEvent(new Event('input')); document.querySelector('#address').dispatchEvent(new Event('change'))")
+                self.assertEqual(c.js("localStorage.getItem('syncLastTarget')"),"192.168.7.2:8111")
+                c.call("Page.reload")
+                c.until("document.querySelector('#address')?.value==='192.168.7.2:8111'")
+                self.assertTrue(c.js("document.querySelector('#books').hidden && performance.getEntriesByType('resource').every(e=>!e.name.includes('/api/sync/connect'))"))
                 c.js("document.querySelector('#address').value="+json.dumps(self.peer.base_url)+"; document.querySelector('#handshake').click()")
                 c.until("!document.querySelector('#books').hidden")
+                self.assertEqual(c.js("localStorage.getItem('syncLastTarget')"),self.peer.base_url)
                 for op,label in (("send","远端已经拥有"),("pull","本地已经拥有")):
                     area="#"+op+"-panel"
                     code="s=>document.querySelector("+json.dumps(area)+"+' '+s)"

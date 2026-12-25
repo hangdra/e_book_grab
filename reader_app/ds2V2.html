@@ -8617,6 +8617,7 @@
   function jumpToBookmark(id) {
     const target = loadBookmarks().find(b => b.id === id);
     if (!target) { toast('这条书签已经不存在'); renderBookmarkList(); return; }
+    if (target.split_migration_unresolved) { toast('分句已更新，此书签原句需重新确认；已保留原书签。'); return; }
     const chapter = Number(target.chapter);
     if (!Number.isFinite(chapter) || chapter < 0 || chapter >= state.chapters.length) {
       toast('书签所在章节已经不存在');
@@ -8632,7 +8633,10 @@
     if (Number.isInteger(stored) && sentences[stored] && sentences[stored].text === wanted) {
       idx = stored;
     }
-    if (idx < 0) idx = sentences.findIndex(s => s.text === wanted);
+    if (idx < 0) {
+      const matches = sentences.map((s,i)=>s.text===wanted?i:-1).filter(i=>i>=0);
+      if(matches.length===1) idx=matches[0];
+    }
     if (idx < 0) {
       toast('这条书签对应的句子在章节里找不到了');
       return;

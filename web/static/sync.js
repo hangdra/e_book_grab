@@ -4,15 +4,42 @@
   const source = location.host;
   el("source").textContent = source;
   let connection = null, busy = false;
+  // Keep only the exact, valid LAN IPv4 address the user entered. Never
+  // persist credentials, token-bearing URLs, connection objects or requests.
+  const lastTargetKey = "syncLastTarget";
+  function validTarget(raw) {
+    const value = String(raw || "").trim();
+    const m = /^(?:http:\/\/)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d+))?\/?$/i.exec(value);
+    if (!m) return "";
+    const octets = m.slice(1, 5).map(Number);
+    if (octets.some((n, i) => n > 255 || String(n) !== m[i + 1])) return "";
+    const [a, b] = octets;
+    if (!(a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))) return "";
+    if (m[5] && (+m[5] < 1 || +m[5] > 65535)) return "";
+    return value;
+  }
+  function rememberTarget(raw) {
+    const value = validTarget(raw);
+    if (!value) return false;
+    try { localStorage.setItem(lastTargetKey, value); } catch { /* Storage disabled. */ }
+    return true;
+  }
   function recent(base) {
     try {
       const previous = JSON.parse(localStorage.getItem("syncTargets") || "[]");
-      const targets = [...new Set([base, ...previous].filter(Boolean))].slice(0, 8);
+      const targets = [...new Set([base, ...(Array.isArray(previous) ? previous : [])].map(validTarget).filter(Boolean))].slice(0, 8);
       el("history").replaceChildren(...targets.map(value => new Option(value, value)));
-      if (base) localStorage.setItem("syncTargets", JSON.stringify(targets));
-    } catch { /* Browser storage may be disabled. */ }
+      if ((base && validTarget(base)) || JSON.stringify(previous) !== JSON.stringify(targets)) localStorage.setItem("syncTargets", JSON.stringify(targets));
+      return targets;
+    } catch { return []; }
   }
-  recent();
+  const historyTargets = recent();
+  try {
+    const saved = localStorage.getItem(lastTargetKey), valid = validTarget(saved);
+    if (saved && !valid) localStorage.removeItem(lastTargetKey);
+    address.value = valid || historyTargets[0] || "";
+  } catch { address.value = historyTargets[0] || ""; }
+
 
   async function api(path, data) {
     const response = await fetch("/api/sync/" + path, {
@@ -101,13 +128,14 @@
       update(p);
     }
   }
-  address.oninput = () => {connection = null; books.hidden = true; status.textContent = "";};
+  address.oninput = () => {rememberTarget(address.value); connection = null; books.hidden = true; status.textContent = "";};
+  address.onchange = () => rememberTarget(address.value);
   el("connect").onsubmit = async event => {
     event.preventDefault(); if (busy) return;
     address.oninput(); lock(true); status.className = ""; status.textContent = "正在连接并比对两端正文…";
     try {
       connection = await api("connect", {address: address.value, bidirectional:true});
-      showCatalog(connection, false); recent(connection.address);
+      showCatalog(connection, false); if (!rememberTarget(address.value)) rememberTarget(connection.address); recent(connection.address);
       status.textContent = "已比对 · " + connection.address; books.hidden = false;
     } catch (error) {
       connection = null; status.className = "error"; status.textContent = error.message;

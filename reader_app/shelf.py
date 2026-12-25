@@ -71,7 +71,7 @@ def split_document(text):
     return parsed["volumes"], rows, text[cursor:]
 
 
-def replace_sentence(body, pos, old, new, action="replace"):
+def replace_sentence(body, pos, old, new, action="replace",pinned=None):
     if action not in ("replace", "before", "after", "delete", "chapter"):
         raise ApiError(400, "未知的正文编辑操作")
     if not isinstance(new, str) or (new != "" if action == "delete" else not new.strip()):
@@ -81,7 +81,7 @@ def replace_sentence(body, pos, old, new, action="replace"):
         return new
     if type(pos) is not int or pos < 0:
         raise ApiError(400, "句子位置无效")
-    before = bookid.chapter_sentences({"text": body})
+    before = pinned if pinned is not None else bookid.chapter_sentences({"text": body})
     if pos >= len(before) or before[pos] != old:
         raise ApiError(409, "原句已变更，请重新打开章节")
     cursor = 0
@@ -147,7 +147,7 @@ class Shelf(Library):
         # Retain compact identity metadata, never an entire second in-memory book
         # per canonical row.
         self._canonical_rows[snap["work_id"]]={k:v for k,v in snap.items()
-                                              if k not in ("text","parsed","chapters","volumes")}
+                                              if k not in ("text","parsed","chapters","volumes","registered_chapters","split_offsets")}
 
     def _snapshot_for(self,book):
         snap=self._canonical_call("canonical_snapshot",self._canonical_ref(book))
@@ -181,10 +181,33 @@ class Shelf(Library):
         return summary
 
     def _canonical_payload(self,snap):
-        out={k:snap.get(k) for k in ("work_id","book_id","tts_book_id","book_md5","revision","complete","ready","status")}
+        out={k:snap.get(k) for k in ("work_id","book_id","tts_book_id","book_md5","revision","complete","ready","status","book_id_contract","splitter_signature","remote_split")}
         if not out["complete"]:
             out.update(book_id=None,tts_book_id=None,book_md5=None)
         return out
+
+    @staticmethod
+    def _verified_persisted_identity(snap,prior):
+        """Reuse a durable derived chapter summary only for the exact SQL revision."""
+        content=(prior or {}).get("content") or {}
+        contract=snap.get("book_id_contract") or {}
+        try:
+            current=bool(snap.get("complete") and snap.get("revision") and snap.get("book_md5")
+                and prior.get("canonical_ref")==snap.get("work_id")
+                and prior.get("revision")==snap["revision"] and prior.get("book_id")==snap["book_id"]
+                and prior.get("book_md5")==snap["book_md5"] and content.get("book_md5")==snap["book_md5"]
+                and content.get("book_id_candidate")==snap["book_id"]
+                and content.get("file_md5")==snap.get("file_md5") and content.get("text_md5")==snap.get("text_md5")
+                and int(content.get("file_size"))==int(snap.get("size"))
+                and content.get("id_version")==snap.get("id_version")==2
+                and content.get("md5_version")==contract.get("md5_version",bookid.MD5_VERSION)
+                and content.get("splitter_version")==contract.get("splitter_version",bookid.SPLITTER_VERSION)
+                and (not snap.get("remote_split") or content.get("book_id_contract")==contract)
+                and content.get("splitter_signature")==snap.get("splitter_signature")
+                and isinstance(content.get("chapters"),list) and content.get("chapters")
+                and int(content.get("chapter_count"))==len(content["chapters"]))
+        except (AttributeError,TypeError,ValueError,KeyError):return None
+        return content if current else None
 
     def _canonical_meta(self,book):
         meta=self._canonical_rows.get(self._canonical_ref(book))
@@ -314,7 +337,8 @@ class Shelf(Library):
                             unresolved.append(old);continue
                     snap=self._canonical_rows[ref]
                     if snap.get("complete") and not snap.get("identity"):
-                        snap=self._canonical_call("canonical_snapshot",ref)
+                        cached=self._verified_persisted_identity(snap,old)
+                        snap=dict(snap,identity=cached) if cached is not None else self._canonical_call("canonical_snapshot",ref)
                         self._remember_snapshot(snap)
                     candidate=self._view_row(snap,old)
                     old_id=str(old["id"])
@@ -776,8 +800,8 @@ class Shelf(Library):
                 sig=(summary["file_size"],summary["file_mtime_ns"])
                 cached=self._content_cache.get(book["id"])
                 if cached and not refresh and cached["sig"]==sig:return cached
-                built=bookid.book_identity_for(snap["text"],snap.get("title") or book.get("name") or "",
-                                             summary.get("file_md5") or "")
+                built=(dict(chapters=snap["registered_chapters"],parsed=snap["parsed"]) if snap.get("remote_split") else bookid.book_identity_for(snap["text"],snap.get("title") or book.get("name") or "",
+                                             summary.get("file_md5") or ""))
                 result=dict(sig=sig,summary=summary,chapters=built["chapters"],parsed=built["parsed"],
                             book_id=snap["tts_book_id"],text=snap["text"])
                 self._content_cache[book["id"]]=result
@@ -822,7 +846,7 @@ class Shelf(Library):
         book=self.get_book_raw(key)
         if self._canonical_ref(book):
             snap=self._snapshot_for(book)
-            chapters=[dict(c,sentence_lines=bookid.chapter_sentence_lines(c)) for c in snap.get("chapters",[])]
+            chapters=[dict(c,sentence_lines=c.get("sentence_lines") if snap.get("remote_split") else bookid.chapter_sentence_lines(c)) for c in snap.get("chapters",[])]
             with self.connection() as db:
                 changes=[list(x) for x in db.execute("SELECT chapter,position FROM edited_positions WHERE book=?",(book["id"],))]
             return dict(self._canonical_payload(snap),chapters=chapters,volumes=snap.get("volumes",[]),changes=changes)
@@ -845,10 +869,66 @@ class Shelf(Library):
         try:
             self._save_book_fields(book["id"],content=self._snapshot_summary(result),
                 book_id=result["book_id"],tts_book_id=result["tts_book_id"],
-                book_md5=result["book_md5"],updated_at=result.get("updated_at") or now_iso())
+                book_md5=result["book_md5"],remote_split=bool(result.get("remote_split")),updated_at=result.get("updated_at") or now_iso())
         except OSError:
             logging.getLogger(__name__).warning("Canonical reader metadata mirror update failed",exc_info=True)
         return result
+
+    def adopt_remote_split(self,book,remote):
+        """Stable work, exact same raw source; update only pinned geometry and isolate media."""
+        from ebook_crawler.canonical import install_split_contract
+        from . import split_contract
+        if not self._canonical_ref(book):raise ApiError(409,"旧书没有规范SQL来源，不能自动升级分句")
+        with self.sync_guard,self.lock:
+            if self._running_sync_jobs_locked() or self._queued_sync_jobs_locked():raise ApiError(409,"已有同步任务，暂不能更新分句")
+            before=self._snapshot_for(book)
+            try:proof=split_contract.validate(before["text"].encode("utf8"),remote)
+            except (ValueError,TypeError,KeyError,UnicodeError) as exc:raise ApiError(409,str(exc)) from exc
+            if proof["book_id"]==before["book_id"]:return False
+            # Read and plan bookmarks before committing; an unreadable store must not be overwritten.
+            marks=self._read_bookmark_store();old_chapters=before["chapters"];old_registered=before.get("registered_chapters")
+            from bisect import bisect_right
+            changed=False;new_parsed,new_registered=split_contract.restore(before["text"],proof)
+            for key in {"lib:"+str(book["id"]),*("lib:"+str(x) for x in book.get("legacy_ids",[]))}:
+                records=marks.get("items",{}).get(key)
+                if not isinstance(records,list):continue
+                for item in records:
+                    if not isinstance(item,dict):continue
+                    try:
+                        chapter=int(item["chapter"]);pos=int(item["sentence"]);body=old_chapters[chapter]["text"]
+                        if chapter<0 or pos<0:raise ValueError()
+                        old=old_registered[chapter]["sentences"] if old_registered else bookid.chapter_sentences(old_chapters[chapter])
+                        if old[pos]!=item.get("text"):raise ValueError()
+                        off=split_contract.offsets_for(body,old,complete=False)[pos][0];spans=proof["offsets"][chapter]
+                        new_pos=bisect_right([r[0] for r in spans],off)-1
+                        if new_pos<0 or not spans[new_pos][0]<=off<spans[new_pos][1]:raise ValueError()
+                        item.update(previous_text=item.get("text"),sentence=new_pos,text=new_registered[chapter]["sentences"][new_pos],geometry_book_id=proof["book_id"],source_offset=off,createdAt=now_iso());item.pop("split_migration_unresolved",None)
+                    except (ValueError,TypeError,IndexError,KeyError):
+                        # Keep the record and chapter, but never silently jump to an unrelated sentence.
+                        item.update(split_migration_unresolved=True,geometry_book_id=proof["book_id"],createdAt=now_iso())
+                    changed=True
+            try:result=install_split_contract(self.canonical_service,book["canonical_ref"],remote,before["revision"])
+            except Exception as exc:
+                from ebook_crawler.errors import ApiError as CrawlError
+                if isinstance(exc,CrawlError):raise ApiError(exc.status_code,exc.message) from exc
+                raise
+            if not result.get("split_changed"):return False
+            previous=book.get("audio_dir");new_audio=self.readaloud_dir/(safe_filename(str(book["id"]))+"-"+result["book_id"]+".readaloud")
+            historical=list(book.get("previous_audio_dirs") or [])
+            if previous and previous not in historical:historical.append(previous)
+            self._remember_snapshot(result);self._content_cache.pop(book["id"],None);self.clips.next_scan=0
+            self._save_book_fields(book["id"],content=self._snapshot_summary(result),book_id=result["book_id"],tts_book_id=result["tts_book_id"],book_md5=result["book_md5"],remote_split=True,revision=result["revision"],audio_dir=self.store_path(new_audio),previous_audio_dirs=historical)
+            if changed:write_json_file(self.bookmarks_file,marks,backup=False)
+            return True
+
+    def resolve_audio(self,book):
+        # Derived from authoritative split state, so a stale JSON mirror after
+        # a crash cannot reattach old media to a new geometry.
+        if self._canonical_ref(book):
+            current=self._canonical_call("canonical_summary",book["canonical_ref"])
+            if current.get("remote_split"):
+                return self.readaloud_dir/(safe_filename(str(book["id"]))+"-"+current["book_id"]+".readaloud")
+        return super().resolve_audio(book)
 
     def _canonical_edit(self,book,data):
         with self.lock:
@@ -862,9 +942,9 @@ class Shelf(Library):
             target=rows[chapter]
             action=data.get("action","replace")
             if action=="chapter":pos=0
-            body=replace_sentence(target[4],pos,data.get("old"),data.get("text"),action)
+            body=replace_sentence(target[4],pos,data.get("old"),data.get("text"),action,pinned=snap["registered_chapters"][chapter]["sentences"] if snap.get("remote_split") else None)
             if body==target[4]:
-                return dict(self._canonical_payload(snap),body=body,sentence_lines=bookid.chapter_sentence_lines({"text":body}))
+                return dict(self._canonical_payload(snap),body=body,sentence_lines=snap["chapters"][chapter].get("sentence_lines") if snap.get("remote_split") else bookid.chapter_sentence_lines({"text":body}))
             text="".join(prefix+(body if seq==chapter else old) for seq,_,_,prefix,old in rows)+tail
             result=self._commit_canonical(book,snap,text)
             actual=result["chapters"][chapter]

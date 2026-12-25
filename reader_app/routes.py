@@ -1,6 +1,6 @@
 """Dispatch reader requests on the existing listener, preserving range/stream handlers."""
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .server import Handler
 from .shelf import sentence_audio
@@ -12,6 +12,16 @@ class ReaderRequest(Handler):
         self.__dict__ = request.__dict__
 
     def _route(self, method, path, query):
+        browse=re.fullmatch(r"/api/library/services/([^/]+)/browse/([^/]+)/(directory|matrix)",path)
+        if method=="GET" and browse:
+            from . import browse_catalog
+            service_id,book_id,kind=browse.groups()
+            args=(self.library,unquote(service_id),unquote(book_id),str(query.get("local_book_id") or ""))
+            value=(browse_catalog.directory(*args) if kind=="directory" else
+                   browse_catalog.matrix(*args,str(query.get("geometry_token") or ""),str(query.get("local_revision") or "")))
+            try:return self._send_json(value,cache="no-store")
+            except (BrokenPipeError,ConnectionAbortedError,ConnectionResetError):
+                self.close_connection=True;return
         push = re.fullmatch(r"/api/library/services/([^/]+)/push-ebook", path)
         if method == "POST" and push:
             if self.headers.get_content_type() != "application/json":

@@ -1,0 +1,4 @@
+# Optional Reader-only native-pool playback; no model/GPU dependencies.
+numpy>=1.26,<3
+soundfile>=0.12,<1
+imageio-ffmpeg>=0.5,<1

@@ -308,7 +308,7 @@ def materialize(manifest, fmt="wav", bitrate=None, dest_dir=None):
     path=directory / ("pool-"+digest+"."+audio.FORMAT_EXT[fmt])
     with _CACHE_LOCK:
         if not path.is_file() or path.stat().st_size <= 0:
-            materialize_manifest(manifest,path,root(),fmt=fmt,bitrate=bitrate)
+            materialize_manifest(manifest,path,root(),fmt=fmt,bitrate=bitrate,pool=get_pool())
         if dest_dir is None:
             # Access stamp for TTL/eviction; not used as an asset version.
             try:

@@ -159,7 +159,7 @@ def export_book(server, kind, key, *, include_chapters=True):
                 raise ApiError(exc.message, exc.status) from exc
         return dict(kind=kind,title=snap.get("title") or snap.get("name"),
                     author=snap.get("author") or "",text=snap["text"],book_md5=snap["book_md5"],book_id=snap["book_id"],
-                    id_version=2,splitter_signature=identity.splitter_signature())
+                    id_version=2,splitter_signature=snap.get("splitter_signature") or identity.splitter_signature())
     if kind != "crawler":
         raise ApiError("未知书籍类型",400)
     with service._state_lock:
@@ -172,7 +172,7 @@ def export_book(server, kind, key, *, include_chapters=True):
         return dict(kind=kind,title=snap.get("title") or snap.get("name"),
                     author=snap.get("author") or "",text=snap["text"],
                     book_md5=snap["book_md5"],book_id=snap["book_id"],
-                    id_version=2,splitter_signature=identity.splitter_signature(),
+                    id_version=2,splitter_signature=snap.get("splitter_signature") or identity.splitter_signature(),
                     **({"chapters":sections(service,book)} if include_chapters else {}))
 
 

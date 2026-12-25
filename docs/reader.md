@@ -127,7 +127,7 @@ flowchart LR
 - 默认选中有正文的书；导入默认合并，按包含卷章标题的规范全文去重。纯TXT无稳定作品ID，按已验证内容确认同书；相似度仅提示，达到90%也不得自动合并，不能用于一句语音的模糊复用。先导入元数据再完整包可补缺音频，已有文件保留；替换模式重写书目及服务列表，仅迁移部分书籍使用合并。上限ZIP 4 GiB、解压16 GiB、30000文件（`reader_app/server.py:72`）；超过分批。仅可信来源；转交他人用纯TXT避免泄露私人书签、服务地址。
 - 完整包不得携带仅本机有效的池 owner、路径、pending 或虚拟引用。原有实体音频原样保存；虚拟块按实际 profile 临时物化，文件字节数和清单一致，Opus需重新有损编码时导出注明 `lossy_reencode`，不能声称无损；缺失资产报错。定位 `reader_app/shelf.py:128 build_export`、`reader_app/portable.py:135 build`、`:39 _write_audio_tree`、`:202 write_speech`、`:247 prepare`、`:307 restore_speech`、`reader_app/server.py:8935 import_zip`。
 - 未登记合成的远端当前权威书可直接通过 ebook API 同步正文，worker离线也不假报音频就绪；仅已有正式或历史资产走语料同步。
-- 同步远端语料以前先预览按book/chapter MD5比对匹配与缺失。不同版本章号可以不同，下载URL用远端章号、当地文件用本地章号；维护独立 voice/profile 与可恢复任务，取消不删除已下载成功块。定位 `reader_app/server.py:5659 sync_preview`、`:6159 start_readaloud_sync`、`:6317 cancel_readaloud_sync`、`:6355 pause_readaloud_sync`、`:6388 resume_readaloud_sync`、`:6499 _download_remote_chunk`、`:6634 _sync_one_chapter`。共享池虚拟块请求实际格式下载，清除内部池标识后形成可独立使用的实体清单；本机合法虚拟块按需物化播放（`:344 virtual_chunk`、`:2843 resolve_readaloud_file`）。
+- 同步远端语料以前先预览按book/chapter MD5比对匹配与缺失。不同版本章号可以不同，下载URL用远端章号、当地文件用本地章号；维护独立 voice/profile 与可恢复任务，取消不删除已下载成功块。定位 `reader_app/server.py:5659 sync_preview`、`:6159 start_readaloud_sync`、`:6317 cancel_readaloud_sync`、`:6355 pause_readaloud_sync`、`:6388 resume_readaloud_sync`、`:6499 _download_remote_chunk`、`:6634 _sync_one_chapter`。历史逐块实体下载已替代，现行仅使用原压缩语料包（见下文）；已核验旧实体保留读兼容，本机合法虚拟块按需物化播放（`:344 virtual_chunk`、`:2843 resolve_readaloud_file`）。
 - 完整备份同时包括唯一权威书库、`reader/` 状态与旧迁移数据、`speech/` 和新合成数据目录（含 `readaloud/asset-pool` 数据库及引用元数据）。宜先正常停止服务再备份，勿在运行中替换SQLite及日志。服务有本地文件管理权限，仅在可信设备/局域网使用。
 
 ## 8. 待解决和未来验收
@@ -158,3 +158,113 @@ flowchart TD
 - 转换可能需要把旧Opus解码后重新编码成合格分句资产，有损重新编码不得描述为无损。现有正式合成、读取同步或语料管理等冲突任务应先结束。只有单句资产引用、manifest、章汇总以及真实样本数/时间轴验证完成后，才删除已验证旧实体或确定属于它的冗余中间数据。文本、书签、当前book_md5不修改。
 - 无法安全识别的本地阅读旧块（如仅从其它设备同步的实体文件、缺精确清单、未登记worker）只统计阻断，不冒充已迁移或删除原件。实际Windows旧音频存在位置须以预览结果为准，不自动扫描远端并变更其文件。
 - 代码：`reader_app/audio_migration.py Gateway`、`reader_app/routes.py ReaderRequest._route`、`reader_app/tts_proxy.py proxy_tts_request`；`synthesis/src/novel_tts/services/pool_migration.py`、`synthesis/src/novel_tts/api/reader.py`。隔离验收 `tests/test_audio_migration_gateway.py`（真实本机HTTP+旧Opus fixture、同书多目标、取消/权限）及 `tests/test_pool_migration_apply.py`（真实压缩样本与故障恢复）；不是自动运行的清理操作。
+
+
+## 10. 书籍管理首屏目录与朗读统计分离
+
+```mermaid
+flowchart TD
+    A[打开 /manage] --> B[GET /api/library/state?directory=1]
+    B --> C[单SQL只读事务：当前书目与已经缓存的身份]
+    C --> D{reader持久章节摘要与SQL revision/ID/MD5/规则均一致？}
+    D -- 是 --> E[复用精确摘要，无整书分句]
+    D -- 否 --> F[当前ID/MD5已知则展示，章节句数字数待统计；缺失ID不沿用旧值]
+    E --> G[立即显示书籍卡片与可操作链接]
+    F --> G
+    G --> H[可见书目优先，单请求最多4本 manage-details]
+    H --> I{同站后台详情扫描正在处理？}
+    I -- 是 --> J[Busy，稍后重试，不并发扫描]
+    J --> H
+    I -- 否 --> K[仅缺摘要的书读取当版正文，检查本地索引/目录大小/时长/覆盖]
+    K --> L{SQL修订仍一致？}
+    L -- 否 --> M[丢弃旧详情，刷新目录]
+    L -- 是 --> N[仅批量保存缺失的精确摘要，增量更新对应卡片]
+    N --> O{仍有未统计书目？}
+    O -- 是 --> H
+    O -- 否 --> P[总数就绪，再检查远端可下载/旧语料转换状态]
+```
+
+| 条件 | 实现/判据 |
+| --- | --- |
+| 冷启动慢因 | 旧 `Shelf.ensure_canonical_views` 内存摘要为空时，对每一本完整书都执行 `canonical_snapshot`，即使磁盘 `library.json` 已保存完全一致的摘要。首屏还在 `_book_public` 同步遍历全部本地朗读目录、读取清单与覆盖率。 |
+| 轻目录 | 统一 SQL 为权威；`directory_headers` 单只读事务，只取当前书和 `canonical_identity` 缓存，不读章节正文、不重算哈希或分句。无缓存不伪造/沿用旧ID；旧版 `/api/library/state` 不加参数保持原完整结构。 |
+| 持久摘要命中 | 当前完整且稳定 `work_id`、`revision`、`book_id`、整书/文件/文本MD5、文件大小、`id_version=2`、MD5版本、分句版本/签名、章节摘要数量全部符合才复用。旧完整状态API同样命中，冷启动不必再解析已核实正文。 |
+| 分批加载 | 只有目录响应已渲染后发 `GET /api/library/manage-details?ids=...`；可见优先，单请求最多4本；整站一个非阻塞扫描令牌；每批间短暂让出，隐藏页面停止后续查询，有对话框/后台扫描时自动刷新不重入。详情本地文件扫描不持 SQL/crawler 共享锁，单本缺失摘要才补算；写入精确摘要前再次核对当前修订，一批最多一次元数据写入。不访问合成模型或持有GPU资源。 |
+| 显示/竞态 | 未核验的音色、大小、时长、覆盖/数量明确“待统计”，不假报0或全书就绪；统计失败可重试。刷新过程的同一版上次测量保留并标更新中；改变正文不继承旧测量。新目录代数丢弃旧请求，SQL修订再次确认，旧远端可下载状态亦不冒充当前修订。对应卡片增量更新，拖动与文本选区不中断。旧语料Update与朗读弹层仍可用。 |
+
+**实测（同一实际书库只读SQLite快照，15本，20,943,069字）**：旧线上热态 `/manage` 3.4ms、原完整状态接口92.7/83.7ms；从真实生产SQLite以只读备份创建系统TEMP副本、复制 reader 元数据，在独立冷进程复现10.050s（15次全书snapshot）、热态0.082s（0次）。改造后同样真实副本的冷目录0.034s（0次snapshot，降99.66%）；4批全部本地详情0.097s（15本，0次snapshot）；旧完整兼容接口冷启动0.111s（0次snapshot），总字数保持一致。副本未复制正式音频，详情计时不代表大型朗读目录实际耗时；另用包含测试索引/文件的隔离fixture核对字节、时长、覆盖、音色与旧完整API完全一致。所有副本已清理。真实 Chromium 6本首屏145.85ms，在被阻塞详情请求返回前即显示并可搜索，4+2分批、统计中不显示假0。专项3项通过（4.140s）；旧朗读弹窗/深链接/统一书目/兼容状态9项通过（38.415s）。未启动GPU合成或写生产数据；未将隔离实测当成已部署的生产读数。
+
+**业务实现定位**：`ebook_crawler/canonical.py:33 _snapshot`、`:99 directory_headers`；`reader_app/shelf.py:190 _verified_persisted_identity`、`:292 ensure_canonical_views`；`reader_app/manage_catalog.py:17 _row_inputs`、`:65 directory`、`:84 _confirm_summaries`、`:111 details`；`reader_app/server.py:1289 _book_public`、`:9407`/`:9414` 只读接口；`reader_app/web/manage.html:1549 updateAudioSummary`、`:1557 queueDetailCards`、`:1574 loadManageDetails`、`:1617 load`、`:2257 bookCard`；`tests/test_manage_catalog.py`、`tests/test_manage_corpus_loading.py`、`tests/test_local_book_identity_ui.py`、`tests/test_reader_db_bridges.py`、`tests/test_canonical_http_ui.py`。
+
+
+### 原压缩语料跨服务同步（2026-12-26，现行）
+
+```mermaid
+flowchart TD
+    A["同步：已固定当前文本及分句版本/音色"] --> B{"本地已有与章MD5及分块范围相同的已核验语料？"}
+    B -- 是 --> C["原有物理文件/虚拟清单直接复用，不写盘"]
+    B -- 否 --> D{"远端为独立句级压缩共享池，且当前章MD5匹配？"}
+    D -- 否 --> E["明确提示先升级或执行 Update 迁移；不走旧下载方式"]
+    D -- 是 --> F["每包装最多16块/32MiB，直接读取SQLite已发布refs与原压缩BLOB"]
+    F --> G["对端核验书/章/音色/范围、包内容SHA256与采样几何"]
+    G --> H{"一致？"}
+    H -- 否 --> I["拒绝写入，不动原有数据"]
+    H -- 是 --> J["SQLite事务写入实际缺少的pack/asset及本地owner引用"]
+    J --> K["写虚拟manifest与章节索引；成功部分可断点恢复"]
+    K --> L["阅读/试听时按需解码本机已有压缩语料，复用播放缓存"]
+```
+
+| 关键分支 | 实现及边界 |
+|---|---|
+| 来源/协议 | `GET /api/v1/reader/books/{book_id}/chapters/{chapter}/pool-transfer?voice=...&chunks=...&md5=...`；响应 ZIP_STORED，包含当前发布时间轴和已验证完整独立压缩 pack；不同块共用同一 pack 时包内只传一次。只读源池，不合成、不导出PCM。 |
+| 目标持久化 | 接收包前核验当前本地/远端章MD5、音色和分块范围；包内逐BLOB核验SHA256、采样率、样本数及全部实际引用。原始压缩字节入本服务配置的共享SQL池，生成本地路径owner；同包重复导入不重复写入pack、引用或manifest。源端全局合成复用键不导入。发生同原始asset ID但不同压缩包时，建立独立确定性本地ID而不覆盖现有引用。 |
+| 失败/断点 | 包上限16块/32MiB，目录4MiB。大包未返回的部分拆小再试。SQL事务先保证完整资产及引用，manifest持久发布后才记章节索引；中断后从已验证本地虚拟manifest补索引，不丢成功块；已下载且章身份匹配的旧实体仅复用播放，缺失数据不生成旧实体块。旧目标、未升级切分、仍有旧式语料或无法确认版本，明确升级/Update迁移，不静默回退逐块远程转码。旧实体重新同步时先迁移或明确清理，不自动删除原件。 |
+| 本地播放 | 原压缩包按需解码/组装，不在同步中编解码。不同平台的Opus解码器可能在PCM整数舍入上不同；只对已由导入端验证原BLOB SHA并留下`imported_asset_proof`的便携manifest允许本地解码时这一差异，仍严格验证BLOB、采样几何和时间轴；普通本机生成、语料查重与合成复用的decoded_hash严格校验不变。Reader-only机器可选依赖 `requirements-pool-reader.txt`（NumPy、SoundFile、imageio-ffmpeg，不需模型或GPU）；没有依赖时提示安装，不自动降级旧下载。 |
+| 删除 | 当前Reader配置池根和播放器一致。按本地路径owner+generation精确释放，其他书或音色引用仍然有效；只回收无引用资产，不重复存储压缩BLOB。 |
+| 局域网 | 127.0.0.1/localhost/RFC1918/IPv6 ULA 的明确配置朗读地址直接连接；公网域名/地址沿用用户原代理策略。不会更改系统代理。 |
+
+代码定位：`synthesis/src/novel_tts/services/corpus_transfer.py export/receive`，`api/reader.py chapter_pool_transfer`，`services/asset_pool.py read/_read_asset/materialize_manifest`，`reader_app/server.py _download_pool_chunks/_sync_one_chapter/_reader_pool_roots/_pool_backend/_release_removed_pool_manifests/_tts_bytes`。
+
+**实测（Windows + Mac，2026-12-26）**：旧真实《遮天》仅下载，约33分钟161块，磁盘39MB、约19.5KB/s；新方案不再调用旧每块物化通道。直接LAN静态313,225B耗97ms，3.22MB/s；健康接口11ms；Mac原urllib配置对LAN没有代理绕过。真实Windows只读《遮天》第101章16块，201个独立压缩pack、1139.7秒音频，3,344,999B BLOB，完整ZIP 3,676,615B，在158.9ms内存导出，无生产BLOB写入、实际发送或转码。隔离Windows真实4块8片段原压缩导出3.5ms、导入11.3ms，原物化+manifest 364.2ms，旧流程为对照；Mac同样数据量导出1.6ms、导入3.3ms。真实Windows生成的11,729B测试包供Mac读取，4/4本机解码时间轴正确，源decoded_hash因平台编解码器不同而非逐采样一致；BLOB逐包SHA完全一致。覆盖旧实体续传不重复下载、精确SQL引用、错误MD5/损坏包拒绝、中断后重放、重复导入DB版本/清单mtime不变，删除一个仍保留另外一书的共享引用。未重启正式服务、未恢复已取消同步或用真实整本书测端到端吞吐；一次静态传输和测试环境数据不能当成全书耗时保证。
+
+
+## 11. 查看朗读服务：章节目录与已发布语料矩阵分离
+
+```mermaid
+flowchart TD
+    A[管理页 / 查看朗读服务 / 选择一本书] --> B[只读 directory 请求]
+    B --> C[Worker corpus?directory_only=true 取得章节和音色目录]
+    C --> D[本机SQL目录和已核实持久章节摘要匹配]
+    D --> E[显示所有章与音色；朗读统计明确待核验]
+    E --> F[后台 matrix 请求，携带几何token与本机revision]
+    F --> G{旧请求/修订已变化或审计忙？}
+    G -- 修订变化 --> H[拒绝旧结果，提示刷新]
+    G -- 忙 --> I[稍后重试，不叠加扫描]
+    I --> F
+    G -- 当前 --> J[Worker corpus?published_only=true，每音色仅一次已发布汇总]
+    J --> K[仅目标本地书读索引一次，各章精确MD5核对]
+    K --> L{当前远端几何、本机修订及音频索引是否均确认？}
+    L -- 否 --> H
+    L -- 是 --> M[每128行增量更新音色/章标签，保留勾选和滚动]
+    M --> N[启用已核验的下载/仅下载/删除操作]
+```
+
+| 条件 | 规则 |
+| --- | --- |
+| 原选书慢因 | `browse_remote_book` 连续调用 status/voices/分音色status，随后 `identity_for_book` 重算目标整书，还调用 `local_books_brief` 对全部本地书摘要与音频目录扫描；Worker热态虽仅几毫秒，网关却阻塞整个右侧。 |
+| 轻目录 | `GET /api/library/services/{id}/browse/{book_id}/directory?local_book_id={work}`；只读worker目录和本机当前SQL头；精确当前chapter摘要可复用，无正文/语料扫描。返回已验证章节位置、文字、音色名，音频大小/就绪未知，不能显示“还没有音频”或启用写操作。 |
+| 已发布矩阵 | `GET /api/library/services/{id}/browse/{book_id}/matrix?local_book_id={work}&local_revision={revision}&geometry_token={token}`；单后台扫描令牌，其他请求返回busy并低频重试；worker `published_only=true` 仅查已发布 `variant_stats`（已有音色修订缓存、无重复status/voices），不查未发布断点、音频BLOB/解码或触发合成。仅所选本地书读取各音色索引一次。 |
+| 版本安全 | geometry_token绑定服务书ID、整书MD5、规范work与revision、全章顺序/MD5/标题/大小；本机revision变更先拒绝再扫描，返回前再核对。章节仅接受确切MD5匹配（同序号有相同MD5优先，否则唯一摘要）；相同来源文件但旧分句不按章节序号冒充已对齐。旧本地语料章摘要与当前不一致、无可验证章/书摘要或索引读失败不计为已下载，提示待核验并限制操作；同源旧分句可按左侧显式同步当前正文并下载全部流程。 |
+| UI并行 | 先显示全部章节和音色，后台精确统计时可搜索、勾选、切书；顺序/服务变化或关闭对话框终止旧读取（不取消下载任务）；请求代数隔离晚返回。逐128行更新，保留滚动/选择，未核验不可下载/删除。旧Worker或网关不支持新增模式则兼容原完整接口，不误报零。 |
+
+**真机性能核验**：真实本机《遮天》1821章、1音色，正式旧右侧GET两次3.151s/3.416s，699,178B；同worker目录6.36ms、status6.55ms、voices2.73ms。对真实书库只读SQLite系统TEMP副本计冷态旧网关10.187s、15次全书snapshot；新网关目录0.023s、矩阵0.030s、0次全书snapshot，1,821章整书/章节MD5、本地对应章、所有已发布块数、总数、就绪、时长、字节与旧结果逐项一致。新网关比较以现有正式Worker只读已发布status实值适配成新增published响应，未将模拟新接口当作正式部署性能。临时副本仅书目元数据与正文数据库，未复制音频；另有真实隔离worker已发布音频/未发布断点验证与本地索引MD5真值测试。真实Chromium打开管理服务弹窗，270章69.85ms首屏；统计阻塞时切书并勾选、旧响应不覆盖、回切270章逐批更新、旧接口回退通过。最后专项2/2（3.126s），Worker发布/目录测试2/2、原管理首屏与弹窗5/5通过。未执行正式下载、删除、合成或重启。
+
+**代码定位**：`reader_app/browse_catalog.py:20 _geometry`、`:57 _candidate`、`:74 _identity`、`:101 _align`、`:127 _local_cells`、`:174 directory`、`:186 matrix`；`reader_app/routes.py:14 ReaderRequest._route`；`reader_app/web/manage.html:4974 loadBrowseDetail`、`:5022 browseChapterMarkup`、`:5036 patchBrowseChapters`、`:5169 updateBrowseSelection`；`synthesis/src/novel_tts/services/library.py:7497 corpus_detail`、`api/reader.py:868 book_corpus`；`tests/test_manage_browse_loading.py`、`tests/test_corpus_sql_inventory.py`。
+
+
+### 11.1 已选书刷新优先与跨机核验
+
+- 现行 Windows 源码：在朗读服务已选书时，点击“刷新”或再次打开同一服务，先独立执行右侧目录/矩阵，返回后再后台更新左侧完整书单与可下载提示。左侧慢扫描不再挡在右侧的读取路径前。左侧书单新增/删除仍正常更新；请求代数核验阻止晚返回覆盖新选择，关闭弹层只停止读取，不中断下载任务。
+- 本机已持久采用远端分句合同的书，轻目录缓存验证以这本书权威 `book_id_contract` 中的真实 MD5/分句版本、签名、ID、revision及摘要为准，不能强制按本机默认分句重算。缓存缺失不沿用旧摘要。
+- 跨机旧版读取证据：从 Mac 真实服务通过已配置 Windows 服务查询《遮天》1821章，旧右侧3.7045s / 3.5569s（701,999B），旧管理状态496.3ms（15本）。Windows已实现并验证右侧优先；在新的 Windows 代码同步并启动到Mac之前，不宣称Mac线上已改好。
+- Windows真实Chromium 270章73.83ms目录先显示，验证矩阵阻塞切书、全部逐行刷新、旧服务回退、点击刷新时故意延迟完整左书单仍能看到右侧更新。`tests.test_manage_browse_loading` 2/2；远端不同分句合同缓存、原下载升级及校验回归另测。定位 `reader_app/web/manage.html` `refreshBrowseRightFirst` / `loadBrowseDetail`；`reader_app/shelf.py:_verified_persisted_identity`；`ebook_crawler/canonical.py:directory_headers`；对应 `tests/test_manage_browse_loading.py`、`tests/test_remote_split_upgrade.py`。未中断或重启任何Mac服务。

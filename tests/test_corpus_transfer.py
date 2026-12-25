@@ -1,0 +1,211 @@
+"""Exact compressed transfer, with actual isolated Opus packs and reader resume."""
+from contextlib import closing
+import io
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import zipfile
+import time
+from importlib.util import find_spec
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"synthesis/src"))
+
+@unittest.skipUnless(find_spec("numpy") and find_spec("soundfile"),"optional audio dependencies")
+class CorpusTransferTest(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        from novel_tts.services import library as lib, synth, pool_corpus, corpus_transfer, asset_pool
+        from novel_tts.platform import audio
+        from reader_app import server
+        self.lib,self.synth,self.corpus,self.transfer,self.assets,self.audio,self.reader=lib,synth,pool_corpus,corpus_transfer,asset_pool,audio,server
+        if not audio.ffmpeg_available():self.skipTest("Opus encoder not installed")
+        self.root=Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ,NOVEL_TTS_DATA_DIR=str(self.root/"source"),
+            NOVEL_TTS_CACHE_DIR=str(self.root/"cache"),NOVEL_TTS_TMP=str(self.root/"tmp"),NOVEL_TTS_ENGINE="mock",
+            NOVEL_TTS_SENTENCE_VARIANTS="1",NOVEL_TTS_SHARED_POOL="1"))
+        (self.root/"tmp").mkdir()
+        self.index={"version":1,"books":{}}
+        self.enterContext(patch.object(lib,"_load_index",return_value=self.index))
+        self.enterContext(patch.object(lib,"_save_index"))
+        self.book="portable-test";self.voice=synth.VoiceAsset("test","test","preset")
+        self.variant=lib.variant_id_for("test",1)
+        def generate(jobs,**kwargs):
+            return [np.sin(np.arange(4800,dtype=np.float32)*.01*(1+sum(map(ord,t))%3))*.14 for t,_ in jobs]
+        engine=SimpleNamespace(name="mock",synthesize_batch=generate)
+        self.enterContext(patch.object(synth,"_engine_for",return_value=engine))
+        self.enterContext(patch.object(synth.quality,"check_audio",return_value=synth.quality.QualityReport()))
+        self.enterContext(patch.object(synth,"_slow_rate",return_value=None))
+        self.lines=["第一句。","第二句。","第三句。","第四句。","第五句。","第六句。","第七句。","第八句。"]
+        lib.register(self.book,"fixture",[dict(index=0,title="章",sentences=self.lines)],total=1)
+        lib._save_voices(self.book,dict(version=2,default=self.variant,voices={self.variant:lib._variant_meta("test","test",1,"mock",2)}))
+        meta=lib._read_book(self.book)
+        self.md5=meta["chapters"]["0"]["md5"]
+        partial=lib._variant_dir(self.book,self.variant)/"partial"
+        groups=[self.lines[i:i+2] for i in range(0,len(self.lines),2)]
+        results={}
+        synth.synthesize_groups_streaming(groups,self.voice,auto_markup=False,partial_dir=partial,
+            group_keys=[(0,i) for i in range(len(groups))],checkpoint_factory=lambda *args:pool_corpus.pending_chunk(*args,fmt="opus",bitrate=24000),
+            on_group=lambda i,r:results.update({i:r}))
+        self.manifests={}
+        for i,group in enumerate(groups):
+            self.manifests[i]=lib._save_chunk(self.book,self.variant,meta,0,i,i*2,group,results[i],
+                self.voice,1.,2,{"format":"opus","bitrate":24000})
+        self.detail=lib.chapter_detail(self.book,0,self.variant)
+        self.expected={c["index"]:c for c in self.detail["chunks"]}
+        self.dest=self.assets.AssetPool(self.root/"dest")
+        self.folder=self.root/"download";self.folder.mkdir()
+
+    def package(self):
+        return self.transfer.export(self.lib,self.book,0,self.variant,[0,1,2,3],self.md5)
+
+    def receive(self,package):
+        return self.transfer.receive(self.dest,package,self.book,0,self.md5,self.variant,self.expected,2,self.folder,self.reader.atomic_write_bytes)
+
+    def test_actual_compressed_roundtrip_no_codec_in_transfer(self):
+        with patch.object(self.assets.AssetPool,"_decode",side_effect=AssertionError("no codec while transferring")), \
+             patch.object(self.audio,"save_encoded",side_effect=AssertionError("no encode while transferring")):
+            start=time.perf_counter();package=self.package();mid=time.perf_counter()
+            received=self.receive(package);end=time.perf_counter()
+            self.assertEqual(len(received),4)
+            self.assertEqual(set(received),set(range(4)))
+            self.assertEqual(self.receive(package),received)
+            self.assertEqual(self.dest.stats()["references"],8)
+            self.assertEqual(list(self.folder.glob("*.opus")),[])
+        # Browser playback resolver sees valid virtual index, after import only.
+        for i,m in self.manifests.items():
+            imported=json.loads((self.folder/received[i]["manifest"]).read_text(encoding="utf8"))
+            self.assertEqual(m["segments"],imported["segments"])
+            self.assertEqual(m["pool"]["count"],imported["pool"]["count"])
+            import numpy as np
+            np.testing.assert_array_equal(self.corpus.get_pool().read(m["pool"]),self.dest.read(imported["pool"],portable=True))
+        with closing(self.dest._checkpoint_connection()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM keys").fetchone()[0],0)
+            for pack_id,blob in db.execute("SELECT id,blob FROM packs"):
+                self.assertEqual(pack_id,self.transfer.digest(blob))
+        t=time.perf_counter()
+        for i,m in self.manifests.items():
+            self.corpus.materialize(m,"opus",24000,dest_dir=self.root/"legacy")
+            self.lib.chapter_manifest(self.book,0,i,self.variant,"opus")
+        old_ms=(time.perf_counter()-t)*1000
+        print(f"4 chunks / 8 actual Opus fragments: export {(mid-start)*1000:.1f}ms, import {(end-mid)*1000:.1f}ms, transfer {len(package)} bytes, legacy materialize+manifest {old_ms:.1f}ms")
+
+    def test_corruption_and_wrong_geometry_reject_before_write(self):
+        package=self.package()
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.receive(self.dest,package,self.book,0,"wrong",self.variant,self.expected,2,self.folder,self.reader.atomic_write_bytes)
+        with zipfile.ZipFile(io.BytesIO(package)) as z:
+            members={name:z.read(name) for name in z.namelist()}
+        name=next(n for n in members if n.startswith("packs/"))
+        members[name]=b"X"+members[name][1:]
+        out=io.BytesIO()
+        with zipfile.ZipFile(out,"w",compression=zipfile.ZIP_STORED) as z:
+            for n,d in members.items():z.writestr(n,d)
+        with self.assertRaises(self.transfer.TransferError):self.receive(out.getvalue())
+        self.assertEqual(self.dest.stats()["references"],0)
+        self.assertEqual(list(self.folder.iterdir()),[])
+        with self.assertRaises(self.transfer.TransferError):self.transfer.export(self.lib,self.book,0,self.variant,[0],"wrong")
+
+    def test_reader_client_reuses_local_physical_and_imported_virtual_on_resume(self):
+        library=self.reader.Library(self.root/"reader")
+        # First chunk was previously downloaded as an ordinary physical file.
+        old=self.corpus.materialize(self.manifests[0],"opus",24000,dest_dir=self.root/"legacy")[0]
+        target=self.folder/"c0002-000.opus";target.write_bytes(old.read_bytes())
+        m=self.lib.chapter_manifest(self.book,0,0,self.variant,"opus")
+        (self.folder/"c0002-000.json").write_text(json.dumps(m),encoding="utf8")
+        existing={2:dict(index=2,title="章",md5=self.md5,chunks=[dict(index=0,first=0,count=2,
+            file=target.name,manifest="c0002-000.json",bytes=target.stat().st_size)])}
+        initial=target.read_bytes();requests=[]
+        def get_bytes(base,path,timeout=None,limit=None):
+            from urllib.parse import urlsplit,parse_qs
+            q=parse_qs(urlsplit(path).query)
+            self.assertIn("/pool-transfer?",path)
+            ids=[int(i) for i in q["chunks"][0].split(",")];requests.append(ids)
+            return self.transfer.export(self.lib,self.book,0,self.variant,ids,self.md5),{}
+        with patch.object(library,"_job_wait_while_paused",return_value=True),patch.object(library,"_job_update"), \
+             patch.object(library,"_tts_get_json",return_value=self.detail),patch.object(library,"_tts_get_bytes",side_effect=get_bytes), \
+             patch.object(self.reader,"_pool_backend",return_value=(self.dest,self.assets.materialize_manifest,self.dest.root)):
+            r=library._sync_one_chapter("job-test",dict(name="fixture"),"http://127.0.0.1",self.book,
+                self.folder,{},existing,2,"章","missing",voice=self.variant,remote_chapter=0,expected_chapter_md5=self.md5)
+            self.assertEqual(r["downloaded_chunks"],3)
+            self.assertEqual(requests,[[1,2,3]])
+            r=library._sync_one_chapter("job-test",dict(name="fixture"),"http://127.0.0.1",self.book,
+                self.folder,{},existing,2,"章","missing",voice=self.variant,remote_chapter=0,expected_chapter_md5=self.md5)
+            self.assertEqual(r["downloaded_chunks"],0);self.assertEqual(requests,[[1,2,3]])
+        self.assertEqual(target.read_bytes(),initial)
+        self.assertEqual(self.dest.stats()["references"],6)
+
+    def test_explicit_portable_only_for_local_codec_differences(self):
+        received=self.receive(self.package())
+        m=json.loads((self.folder/received[0]["manifest"]).read_text(encoding="utf8"))
+        aid=m["pool"]["parts"][0]["asset_id"]
+        # Emulate different decoder rounding for this imported asset. Raw BLOB
+        # is still SHA verified; normal nonportable decoding remains strict.
+        with self.dest._tx() as db:
+            db.execute("UPDATE assets SET decoded_hash=? WHERE id=?",("a"*64,aid))
+            db.execute("UPDATE imported_asset_proof SET source_decoded_hash=? WHERE asset=?",("a"*64,aid))
+        with self.assertRaises(ValueError):self.dest.read(m["pool"])
+        self.assertEqual(len(self.dest.read(m["pool"],portable=True)),m["pool"]["count"])
+
+    def test_no_legacy_fallback_and_duplicate_no_write(self):
+        package=self.package();self.receive(package)
+        stamps={str(p):p.stat().st_mtime_ns for p in self.folder.iterdir()}
+        with closing(self.dest._checkpoint_connection()) as probe:
+            before=probe.execute("PRAGMA data_version").fetchone()[0]
+            self.receive(package)
+            self.assertEqual(probe.execute("PRAGMA data_version").fetchone()[0],before)
+        self.assertEqual(stamps,{str(p):p.stat().st_mtime_ns for p in self.folder.iterdir()})
+        lib=self.reader.Library(self.root/"legacy-reader")
+        detail=dict(self.detail,chunks=[dict(self.detail["chunks"][0],storage_kind="legacy")])
+        empty=self.root/"empty";empty.mkdir()
+        with patch.object(lib,"_tts_get_json",return_value=detail),patch.object(lib,"_tts_get_bytes",side_effect=AssertionError("legacy download not allowed")):
+            with self.assertRaisesRegex(self.reader.ApiError,"Update"):
+                lib._sync_one_chapter("j",dict(name="n"),"http://127.0.0.1",self.book,empty,{}, {},0,"章","missing",
+                    voice=self.variant,expected_chapter_md5=self.md5)
+        self.assertFalse(list(empty.iterdir()))
+
+    def test_interrupted_publish_resume_and_shared_deletion_playback(self):
+        package=self.package();write=self.reader.atomic_write_bytes;calls=[]
+        def interrupted(path,data):
+            calls.append(path)
+            if len(calls)>1:raise OSError("fixture interrupted")
+            write(path,data)
+        with self.assertRaises(OSError):
+            self.transfer.receive(self.dest,package,self.book,0,self.md5,self.variant,self.expected,2,self.folder,interrupted)
+        first=self.folder/"c0002-000.json";stamp=first.stat().st_mtime_ns
+        self.assertEqual(len(list(self.folder.glob("*.json"))),1)
+        received=self.receive(package)
+        self.assertEqual(first.stat().st_mtime_ns,stamp)
+        other=self.root/"other";other.mkdir()
+        self.transfer.receive(self.dest,package,self.book,0,self.md5,self.variant,self.expected,2,other,write)
+        self.assertEqual(self.dest.stats()["references"],16)
+        lib=self.reader.Library(self.root/"delete-reader")
+        with patch.object(self.reader,"_pool_backend",return_value=(self.dest,self.assets.materialize_manifest,self.dest.root)), \
+             patch.object(lib,"_readaloud_audio_dir",return_value=other):
+            out=lib.resolve_readaloud_file(dict(name="fixture"),received[0]["file"],voice_key="legacy")
+            pcm,rate=self.audio.load_wav(out)
+            self.assertEqual(rate,24000);self.assertEqual(len(pcm),self.manifests[0]["pool"]["count"])
+            (removed,freed)=lib._remove_local_chapter_files(self.folder,2,dict(chunks=list(received.values())))
+            self.assertGreaterEqual(removed,4)
+            self.assertEqual(self.dest.stats()["references"],8)
+            self.assertIsNotNone(self.reader.virtual_chunk(other/"c0002-000.json"))
+
+    def test_http_bundle_route(self):
+        if not find_spec("fastapi"):self.skipTest("Reader-only environment")
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from novel_tts.api.reader import router
+        app=FastAPI();app.include_router(router)
+        cli=TestClient(app)
+        p="/api/v1/reader/books/"+self.book+"/chapters/0/pool-transfer"
+        args=dict(voice=self.variant,chunks="0,1,2,3",md5=self.md5)
+        r=cli.get(p,params=args)
+        self.assertTrue(r.is_success,r.text[:500] if not r.is_success else "")
+        self.assertEqual(r.headers["content-type"],"application/zip")
+        self.assertEqual(len(self.receive(r.content)),4)
+        self.assertEqual(cli.get(p,params=dict(args,md5="0"*32)).status_code,400)

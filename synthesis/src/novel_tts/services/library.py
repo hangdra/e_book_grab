@@ -7494,7 +7494,7 @@ def corpus_book_summary(book_id):
     return _corpus_book_row(book_id,meta,data.get("voices") or {},str(data.get("default") or ""))
 
 
-def corpus_detail(book_id: str, *, directory_only=False) -> dict:
+def corpus_detail(book_id: str, *, directory_only=False, published_only=False) -> dict:
     """后台「语料管理」：一本书的章节列表、AI 音色版本与逐章语料分布。"""
     book_id = validate_id(book_id)
     meta = _read_book(book_id)
@@ -7521,9 +7521,32 @@ def corpus_detail(book_id: str, *, directory_only=False) -> dict:
                 "sentences": _chapter_sentence_count(chapter),
             }
         )
-    if directory_only:
+    if directory_only or published_only:
         row=_corpus_book_row(book_id,meta,entries,default,directory_only=True)
-        row.update(chapters=chapters,directory_only=True,active_job=_active_job(book_id))
+        row.update(chapters=chapters,directory_only=bool(directory_only),active_job=_active_job(book_id),
+                   canonical_ref=meta.get("canonical_ref"),canonical_revision=meta.get("canonical_revision"),
+                   file_md5=meta.get("file_md5",""),text_md5=meta.get("text_md5",""),
+                   id_version=meta.get("id_version"),default_variant=default)
+        if published_only:
+            # Browse/download considers published chunks, unlike /tts/corpus's
+            # checkpoint inventory. Keep it strictly metadata-only, and compute
+            # each variant once via the revision-keyed published summary cache.
+            voices=[]
+            for variant,entry in entries.items():
+                stat=variant_stats(book_id,variant,meta,entry)
+                voice=_corpus_voice_directory(variant,entry,default)
+                voice.update({k:stat[k] for k in ("total_chapters","done_chapters","chunks_done","chunks_total","bytes","duration_ms","chunk_sentences")})
+                voice.update(stats_known=True,ready=bool(stat["total_chapters"] and stat["done_chapters"]==stat["total_chapters"]),
+                             chapters={str(ch["index"]):{k:ch[k] for k in ("chunks_done","chunks_total","duration_ms","bytes","ready")}
+                                       for ch in stat["chapters"]})
+                voices.append(voice)
+            voices.sort(key=lambda voice:(not voice.get("default"),str(voice.get("variant_id"))))
+            # Text changes must not be combined with mismatched geometry. The
+            # published data is a point-in-time observation, not an ongoing job.
+            fresh=_read_book(book_id)
+            if not fresh or any(fresh.get(k)!=meta.get(k) for k in ("canonical_ref","canonical_revision","md5","retired")):
+                raise ValueError("书籍当前修订已经变化，请刷新目录")
+            row.update(voices=voices,stats_known=True,published_only=True,observed_at=now_iso())
         return row
     voices: list[dict] = []
     for variant, entry in entries.items():

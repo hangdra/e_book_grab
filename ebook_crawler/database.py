@@ -384,6 +384,10 @@ class Database:
                     algorithm TEXT NOT NULL,
                     FOREIGN KEY (work_id) REFERENCES books(id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS canonical_split_overrides (
+                    work_id TEXT PRIMARY KEY, proof TEXT NOT NULL, contract TEXT NOT NULL, remote_revision TEXT NOT NULL,
+                    FOREIGN KEY (work_id) REFERENCES canonical_identity(work_id) ON DELETE CASCADE
+                );
                 -- A body change invalidates the current identity in this same
                 -- transaction. Existing precisely bound TTS works also receive
                 -- one durable, coalescing registration request. No network or
