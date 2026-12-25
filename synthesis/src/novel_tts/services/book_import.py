@@ -49,22 +49,19 @@ def utf16_len(text: str) -> int:
     return len((text or "").encode("utf-16-le", "surrogatepass")) // 2
 
 
-def book_id_from_md5(book_md5: str) -> str:
-    """整书内容 md5 → book_id（与阅读器 / 消费者使用同一公式）。"""
-    return "bk_" + str(book_md5 or "").strip().lower()
+# Content ID policy lives in one backend helper, also used by reader/crawler.
+from .identity import book_id_from_md5
+
+
+def book_md5_for(name: str, chapters: list[dict]) -> str:
+    """Backward-compatible fingerprint of the actual chapter/sentence geometry."""
+    texts = ["\n".join(chapter_sentences(chapter)) for chapter in (chapters or [])]
+    return hashlib.md5("\n\n".join(texts).encode("utf-8")).hexdigest()
 
 
 def book_id_for(name: str, chapters: list[dict]) -> str:
-    """与阅读器 bookIdFor 一致：``bk_`` + 整书内容 md5（即 book_md5）。
-
-    ``name`` 不再参与计算，保留参数只为兼容旧调用；书名改名不会改变 book_id。
-    """
-    chapter_texts: list[str] = []
-    for chapter in chapters or []:
-        sentences = chapter_sentences(chapter)
-        chapter_texts.append("\n".join(sentences))
-    digest = hashlib.md5("\n\n".join(chapter_texts).encode("utf-8")).hexdigest()
-    return book_id_from_md5(digest)
+    """Current content address includes splitter rule signature, not the name."""
+    return book_id_from_md5(book_md5_for(name, chapters))
 
 
 def _score_text(text: str) -> float:
@@ -180,7 +177,13 @@ def parse_book(text: str) -> dict:
                 cur["lines"].append(raw)
                 i += 1
                 continue
-            if utf16_len(t) > _MAX_HEADING_CHARS:
+            # A short unindented prose line is not an inferred volume/chapter
+            # heading merely because a real chapter heading immediately follows.
+            def prose_line(value):
+                title = _JS_SPACE_RE.sub(" ", js_trim(value))
+                return (not (_VOLUME_RE.match(title) or _CHAPTER_RE.match(title))
+                        and bool(re.search(r"""[。！？!?；;][”’"'）)】\]」』》]*$""", title)))
+            if utf16_len(t) > _MAX_HEADING_CHARS or prose_line(raw):
                 # 顶格但明显是正文长句（排版漏了缩进）：归入当前章正文。
                 if cur is None:
                     cur = {"type": "chap", "title": "", "lines": []}
@@ -197,6 +200,7 @@ def parse_book(text: str) -> dict:
                     not js_trim(nxt)
                     or _INDENT_RE.match(nxt)
                     or utf16_len(js_trim(nxt)) > _MAX_HEADING_CHARS
+                    or prose_line(nxt)
                 ):
                     break
                 end += 1
@@ -267,19 +271,25 @@ def parse_book(text: str) -> dict:
     return {"chapters": chapters, "volumes": volumes}
 
 
-def chapter_sentences(chapter: dict) -> list[str]:
-    """按行 → 分句；与阅读器 chapterSentences 一致。"""
-    lines = _CHAPTER_VERSION_RE.split((chapter or {}).get("text") or "")
-    sentences: list[str] = []
-    for line in lines:
-        t = js_trim(line)
+def chapter_sentence_lines(chapter: dict) -> list[list[str]]:
+    """Authoritative per-paragraph sentences for hashes, rendering and time axes."""
+    rows: list[list[str]] = []
+    # Python str.strip is also applied when corpus sentences are registered.
+    # Include both JS trim characters and Python-only whitespace in one pass.
+    trim_chars = _JS_WS + "\x1c\x1d\x1e\x1f\x85"
+    for line in _CHAPTER_VERSION_RE.split((chapter or {}).get("text") or ""):
+        t = line.strip(trim_chars)
         if not t:
             continue
-        for sentence in segment.split_sentences(t):
-            s = js_trim(sentence)
-            if s:
-                sentences.append(s)
-    return sentences
+        parts = [sentence.strip(trim_chars) for sentence in segment.split_sentences(t)]
+        parts = [part for part in parts if part]
+        if parts:
+            rows.append(parts)
+    return rows
+
+
+def chapter_sentences(chapter: dict) -> list[str]:
+    return [sentence for row in chapter_sentence_lines(chapter) for sentence in row]
 
 
 def chapters_for_register(parsed: dict) -> list[dict]:

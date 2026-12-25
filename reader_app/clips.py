@@ -6,7 +6,7 @@ from itertools import groupby
 from urllib.parse import quote
 
 from ebook_crawler.narration import speech_key
-from .server import AUDIO_EXTENSIONS, ApiError, read_json_file
+from .server import AUDIO_EXTENSIONS, ApiError, read_json_file, virtual_audio_manifest, is_within
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clip_files(
@@ -50,7 +50,10 @@ def records(meta):
 
 
 def stamp(path):
-    a, b = path.stat(), path.with_suffix(".json").stat()
+    b = path.with_suffix(".json").stat()
+    if not path.is_file() and virtual_audio_manifest(path):
+        return f"pool:1:{b.st_size}:{b.st_mtime_ns}"
+    a = path.stat()
     return f"2:{a.st_size}:{a.st_mtime_ns}:{b.st_size}:{b.st_mtime_ns}"
 
 
@@ -66,7 +69,8 @@ class ClipIndex:
         with self.guard:
             if time.monotonic() < self.next_scan:
                 return
-            books = read_json_file(self.shelf.books_file, {}).get("books", [])
+            doc=read_json_file(self.shelf.books_file,{})
+            books=[*(doc.get("books") or []),*(doc.get("legacy_audio_views") or [])]
             with self.shelf.connection() as db:
                 old = {(r["book"], r["corpus"], r["filename"]): r
                        for r in db.execute("SELECT * FROM clip_files")}
@@ -83,7 +87,10 @@ class ClipIndex:
                             try:
                                 names = [name[:-5]+ext for ext in AUDIO_EXTENSIONS if name[:-5]+ext in files]
                                 if not names:
-                                    continue
+                                    expected = name[:-5]+".wav"
+                                    if not virtual_audio_manifest(folder/expected):
+                                        continue
+                                    names = [expected]
                                 if len(names) > 1:
                                     ext = read_json_file(folder/name, {}).get("ext", "")
                                     if name[:-5]+"."+ext not in names:
@@ -113,8 +120,11 @@ class ClipIndex:
             for row in rows:
                 try:
                     book = self.shelf.get_book_raw(row["book"])
-                    path = self.shelf.resolve_readaloud_file(book, row["filename"], row["corpus"])
-                    if stamp(path) != row["stamp"]:
+                    audio = self.shelf._readaloud_audio_dir(book)
+                    corpus = self.shelf._corpus_dir(audio, row["corpus"])
+                    # Do not materialize a whole chunk just to return clip coordinates.
+                    path = corpus / row["filename"]
+                    if not is_within(path, corpus) or stamp(path) != row["stamp"]:
                         continue
                 except (ApiError, OSError):
                     continue

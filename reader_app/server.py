@@ -37,6 +37,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,7 @@ import webbrowser
 import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -318,6 +320,143 @@ def read_json_file(path: Path, default):
     except (OSError, json.JSONDecodeError) as exc:
         LOG.error("读取 %s 失败：%s", path, exc)
         return copy.deepcopy(default)
+
+
+def _pool_backend():
+    # Optional dependency: standalone Reader keeps handling ordinary audio.
+    try:
+        from novel_tts.services.asset_pool import AssetPool, materialize_manifest
+        from novel_tts.platform import paths
+    except ImportError:
+        from synthesis.src.novel_tts.services.asset_pool import AssetPool, materialize_manifest
+        from synthesis.src.novel_tts.platform import paths
+    root = paths.readaloud_dir() / "asset-pool"
+    if not AssetPool.exists(root):
+        raise FileNotFoundError("shared asset pool is unavailable")
+    return _open_pool(AssetPool, root), materialize_manifest, root
+
+
+@lru_cache(maxsize=2)
+def _open_pool(pool_type, root: Path):
+    return pool_type(root)
+
+
+def virtual_chunk(path: Path, manifest: dict | None = None) -> dict | None:
+    """Validate pool references without materializing an audio file."""
+    if not CHUNK_JSON_RE.fullmatch(path.name) or not is_within(path, path.parent):
+        return None
+    try:
+        if manifest is None:
+            manifest = read_json_file(path, {})
+        if not isinstance(manifest, dict) or manifest.get("storage_kind") != "pool_manifest_v1":
+            return None
+        recipe = manifest.get("pool")
+        if not isinstance(recipe, dict):
+            return None
+        pool, _materialize, _root = _pool_backend()
+        if not pool.validate(recipe):
+            return None
+        return manifest
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError, sqlite3.Error):
+        return None
+
+
+def virtual_audio_manifest(path: Path) -> dict | None:
+    if path.suffix.lower() not in AUDIO_EXTENSIONS:
+        return None
+    return virtual_chunk(path.with_suffix(".json"))
+
+
+def public_readaloud_manifest(manifest: dict, *, keep_kind: bool = False) -> dict:
+    """Only the internal resolver may read recipes/ownership/checkpoint markers."""
+    if not isinstance(manifest,dict):
+        return manifest
+    if not (manifest.get("storage_kind")=="pool_manifest_v1" or
+            any(k in manifest for k in ("pool","pool_owner","pool_generation","pending_checkpoint"))):
+        return manifest
+    result=dict(manifest)
+    for key in ("pool","owner","generation","recipe","asset_recipe","pool_owner",
+                "pool_generation","logical_bytes","pending_checkpoint"):
+        result.pop(key,None)
+    if not keep_kind:
+        result.pop("storage_kind",None)
+    return result
+
+
+def _owned_pool_manifest(path: Path):
+    """Capture a real, path-owned virtual manifest before a destructive operation."""
+    if not re.fullmatch(r"(?:c)?\d+-\d+\.json", path.name, re.IGNORECASE):
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        canonical = path.resolve()
+        manifest = read_json_file(canonical, {})
+        if not isinstance(manifest, dict) or manifest.get("storage_kind") != "pool_manifest_v1":
+            return None
+        owner = hashlib.sha256(os.path.normcase(str(canonical)).encode("utf-8")).hexdigest()
+        if manifest.get("pool_owner") != owner or not isinstance(manifest.get("pool"), dict):
+            return None
+        if not manifest.get("pool_generation"):
+            return None
+        return canonical, manifest
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+
+
+def _protected_pool_directory(directory: Path, *, recursive: bool = False) -> bool:
+    try:
+        try:
+            from novel_tts.platform import paths
+        except ImportError:
+            from synthesis.src.novel_tts.platform import paths
+        pool = paths.readaloud_dir() / "asset-pool"
+        return (is_within(directory, pool) or
+                (recursive and is_within(pool, directory)))
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return False
+
+
+def _owned_pool_manifests(directory: Path):
+    """Enumerate descendants for whole-directory deletion; never follow linked dirs."""
+    if not directory.is_dir() or directory.is_symlink():
+        return []
+    rows = []
+    for folder, dirs, files in os.walk(directory, followlinks=False):
+        base = Path(folder)
+        if not is_within(base, directory):
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if not (base / d).is_symlink()
+                   and not getattr(base / d, "is_junction", lambda: False)()]
+        for name in files:
+            entry = _owned_pool_manifest(base / name)
+            if entry and is_within(entry[0], directory):
+                rows.append(entry)
+    return rows
+
+
+def _release_removed_pool_manifests(rows):
+    # Pass only captured, now-absent canonical paths to shared release logic.
+    removed = []
+    for path, manifest in rows:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            removed.append((path, manifest))
+        except OSError:
+            # Inaccessible is not proof of removal.
+            continue
+    if not removed:
+        return
+    try:
+        try:
+            from novel_tts.services.pool_corpus import release_removed
+        except ImportError:
+            from synthesis.src.novel_tts.services.pool_corpus import release_removed
+        release_removed(removed)
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):
+        LOG.warning("已删除虚拟清单，引用暂留待安全核对", exc_info=True)
 
 
 def write_json_file(path: Path, data, backup: bool = True) -> None:
@@ -1008,9 +1147,15 @@ class Library:
     @staticmethod
     def _corpus_audio_files(corpus_dir: Path) -> set[str]:
         try:
-            return set(os.listdir(corpus_dir))
+            names = set(os.listdir(corpus_dir))
         except OSError:
             return set()
+        for name in tuple(names):
+            if CHUNK_JSON_RE.fullmatch(name):
+                aliases = {name[:-5] + ext for ext in AUDIO_EXTENSIONS}
+                if not aliases.intersection(names) and virtual_chunk(corpus_dir / name):
+                    names.update(aliases)
+        return names
 
     @staticmethod
     def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -1146,20 +1291,20 @@ class Library:
         raw_audio = str(book.get("audio_dir") or "")
         book_abs = self.resolve_user_path(raw_book)
         audio_abs = self.resolve_user_path(raw_audio)
-        book_exists = bool(book_abs and book_abs.is_file())
+        _source, source_sig = self._public_book_signature(book)
+        storage = self.content_storage(book)
+        book_exists = source_sig is not None
         audio_exists = bool(audio_abs and audio_abs.is_dir())
-        book_in_data = bool(book_abs and is_within(book_abs, self.dir))
+        book_in_data = storage == "sqlite" or bool(book_abs and is_within(book_abs, self.dir))
         audio_in_data = bool(audio_abs and is_within(audio_abs, self.dir))
         book_size = None
         book_modified = None
         file_name = book_abs.name if book_abs else (Path(raw_book).name if raw_book else "")
         if book_exists:
-            try:
-                st = book_abs.stat()
-                book_size = st.st_size
-                book_modified = ts_iso(st.st_mtime)
-            except OSError:
-                book_exists = False
+            book_size, stamp = source_sig
+            book_modified = ts_iso(stamp / 1_000_000_000)
+            if storage == "sqlite":
+                file_name = str((book.get("content") or {}).get("file_name") or file_name)
         has_data, has_index = False, False
         audio_size = 0
         audio_duration_ms = 0
@@ -1226,6 +1371,7 @@ class Library:
             "book_path": raw_book,
             "book_path_abs": str(book_abs) if book_abs else "",
             "book_exists": book_exists,
+            "content_storage": storage,
             "book_size": book_size,
             "book_modified": book_modified,
             "file_name": file_name,
@@ -1578,16 +1724,47 @@ class Library:
 
     # ---- 内容指纹（电子书 / 章节 / 句子 md5） ---------------------------
 
-    def _save_book_fields(self, book_id: str, **fields) -> dict:
+    def _save_book_fields(self, row_id: str, **fields) -> dict:
         """只更新书目记录里的指定字段（用于缓存内容 md5 / 服务端 book_id）。"""
         with self.lock:
             doc = read_json_file(self.books_file, {"version": 1, "books": []})
             for book in doc.get("books") or []:
-                if isinstance(book, dict) and str(book.get("id")) == str(book_id):
+                if isinstance(book, dict) and str(book.get("id")) == str(row_id):
                     book.update(fields)
                     write_json_file(self.books_file, doc)
                     return copy.deepcopy(book)
         raise ApiError(404, "书库里没有这本书")
+
+    def content_storage(self, book: dict) -> str:
+        return "file"
+
+    def book_bytes(self, book: dict) -> bytes:
+        path = self.resolve_user_path(book.get("book_path"))
+        if not path or not path.is_file():
+            raise ApiError(404, "电子书文件不存在")
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            raise ApiError(500, f"读取电子书失败：{exc}") from exc
+
+    def has_book_content(self, book: dict) -> bool:
+        return self._content_signature(book)[1] is not None
+
+    def _public_book_signature(self, book: dict):
+        return self._content_signature(book)
+
+    def _prepare_new_book(self, entry, prepared=None):
+        pass
+
+    def _prepare_book_update(self, entry, original, payload):
+        pass
+
+    def _import_book_files(self, files_root, books):
+        return False
+
+    def import_book_bytes(self, raw: bytes, name: str, **payload):
+        target = self._save_downloaded_ebook(name, raw)
+        return self.add_book(dict(payload, name=name, book_path=self.store_path(target)))
 
     def _content_signature(self, book: dict):
         path = self.resolve_user_path(book.get("book_path"))
@@ -1616,12 +1793,10 @@ class Library:
                 and cached.get("sig") == sig
                 and int((cached.get("summary") or {}).get("md5_version") or 0)
                 == bookid.MD5_VERSION
+                and (cached.get("summary") or {}).get("splitter_version") == bookid.SPLITTER_VERSION
             ):
                 return cached
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise ApiError(500, f"读取电子书失败：{exc}") from exc
+        raw = self.book_bytes(book)
         text = bookid.decode_book_bytes(raw)
         built = bookid.book_identity_for(
             text, str(book.get("name") or ""), bookid.md5_hex(raw)
@@ -1663,7 +1838,8 @@ class Library:
         content = book.get("content") if isinstance(book.get("content"), dict) else {}
         if (
             content.get("book_md5")
-            and int(content.get("md5_version") or 1) != bookid.MD5_VERSION
+            and (int(content.get("md5_version") or 1) != bookid.MD5_VERSION
+                 or content.get("splitter_version") != bookid.SPLITTER_VERSION)
         ):
             return {}
         out = dict(content) if content.get("book_md5") else {}
@@ -1729,7 +1905,10 @@ class Library:
         try:
             return self.book_content_identity(book, refresh=refresh), ""
         except ApiError as exc:
+            prior = book.get("content") if isinstance(book.get("content"), dict) else {}
             cached = self._cached_identity(book) or self._identity_from_corpus(book)
+            if not cached and prior.get("book_md5"):
+                cached = dict(prior)
             if cached:
                 cached["cached"] = True
                 cached["stale"] = True
@@ -1806,7 +1985,7 @@ class Library:
             "error": error,
         }
 
-    def add_book(self, payload: dict) -> dict:
+    def add_book(self, payload: dict, *, prepared=None) -> dict:
         raw_path = clean_text(payload.get("book_path"), 2000)
         if not raw_path:
             raise ApiError(400, "电子书路径不能为空")
@@ -1866,6 +2045,7 @@ class Library:
                 "updated_at": created,
                 "last_opened_at": None,
             }
+            self._prepare_new_book(entry, prepared)
             books.append(entry)
             doc["version"] = doc.get("version") or 1
             write_json_file(self.books_file, doc)
@@ -1937,8 +2117,7 @@ class Library:
             score, field = self._identity_match_score(wanted, other)
             if not score:
                 continue
-            book_path = self.resolve_user_path(book.get("book_path"))
-            exists = bool(book_path and book_path.is_file())
+            exists = self.has_book_content(book)
             stamp = str(
                 book.get("last_opened_at")
                 or book.get("updated_at")
@@ -1970,6 +2149,7 @@ class Library:
             if target is None:
                 raise ApiError(404, "书库里没有这本书")
 
+            original = copy.deepcopy(target)
             if "name" in payload:
                 name = clean_text(payload.get("name"), 300)
                 if name:
@@ -2021,6 +2201,7 @@ class Library:
             if "note" in payload:
                 target["note"] = clean_text(payload.get("note"), 2000)
             target["updated_at"] = now_iso()
+            self._prepare_book_update(target, original, payload)
             write_json_file(self.books_file, doc)
             # 换了电子书文件（或书名变了会改 book_id 候选）就重算内容 md5
             if "book_path" in payload or "name" in payload:
@@ -2076,7 +2257,7 @@ class Library:
                     return False
                 return True
 
-            if book_path:
+            if book_path and self.content_storage(target) != "sqlite":
                 key = str(book_path)
                 if key in other_book_paths:
                     warnings.append("其他书籍记录仍在使用这个电子书文件，未删除文件")
@@ -2105,13 +2286,19 @@ class Library:
                     warnings.append("其他书籍记录仍在使用这个朗读数据目录，未删除目录")
                 elif str(audio_path.resolve()) in protected_audio_dirs or nested_other:
                     warnings.append("朗读数据目录包含其他书籍的文件或整个朗读数据根目录，未删除目录")
+                elif _protected_pool_directory(audio_path, recursive=True):
+                    warnings.append("朗读数据目录指向或包含全局共享池，保留原文件")
                 elif audio_path.is_dir():
                     if _safe_target(audio_path, "朗读数据"):
+                        pool_rows = _owned_pool_manifests(audio_path)
                         try:
                             shutil.rmtree(audio_path)
                             deleted.append(key)
                         except OSError as exc:
                             warnings.append(f"删除朗读数据失败：{exc}")
+                        finally:
+                            # A partially failed rmtree may still have removed individual manifests.
+                            _release_removed_pool_manifests(pool_rows)
                 elif audio_path.exists():
                     warnings.append("朗读数据路径不是文件夹，未删除目录")
 
@@ -2157,6 +2344,7 @@ class Library:
 
     def consolidate_book(self, book_id: str, move_book: bool = True, move_audio: bool = True) -> dict:
         """把电子书和朗读数据移到 data/ 下，并更新书库里的路径。"""
+        self._check_pool_migration_idle()
         moved: list[dict] = []
         skipped: list[dict] = []
         warnings: list[str] = []
@@ -2171,7 +2359,9 @@ class Library:
 
             if move_book:
                 book_path = self.resolve_user_path(target.get("book_path"))
-                if not book_path or not book_path.is_file():
+                if self.content_storage(target) == "sqlite":
+                    skipped.append({"kind": "book", "reason": "正文已存储在阅读数据库", "path": str(self.dir)})
+                elif not book_path or not book_path.is_file():
                     skipped.append({"kind": "book", "reason": "电子书文件不存在",
                                     "path": str(book_path) if book_path else ""})
                 elif is_within(book_path, self.dir):
@@ -2201,6 +2391,9 @@ class Library:
                                     "path": str(audio_path)})
                 elif is_within(audio_path, self.dir):
                     skipped.append({"kind": "audio", "reason": "已经在项目数据目录内",
+                                    "path": str(audio_path)})
+                elif _protected_pool_directory(audio_path, recursive=True) or _owned_pool_manifests(audio_path):
+                    skipped.append({"kind": "audio", "reason": "共享语料路径绑定，暂不可移动；请保留原目录",
                                     "path": str(audio_path)})
                 else:
                     name = audio_path.name or (safe_filename(str(target.get("name") or "book")) + ".readaloud")
@@ -2392,12 +2585,17 @@ class Library:
                     if candidate.is_file():
                         audio_file = candidate
                         break
-            if audio_file is None:
+            virtual = virtual_chunk(Path(entry.path), manifest) if audio_file is None else None
+            if audio_file is None and virtual is None:
                 continue
-            try:
-                audio_size = audio_file.stat().st_size
-            except OSError:
-                audio_size = 0
+            if virtual is not None:
+                audio_file = corpus_dir / (base + ".wav")
+                audio_size = as_int(manifest.get("bytes"), 0)
+            else:
+                try:
+                    audio_size = audio_file.stat().st_size
+                except OSError:
+                    audio_size = 0
             sample = ""
             segments = manifest.get("segments")
             if isinstance(segments, list) and segments and isinstance(segments[0], dict):
@@ -2539,7 +2737,12 @@ class Library:
         key = str(voice_key or "").strip() or self._default_corpus_key(audio)
         if not key:
             raise ApiError(404, "朗读数据目录里没有按音色保存的语料")
-        return self._read_corpus_index(book, audio, key)
+        index=self._read_corpus_index(book, audio, key)
+        for chapter in index.get("chapters") or []:
+            if isinstance(chapter,dict) and isinstance(chapter.get("chunks"),list):
+                chapter["chunks"]=[public_readaloud_manifest(row,keep_kind=True) if isinstance(row,dict) else row
+                                   for row in chapter["chunks"]]
+        return index
 
     def delete_readaloud_data(self, book_id: str, payload: dict) -> dict:
         """删除本地某些音色在指定章节下的朗读数据。
@@ -2547,6 +2750,7 @@ class Library:
         ``voices`` 可以传本地语料 key（``legacy`` / ``voices/<目录>``）或 ``voice_id``；
         传 ``voice_id`` 时，会删掉该音色在本地的所有语料目录。
         """
+        self._check_pool_migration_idle()
         book = self.get_book_raw(book_id)
         audio = self.resolve_audio(book)
         if audio is None or not audio.is_dir():
@@ -2684,7 +2888,52 @@ class Library:
         if not is_within(path, corpus_dir):
             raise ApiError(403, "不在朗读数据目录内")
         if not path.is_file():
-            raise ApiError(404, "文件不存在")
+            manifest = virtual_audio_manifest(path)
+            if manifest is None:
+                raise ApiError(404, "文件不存在或共享语料不可用")
+            try:
+                _pool, materialize, root = _pool_backend()
+                cache = self.dir / ".cache" / "readaloud-pool"
+                key = hashlib.sha256(json.dumps(manifest["pool"], sort_keys=True,
+                                                separators=(",", ":")).encode("utf-8")).hexdigest()
+                dest = cache / (key + ".wav")
+                with self._transcode_lock("shared-pool-materialization"):
+                    cache.mkdir(parents=True, exist_ok=True)
+                    total = 0
+                    now = time.time()
+                    old_entries = []
+                    for old in cache.glob("*.wav"):
+                        if old == dest:
+                            continue
+                        try:
+                            st = old.stat()
+                            if now - st.st_mtime > 3600:
+                                old.unlink()
+                                continue
+                            total += st.st_size
+                            old_entries.append((st.st_mtime, st.st_size, old))
+                        except OSError:
+                            pass
+                    if not dest.is_file() or dest.stat().st_size <= 44:
+                        expected = 128 + int(manifest["pool"]["count"]) * 2
+                        limit = 1024**3
+                        for mtime, size, old in sorted(old_entries):
+                            if total + expected <= limit:
+                                break
+                            if now - mtime < 60:
+                                continue
+                            try:
+                                old.unlink()
+                                total -= size
+                            except OSError:
+                                pass
+                        if total + expected > limit:
+                            raise OSError("shared audio temporary cache is full")
+                        materialize(manifest, dest, root, fmt="wav")
+                    os.utime(dest, None)
+                return dest
+            except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError, sqlite3.Error) as exc:
+                raise ApiError(503, "共享语料无法播放") from exc
         return path
 
     def readaloud_audio_for_format(self, source: Path, fmt: str = "") -> Path:
@@ -2783,6 +3032,11 @@ class Library:
             return lock
 
     # ---- 本机历史朗读数据压缩（ffmpeg 逐块转码） ---------------------------
+
+    def _check_pool_migration_idle(self):
+        busy=getattr(self,"_pool_migration_guard",None)
+        if busy is not None and busy():
+            raise ApiError(409,"旧语料SQLite转换任务运行中，请等待它结束")
 
     def _local_compaction_scan(self, book: dict) -> dict:
         """扫描本地所有语料的实际音频文件，给压缩预览和后台任务共用。"""
@@ -2937,6 +3191,7 @@ class Library:
 
     def start_local_compact(self, book_id: str, payload: dict) -> dict:
         """创建本机压缩任务；如果所有文件已经符合目标格式则直接返回 noop。"""
+        self._check_pool_migration_idle()
         book = self.get_book_raw(book_id)
         target = str(payload.get("format") or "").strip().lower() or "opus"
         preview = self.compact_preview(book_id, target)
@@ -2980,6 +3235,7 @@ class Library:
             "paused": False,
         }
         with self.sync_guard:
+            self._check_pool_migration_idle()
             if self._running_sync_jobs_locked():
                 raise ApiError(409, "已有朗读数据任务在运行，请等待它完成")
             self.sync_active_id = job["id"]
@@ -3883,7 +4139,7 @@ class Library:
             payload["warnings"].append("还没有可用的朗读服务，只能查看/管理本地语料。")
         else:
             try:
-                payload["remote_books"] = self._remote_books(base)
+                payload["remote_books"] = self._remote_books(base,audio_only=True)
             except ApiError as exc:
                 payload["remote"]["available"] = False
                 if not payload["error"]:
@@ -4571,7 +4827,7 @@ class Library:
                 "downloadable_bytes": 0,
                 "downloadable_voices": [],
             })
-            if matches:
+            if matches and (not book.get("canonical") or book.get("registered") is True):
                 local_book = local_raw.get(str(matches[0].get("id") or ""))
                 if local_book is not None:
                     identity = self._cached_identity(local_book)
@@ -4967,7 +5223,7 @@ class Library:
 
     def _find_local_book_for_remote(self, remote_book_id: str,
                                     remote_md5: str = "") -> dict | None:
-        """按 book_id（bk_<book_md5>）或整书内容 md5 找本地已收录的书。"""
+        """按当前规范 book_id 或整书旧/新内容 md5 找本地已收录的书。"""
         remote_book_id = str(remote_book_id or "").strip()
         remote_md5 = str(remote_md5 or "").strip().lower()
         with self.lock:
@@ -5034,7 +5290,21 @@ class Library:
         if not remote_book_id:
             raise ApiError(400, "缺少服务端书籍 id")
         rid = quote(remote_book_id, safe="")
-        status = self._tts_get_json(base, f"/api/v1/reader/books/{rid}/status")
+        current=None
+        try:
+            current=next((row for row in self._remote_books(base)
+                          if row["book_id"]==remote_book_id and row.get("canonical") and row.get("complete")),None)
+        except ApiError:
+            pass
+        try:
+            # Prefer actual worker status. Catalogue registration summaries
+            # can lag a recently completed synthesis; do not suppress its audio.
+            status = self._tts_get_json(base, f"/api/v1/reader/books/{rid}/status")
+        except ApiError as exc:
+            if exc.extra.get("remote_status",exc.status) not in (404,503) or current is None:raise
+            # Authority ebook remains available even when the worker is
+            # offline. Unknown audio availability is not a positive match.
+            status=dict(current,voices=[],audio_unavailable=True)
         remote_name = clean_text(status.get("name"), 300) or remote_book_id
         remote_md5 = str(status.get("md5") or "").strip().lower()
 
@@ -5064,30 +5334,12 @@ class Library:
                 book = matched
                 reused = True
             else:
-                target = self._save_downloaded_ebook(remote_name, raw)
-                try:
-                    added = self.add_book({
-                        "name": remote_name,
-                        "book_path": self.store_path(target),
-                        "audio_dir": "",
-                    })
-                except Exception:
-                    try:
-                        if not any(
-                            self.resolve_user_path(row.get("book_path")) == target
-                            for row in (read_json_file(
-                                self.books_file, {"version": 1, "books": []}
-                            ).get("books") or [])
-                            if isinstance(row, dict)
-                        ):
-                            target.unlink(missing_ok=True)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    raise
+                alias="remote:"+hashlib.sha256((base+"|"+str(status.get("work_id") or remote_book_id)).encode("utf8")).hexdigest()
+                added = self.import_book_bytes(raw, remote_name, audio_dir="",source="sync",alias=alias)
                 book = self.get_book_raw(str((added.get("book") or {}).get("id") or ""))
 
         local_book_id = str(book.get("id") or "")
-        if not reused and local_book_id and status.get("work_id"):
+        if not reused and local_book_id and status.get("work_id") and not book.get("canonical_ref"):
             from .portable import work_id
             book = self._save_book_fields(local_book_id,work_id=work_id(remote_md5,status["work_id"]))
         if not local_book_id:
@@ -5097,6 +5349,8 @@ class Library:
             {"book_id": remote_book_id, "md5": remote_md5},
         )
         identity, identity_error = self.identity_for_book(book)
+        if remote_md5 and identity.get("book_md5")!=remote_md5:
+            raise ApiError(409,"本地当前权威正文与远端书籍MD5不一致")
         if not identity.get("book_md5"):
             raise ApiError(
                 400,
@@ -5167,7 +5421,8 @@ class Library:
                 else:
                     raise
         else:
-            sync_message = "服务端没有已有朗读数据，只下载了电子书"
+            sync_message = ("朗读服务当前不可用，仅同步电子书" if status.get("audio_unavailable") else
+                            "服务端没有已有朗读数据，只下载了电子书")
 
         message = (
             f"已下载电子书《{remote_name}》"
@@ -5200,10 +5455,7 @@ class Library:
         if sig[0] > 60 * 1024 * 1024:
             raise ApiError(413, "电子书超过 60 MB")
         # Keep one snapshot and avoid caching entire books during bulk uploads.
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise ApiError(400, "无法读取本地电子书") from exc
+        raw = self.book_bytes(book)
         summary = bookid.parse_book_identity(bookid.decode_book_bytes(raw))["summary"]
         endpoint = "/api/v1/reader/ebook-sync/" + summary["book_md5"]
         check = self._tts_get_json(base, endpoint)
@@ -5222,23 +5474,33 @@ class Library:
             raise ApiError(502, "远端未确认导入结果")
         return {"imported": result["imported"]}
 
-    def _remote_books(self, base: str) -> list[dict]:
+    def _remote_books(self, base: str, *, audio_only=False) -> list[dict]:
         payload = self._tts_get_json(base, "/api/v1/reader/books")
         books = payload.get("books")
         if not isinstance(books, list):
             raise ApiError(502, "朗读服务没有返回书籍列表（需要 novel-tts 的 /api/v1/reader/books）")
+        if audio_only:
+            books=[b for b in books if isinstance(b,dict) and ("registered" not in b or b.get("registered") is True)]
+            books.extend(b for b in payload.get("historical_books",[]) if isinstance(b,dict))
         out = []
+        seen=set()
         for item in books:
             if not isinstance(item, dict):
                 continue
             remote_id = str(item.get("book_id") or "").strip()
-            if not remote_id:
+            if not remote_id or remote_id in seen:
                 continue
+            seen.add(remote_id)
             out.append({
                 "book_id": remote_id,
+                "registered":item.get("registered"),
+                "canonical":"registered" in item and bool(item.get("work_id")),
+                "complete":item.get("complete",True),
+                "ready":item.get("ready"),
+                "historical":bool(item.get("historical")),
                 "work_id": str(item.get("work_id") or ""),
                 "name": str(item.get("name") or ""),
-                "md5": str(item.get("md5") or ""),
+                "md5": str(item.get("md5") or item.get("book_md5") or ""),
                 "file_md5": str(item.get("file_md5") or ""),
                 "text_md5": str(item.get("text_md5") or ""),
                 "total": as_int(item.get("total"), 0),
@@ -5365,7 +5627,7 @@ class Library:
                     audio.mkdir(parents=True, exist_ok=True)
         if audio.is_dir():
             try:
-                audio_files = set(os.listdir(audio))
+                audio_files = self._corpus_audio_files(audio)
             except OSError:
                 audio_files = set()
             try:
@@ -5417,6 +5679,10 @@ class Library:
                         file_size = int(candidate.stat().st_size)
                 except (OSError, ValueError):
                     file_size = 0
+            if file_size <= 0 and file_name in audio_files and Path(file_name).name == file_name:
+                virtual = virtual_audio_manifest(audio / file_name)
+                if virtual is not None:
+                    file_size = max(1, as_int(virtual.get("bytes"), 0))
             file_ok = file_size > 0
             manifest_ok = bool(manifest_name) and "/" not in manifest_name \
                 and "\\" not in manifest_name and manifest_name in audio_files
@@ -5443,7 +5709,7 @@ class Library:
         book = self.get_book_raw(book_id)
         service = self._service_raw(service_id)
         base = normalize_service_url(service.get("url"))
-        remote_books = self._remote_books(base)
+        remote_books = self._remote_books(base,audio_only=True)
         if not remote_book_id:
             identity, _ = self.identity_for_book(book)
             if identity:
@@ -5940,6 +6206,7 @@ class Library:
 
     def start_readaloud_sync(self, book_id: str, payload: dict) -> dict:
         """创建后台同步任务。mode=missing 补缺；mode=resync 删除后重下。"""
+        self._check_pool_migration_idle()
         book = self.get_book_raw(book_id)
         identity_hint, _identity_note = self.identity_for_book(book)
         detach_note = self._detach_shared_audio_dir(
@@ -6039,6 +6306,7 @@ class Library:
             "paused": False,
         }
         with self.sync_guard:
+            self._check_pool_migration_idle()
             if self._running_sync_jobs_locked():
                 raise ApiError(409, "已有朗读数据同步任务在运行，请等待它完成")
             self.sync_active_id = job["id"]
@@ -6225,6 +6493,8 @@ class Library:
     def _remove_local_chapter_files(self, audio: Path, chapter_index: int,
                                     chapter: dict | None) -> tuple[int, int]:
         """删除某一章的音频/分段文件，返回 (删除文件数, 释放字节数)。"""
+        if _protected_pool_directory(audio):
+            raise ApiError(409, "禁止从阅读库直接删除全局共享池文件")
         names: set[str] = set()
         if isinstance(chapter, dict):
             for chunk in chapter.get("chunks") or []:
@@ -6243,6 +6513,7 @@ class Library:
             pass
         removed = 0
         freed = 0
+        pool_rows = []
         for name in names:
             if not name or "/" in name or "\\" in name or "\x00" in name:
                 continue
@@ -6251,15 +6522,25 @@ class Library:
                 continue
             try:
                 if path.is_file():
+                    pool_row = _owned_pool_manifest(path)
+                    if pool_row:
+                        # A stale/malicious index may name another chapter. Never
+                        # remove a real owned pool manifest beyond the requested chapter.
+                        match = CHUNK_JSON_RE.fullmatch(path.name)
+                        if not match or int(match.group(1)) != int(chapter_index):
+                            continue
                     try:
                         size = path.stat().st_size
                     except OSError:
                         size = 0
                     path.unlink()
+                    if pool_row:
+                        pool_rows.append(pool_row)
                     removed += 1
                     freed += size
             except OSError as exc:
                 LOG.warning("删除朗读数据文件失败 %s：%s", path, exc)
+        _release_removed_pool_manifests(pool_rows)
         return removed, freed
 
     def _delete_local_chapter(self, audio: Path, chapter_index: int, chapter: dict | None) -> int:
@@ -6272,7 +6553,18 @@ class Library:
         # remote_chapter 与 chapter_index 不同：跨版本按章节 md5 对齐时，
         # 服务端章节号可能和本地章节号不一样；文件名按本地章节号，URL 用服务端章节号。
         remote_index = chapter_index if remote_chapter is None else int(remote_chapter)
-        voice_query = f"?voice={quote(voice, safe='')}" if voice else ""
+        params = {"voice": voice} if voice else {}
+        if chunk.get("storage_kind") == "pool_manifest_v1":
+            fmt = str(chunk.get("format") or "").lower()
+            if not need_audio and isinstance(existing, dict):
+                fmt = audio_format_from_filename(existing.get("file") or "") or fmt
+            if fmt in ("opus", "wav", "flac", "m4a", "mp3"):
+                params["format"] = fmt
+            # A physical download replaces an invalid virtual reference and needs
+            # the actual output manifest, even if the old JSON still exists.
+            if need_audio:
+                need_manifest = True
+        voice_query = "?" + urlencode(params) if params else ""
         chunk_index = as_int(chunk.get("index"), 0)
         stem = f"c{int(chapter_index):04d}-{chunk_index:03d}"
         existing = existing if isinstance(existing, dict) else {}
@@ -6330,6 +6622,16 @@ class Library:
                 manifest["chapter"] = chapter_index
                 manifest["remote_chapter"] = remote_index
             manifest_name = stem + ".json"
+            # Remote downloads have their own real audio file, no external pool dependency.
+            if chunk.get("storage_kind") == "pool_manifest_v1" or manifest.get("storage_kind") == "pool_manifest_v1":
+                for field in ("storage_kind", "pool", "owner", "generation",
+                              "logical_bytes", "pool_owner", "pool_generation",
+                              "recipe", "asset_recipe", "pending_checkpoint"):
+                    manifest.pop(field, None)
+                manifest["format"] = audio_format_from_filename(file_name)
+                manifest["ext"] = Path(file_name).suffix.lower().lstrip(".")
+                manifest["bytes"] = (audio / file_name).stat().st_size
+            manifest=public_readaloud_manifest(manifest)
             atomic_write_bytes(
                 audio / manifest_name,
                 (json.dumps(manifest, ensure_ascii=False) + "\n").encode("utf-8"),
@@ -6445,6 +6747,8 @@ class Library:
                         audio_ok = (audio / audio_name).stat().st_size > 0
                     except OSError:
                         audio_ok = False
+                if not audio_ok and audio_name and Path(audio_name).name == audio_name:
+                    audio_ok = virtual_audio_manifest(audio / audio_name) is not None
                 manifest_ok = False
                 if manifest_name and (audio / manifest_name).is_file():
                     try:
@@ -6779,6 +7083,7 @@ class Library:
         `confirm_synth=false` 且某些音色在服务端没有数据时返回 `409`，
         `detail.needs_synth` 列出需要合成的音色/章节；管理页弹确认后带 `confirm_synth=true` 重试。
         """
+        self._check_pool_migration_idle()
         book = self.get_book_raw(book_id)
         identity_hint, _identity_note = self.identity_for_book(book)
         detach_note = self._detach_shared_audio_dir(
@@ -7091,6 +7396,7 @@ class Library:
         }
         queued = False
         with self.sync_guard:
+            self._check_pool_migration_idle()
             if needs_synth:
                 if self._running_synth_job_locked() is not None:
                     # 合成任务一次只跑一个；后提交的需要合成的任务排队等待。
@@ -8241,9 +8547,23 @@ class Library:
             raise ApiError(400, "缺少书签 key")
         return key, book_id
 
+    def _read_bookmark_store(self) -> dict:
+        # Never mistake an unreadable existing store for an empty library and
+        # overwrite it on the next sync. Missing files are the only empty case.
+        try:
+            with self.bookmarks_file.open("r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except FileNotFoundError:
+            return {"version": 1, "items": {}}
+        except (OSError, ValueError) as exc:
+            raise ApiError(503, "书签文件暂时无法读取，已保留原文件，请稍后重试。") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("items"), dict):
+            raise ApiError(503, "书签文件格式无法读取，已保留原文件。")
+        return doc
+
     def list_bookmarks(self, key: str = "") -> dict:
         with self.lock:
-            doc = read_json_file(self.bookmarks_file, {"version": 1, "items": {}})
+            doc = self._read_bookmark_store()
             items = doc.get("items") if isinstance(doc.get("items"), dict) else {}
             key = clean_text(key, 500)
             if key:
@@ -8263,7 +8583,7 @@ class Library:
             one = payload.get("bookmark")
             incoming = [one] if isinstance(one, dict) else []
         with self.lock:
-            doc = read_json_file(self.bookmarks_file, {"version": 1, "items": {}})
+            doc = self._read_bookmark_store()
             items = doc.get("items")
             if not isinstance(items, dict):
                 items = {}
@@ -8271,9 +8591,6 @@ class Library:
             old = items.get(key)
             merged = self._merge_bookmark_lists(old, incoming)
             items[key] = merged
-            if len(items) > 3000:
-                items = dict(list(items.items())[-3000:])
-                doc["items"] = items
             doc["version"] = doc.get("version") or 1
             write_json_file(self.bookmarks_file, doc, backup=False)
             return {
@@ -8290,7 +8607,7 @@ class Library:
         if not key or not bookmark_id:
             raise ApiError(400, "缺少书签 key 或 id")
         with self.lock:
-            doc = read_json_file(self.bookmarks_file, {"version": 1, "items": {}})
+            doc = self._read_bookmark_store()
             items = doc.get("items")
             if not isinstance(items, dict):
                 items = {}
@@ -8471,6 +8788,15 @@ class Library:
     def open_book_target(self, book_id: str, target: str) -> dict:
         book = self.get_book_raw(book_id)
         target = str(target or "book")
+        if target == "book" and self.content_storage(book) == "sqlite":
+            folder = Path(tempfile.mkdtemp(prefix="reader-current-export-"))
+            path = folder / (safe_filename(str(book.get("name") or "book")) + ".txt")
+            path.write_bytes(self.book_bytes(book))
+            self.open_path(path, reveal=True)
+            return {"ok": True, "path": str(path), "target": "book", "temporary_export": True}
+        if target in ("bookdir", "book_dir") and self.content_storage(book) == "sqlite":
+            self.open_path(self.dir)
+            return {"ok": True, "path": str(self.dir), "target": "bookdir", "content_storage": "sqlite"}
         if target == "book":
             path = self.resolve_user_path(book.get("book_path"))
             if not path or not path.is_file():
@@ -8822,7 +9148,24 @@ class Library:
                     current_services_doc["services"][0]["is_default"] = True
 
                 files_copied = 0
-                for sub in ("books", "readaloud"):
+                database_books = self._import_book_files(files_root, current_books_doc["books"])
+                if isinstance(database_books,dict):
+                    # Portable archive IDs are only transfer aliases. Remap all
+                    # progress/bookmark references to the current authority ID.
+                    for old,new in database_books.items():
+                        if old==new:continue
+                        a,b="lib:"+old,"lib:"+new
+                        items=current_progress_doc.setdefault("items",{})
+                        src=items.pop(a,None);dst=items.get(b)
+                        if isinstance(src,dict) and (not isinstance(dst,dict) or iso_ts(src.get("updated_at"))>iso_ts(dst.get("updated_at"))):
+                            items[b]=dict(src,key=b,book_id=new)
+                        items=current_bookmarks_doc.setdefault("items",{})
+                        src=items.pop(a,None)
+                        if isinstance(src,list):items[b]=self._merge_bookmark_lists(items.get(b),src)
+                    if portable_package:
+                        mapping={old:database_books.get(new,new) for old,new in mapping.items()}
+                    current_books_doc["book_order"]=[database_books.get(k,k) for k in current_books_doc.get("book_order",[])]
+                for sub in (("readaloud",) if database_books is True or isinstance(database_books,dict) else ("books", "readaloud")):
                     files_copied += self._copy_import_tree(files_root / sub, self.dir / sub,
                                                            mode == "replace" and not portable_package)
                 if portable_package:
@@ -8992,7 +9335,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/sentence-splitter.js", "/static/sentence-splitter.js"):
                 # 阅读器与后端共用同一份纯函数分句器；独立文件也方便 Node 测试对拍。
-                asset = ROOT / "web" / "sentence-splitter.js"
+                asset = ROOT.parent / "synthesis" / "web" / "sentence-splitter.js"
                 if not asset.is_file():
                     raise ApiError(404, "找不到 sentence-splitter.js")
                 self._send_bytes(
@@ -9103,19 +9446,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if rest == ["text"]:
                     book = self.library.get_book_raw(book_id)
-                    file_path = self.library.resolve_user_path(book.get("book_path"))
-                    if not file_path or not file_path.is_file():
-                        raise ApiError(404, "电子书文件不存在，请检查书库里的路径")
+                    raw = self.library.book_bytes(book)
                     self.library.mark_opened(book_id)
-                    self._send_file(file_path, "application/octet-stream", cache="no-store")
+                    self._send_bytes(raw, "application/octet-stream", cache="no-store")
                     return
                 if rest == ["file"]:
                     book = self.library.get_book_raw(book_id)
-                    file_path = self.library.resolve_user_path(book.get("book_path"))
-                    if not file_path or not file_path.is_file():
-                        raise ApiError(404, "电子书文件不存在")
-                    name = file_path.name or f"{book.get('name') or 'book'}.txt"
-                    self._send_file(file_path, "application/octet-stream", download_name=name)
+                    raw = self.library.book_bytes(book)
+                    name = safe_filename(str(book.get("name") or "book")) + ".txt"
+                    self._send_bytes(raw, "application/octet-stream", download_name=name)
                     return
                 if rest == ["readaloud", "sync", "preview"]:
                     self._send_json(self.library.sync_preview(
@@ -9175,6 +9514,14 @@ class Handler(BaseHTTPRequestHandler):
                     file_path = self.library.resolve_readaloud_file(
                         book, rest[1], query.get("voice") or ""
                     )
+                    if file_path.suffix.lower()==".json" and CHUNK_JSON_RE.fullmatch(file_path.name):
+                        raw_manifest=read_json_file(file_path,{})
+                        public=public_readaloud_manifest(raw_manifest)
+                        if public is not raw_manifest:
+                            # JSON metadata is sent from sanitized bytes; audio
+                            # remains on the existing HTTP Range path.
+                            self._send_json(public,cache="no-cache")
+                            return
                     fmt = (query.get("format") or "").strip().lower()
                     if not fmt and needs_safari_audio_format(
                         self.headers.get("User-Agent") or ""
@@ -9471,37 +9818,12 @@ class Handler(BaseHTTPRequestHandler):
                     200,
                 )
                 return
-            final = self.library.books_dir / safe
-            counter = 1
-            while final.exists():
-                final = self.library.books_dir / (
-                    f"{safe_filename(Path(safe).stem)}-{counter}{suffix}"
-                )
-                counter += 1
-            try:
-                os.replace(tmp, final)
-                try:
-                    os.chmod(final, 0o644)
-                except OSError:
-                    pass
-            except OSError as exc:
-                tmp.unlink(missing_ok=True)
-                raise ApiError(500, f"保存文件失败：{exc}") from exc
-            try:
-                result = self.library.add_book({
-                    "name": query.get("name") or Path(safe).stem,
-                    "book_path": self.library.store_path(final),
-                    "audio_dir": query.get("audio_dir") or "",
-                })
-            except Exception:
-                try:
-                    final.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            result = self.library.import_book_bytes(tmp.read_bytes(),
+                query.get("name") or Path(safe).stem, filename=safe,
+                audio_dir=query.get("audio_dir") or "")
             from .portable import similar
             result["similar"] = similar(self.library,self.library.get_book_raw(result["book"]["id"]))
-            result["file"] = self.library.store_path(final)
+            result["file"] = result["book"].get("book_path") or ""
             self._send_json(result, 201)
         finally:
             try:
@@ -9575,14 +9897,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _send_bytes(self, data: bytes, content_type: str, status: int = 200, cache: str = "no-store") -> None:
+    def _send_bytes(self, data: bytes, content_type: str, status: int = 200, cache: str = "no-store",
+                    download_name: str | None = None) -> None:
         self.send_response(status)
         self._common_headers()
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache)
+        if download_name:
+            self.send_header("Content-Disposition", content_disposition(download_name))
         self.end_headers()
-        self.wfile.write(data)
+        if getattr(self,"command","GET") != "HEAD":
+            self.wfile.write(data)
 
     def _send_empty(self, status: int) -> None:
         self.send_response(status)

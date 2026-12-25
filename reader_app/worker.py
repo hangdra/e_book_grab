@@ -1,5 +1,6 @@
 """Optional model service. This module never imports the model or its dependencies."""
 import os
+import secrets
 from pathlib import Path
 import socket
 import subprocess
@@ -21,6 +22,7 @@ class LocalSpeech:
         self.public_port = int(os.getenv("EBOOK_TTS_LOCAL_PORT", "8111"))
         self.worker_host = "127.0.0.1"
         self.worker_port = None
+        self.revision_token = secrets.token_urlsafe(32)
         self.directory = Path(os.getenv("EBOOK_TTS_DATA_DIR") or db.path.parent/"synthesis").expanduser().resolve()
         self.message = ""
 
@@ -84,7 +86,8 @@ class LocalSpeech:
                         python = str(project_python)
                 self.directory.mkdir(parents=True, exist_ok=True)
                 worker_port = self._pick_worker_port()
-                env = dict(os.environ, PYTHONPATH=str(ROOT/"src"), NOVEL_TTS_HOME=str(ROOT),
+                env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(ROOT/"src"),str(ROOT.parent))), NOVEL_TTS_HOME=str(ROOT),
+                           EBOOK_LOCAL_REVISION_TOKEN=self.revision_token,EBOOK_LOCAL_REVISION_PORT=str(self.public_port),
                            NOVEL_TTS_DATA_DIR=str(self.directory),PYTHONDONTWRITEBYTECODE="1",
                            NOVEL_TTS_HOST=self.worker_host, NOVEL_TTS_PORT=str(self.public_port))
                 for key in ("CACHE_DIR","TMP","BACKUPS","EXPORTS"):

@@ -21,6 +21,7 @@ class ReaderShelfTests(ApiTestBase):
         old = self.get(path+"/edition").json()
         self.assertIn("revision", old, old)
         self.assertEqual(len(old["chapters"]), 2)
+        self.assertEqual(old["chapters"][0]["sentence_lines"], [["春风来了。", "春风来了。", "春天到了！"]])
         patch_data = dict(revision=old["revision"], chapter=0, position=1,
                           old="春风来了。", text="春风又来了。")
         for invalid in ("", "  ", None):
@@ -31,8 +32,11 @@ class ReaderShelfTests(ApiTestBase):
         self.assertFalse(self.post(publish_url).json()["created"])
         current = self.get(path+"/edition").json()
         self.assertIn("春风来了。春风又来了。春天到了！", current["chapters"][0]["text"])
+        self.assertEqual(current["chapters"][0]["sentence_lines"], [["春风来了。", "春风又来了。", "春天到了！"]])
         self.assertIn("春风又来了。", self.get(path+"/text").content.decode())
-        self.assertNotIn("春风又来了。", self.service.download_info(key, "original")[0])
+        # All pages now reference the same current canonical SQL body.
+        self.assertIn("春风又来了。", self.service.download_info(key, "original")[0])
+        self.assertEqual(book,key)
         self.assertEqual(old["chapters"][1], current["chapters"][1])
         self.assertEqual(current["changes"], [[0, 1]])
         self.admin_server.narration.url = "http://windows"
@@ -48,6 +52,35 @@ class ReaderShelfTests(ApiTestBase):
             self.assertEqual(post.call_args.kwargs["json"]["text"], "春风又来了。")
             self.assertTrue(self.post(path+"/sentence-audio", dict(audio,offline=True)).ok)
             self.assertEqual(post.call_count, 1)
+
+    def test_regenerate_occurrence_preserves_shared_audio(self):
+        text = "第一章 重复\n测试句。测试句。"
+        key = self.post("/api/library/upload", {"filename": "book.txt",
+            "file_base64": base64.b64encode(text.encode()).decode()}).json()["book"]["id"]
+        path = "/api/library/books/" + self.post("/api/books/" + key + "/publish").json()["id"]
+        edition = self.get(path + "/edition").json()
+        options = dict(chapter=0, position=0, revision=edition["revision"], voice="v")
+        url = path + "/sentence-audio"
+        self.admin_server.narration.url = "http://windows"
+        with patch("ebook_crawler.narration.requests.Session") as session:
+            post = session.return_value.__enter__.return_value.post
+            response = post.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [sample()]
+            response.headers = {}
+            original = self.post(url, options).json()["key"]
+            self.assertEqual(self.post(url, dict(options, position=1)).json()["key"], original)
+            repair = self.post(url, dict(options, regenerate=True))
+            self.assertTrue(repair.ok, repair.text)
+            replacement = repair.json()["key"]
+            self.assertNotEqual(original, replacement)
+            self.assertFalse(post.call_args.kwargs["json"]["cache"])
+            self.assertIn("seed", post.call_args.kwargs["json"]["sampling_params"])
+            self.assertEqual(self.post(url, dict(options, offline=True)).json()["key"], replacement)
+            self.assertEqual(self.post(url, dict(options, position=1)).json()["key"], original)
+            response.iter_content.return_value = [b"invalid"]
+            self.assertEqual(self.post(url, dict(options, regenerate=True)).status_code, 502)
+            self.assertEqual(self.post(url, dict(options, offline=True)).json()["key"], replacement)
 
     def test_edit_body_and_resplit(self):
         from reader_app.bookid import chapter_sentences
@@ -101,7 +134,12 @@ class ReaderShelfTests(ApiTestBase):
         edit("delete", 1, "", [first, "再来。", "111下一句。"])
         generate([])
         edit("chapter", 0, "　　整章\n重写。完成！", ["整章", "重写。", "完成！"])
-        self.assertIn("　　整章\n重写。完成！", self.get(path + "/text").content.decode())
+        from reader_app.bookid import parse_book
+        # Canonical renderer normalizes indentation; all actual sentences and
+        # chapter titles must remain exact.
+        parsed=parse_book(self.get(path+"/text").content.decode())
+        self.assertEqual(chapter_sentences(parsed["chapters"][0]),["整章","重写。","完成！"])
+        self.assertEqual(parsed["chapters"][1]["title"],"第二章 结束")
 
     def test_legacy_routes(self):
         for path, marker in (("/", "抓取与清洗"), ("/reader", "fixSentence"),
@@ -114,7 +152,9 @@ class ReaderShelfTests(ApiTestBase):
                                    data="春天到了。".encode(), timeout=10)
         self.assertTrue(result.ok, result.text)
         self.assertEqual(len(self.get("/api/library/books").json()["books"]), 1)
-        self.assertEqual(len(self.dashboard()["books"]), 0)
+        # Reader upload now creates the same canonical crawler row.
+        self.assertEqual(len(self.dashboard()["books"]), 1)
+        self.assertEqual(result.json()["book"]["id"],self.dashboard()["books"][0]["id"])
 
     def test_restore_sentence_and_reuse_across_books(self):
         import json

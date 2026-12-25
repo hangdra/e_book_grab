@@ -90,6 +90,9 @@ def open_for_resume(
                         key = row.get("parts", {}).get(str(part_index))
                         if key and row.get("md5"):
                             indexed[key] = (row["md5"], data_pos, n_samples)
+                            reuse_key = row.get("reuse", {}).get(str(part_index))
+                            if reuse_key:
+                                indexed[reuse_key] = (row["md5"], data_pos, n_samples)
                 handle.seek(0, 2)
             else:
                 handle.close()
@@ -106,6 +109,34 @@ def open_for_resume(
             handle.close()
             raise
     return handle, parts
+
+
+def open_legacy_readonly(path, chunk_hash, config_key):
+    """Read complete old .part records without opening for write/truncate."""
+    handle=Path(path).open("rb")
+    try:
+        header=json.loads(handle.readline())
+        if (header.get("v")!=HEADER_VERSION or header.get("hash")!=chunk_hash
+                or header.get("config")!=config_key):
+            handle.close()
+            return None,{}
+        size=os.fstat(handle.fileno()).st_size
+        records={}
+        while len(record:=handle.read(_RECORD.size))==_RECORD.size:
+            sentence,part,count=_RECORD.unpack(record)
+            offset=handle.tell()
+            end=offset+count*2
+            if count<=0 or end>size:
+                break
+            records[(sentence,part)]=(offset,count)
+            handle.seek(end)
+        return handle,records
+    except (ValueError,TypeError,AttributeError):
+        handle.close()
+        return None,{}
+    except BaseException:
+        handle.close()
+        raise
 
 
 def read_header(path: Path) -> dict | None:
@@ -139,6 +170,9 @@ def index_completed(path: Path, found: dict) -> None:
                 key = index[str(sentence)]["parts"][str(piece)]
                 if count and isinstance(key, str):
                     found[key] = (index[str(sentence)]["md5"], offset, count)
+                    reuse_key = index[str(sentence)].get("reuse", {}).get(str(piece))
+                    if reuse_key:
+                        found[reuse_key] = (index[str(sentence)]["md5"], offset, count)
                 handle.seek(end)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return

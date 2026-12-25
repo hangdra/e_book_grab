@@ -35,8 +35,10 @@ from typing import Any
 
 import torch
 
-from . import performance
+from . import performance, refill_windows
+from .vram_budget import reserve_bytes
 from transformers.cache_utils import StaticCache
+from .graph_tiers import KV_TIERS, LanePositions, planned_prefixes, select_capacity
 
 import qwen_tts.core.models.modeling_qwen3_tts as _qwen
 
@@ -54,6 +56,27 @@ MAX_CACHE_LEN = int(os.environ.get("NOVEL_TTS_GRAPH_CACHE", "2048"))
 
 class GraphBudgetExceeded(RuntimeError):
     """显存/预算不够再捕获一张图：调用方直接回退官方路径，不要硬捕获。"""
+
+
+class GraphAdmissionExceeded(GraphBudgetExceeded):
+    """A known capacity check rejected this request before real generation."""
+    pre_generation_admission = True
+
+
+class GraphIncompleteError(GraphBudgetExceeded):
+    """A generated lane reached the hard limit without a genuine EOS."""
+    def __init__(self, indices, limit):
+        self.indices = tuple(int(i) for i in indices)
+        self.limit = int(limit)
+        super().__init__(f"CUDA Graph ended without EOS at {limit} frames; input indices {self.indices}")
+
+
+class OfficialGenerationIncompleteError(RuntimeError):
+    """Official path also reached its hard cap without EOS."""
+    def __init__(self, indices, limit):
+        self.indices = tuple(int(i) for i in indices)
+        self.limit = int(limit)
+        super().__init__(f"Official TTS ended without EOS at {limit} frames; input indices {self.indices}")
 
 
 def default_max_graphs() -> int:
@@ -235,7 +258,7 @@ class _TalkerCache(StaticCache):
         return k[..., :self.prefix, :], v[..., :self.prefix, :]
 
 
-_PREFIX = 256
+_PREFIX = KV_TIERS[0]  # compatibility name for the smallest tier
 _EXTRA_GRAPH_RESERVE = 192 * 1024**2
 
 
@@ -249,7 +272,9 @@ class _TalkerGraph:
         self.device = next(self.model.parameters()).device
         self.batch, self.max_len = batch, max_len
         self.lane_graphs = {}
-        self.short_graph = None
+        self.prefix_graphs = {}
+        self.short_graph = None  # compatibility alias of 256; no separate KV
+        self.last_replay_capacity = max_len
         self.cache = _TalkerCache(config=cfg, max_batch_size=batch, max_cache_len=max_len,
                                  device=self.device, dtype=dtype)
         self.cache.early_initialization(batch, cfg.num_key_value_heads, cfg.head_dim, dtype, self.device)
@@ -287,6 +312,27 @@ class _TalkerGraph:
         self.mask[:, 0, 0, :length] = attention_mask.bool()
         return out.last_hidden_state
 
+    def prefill_ready(self, inputs_embeds, attention_mask, scratch=None):
+        """Prefill a bounded next pack without touching any live slot or graph buffer."""
+        length = inputs_embeds.shape[1]
+        cfg = self.model.config
+        if scratch is None:
+            scratch = _TalkerCache(config=cfg, max_batch_size=self.batch, max_cache_len=length,
+                                  device=self.device, dtype=inputs_embeds.dtype)
+            scratch.early_initialization(self.batch, cfg.num_key_value_heads, cfg.head_dim,
+                                         inputs_embeds.dtype, self.device)
+        pos, rope = self.talker.get_rope_index(attention_mask)
+        delta = (rope - (1 - attention_mask).sum(dim=-1, keepdim=True)).to(self.device)
+        prior_mask = _MASK_HOLDER["mask"]
+        _MASK_HOLDER["mask"] = None
+        try:
+            out = self.model(inputs_embeds=inputs_embeds, attention_mask=attention_mask,
+                             position_ids=pos, past_key_values=scratch,
+                             cache_position=torch.arange(length, device=self.device), use_cache=True)
+        finally:
+            _MASK_HOLDER["mask"] = prior_mask
+        return scratch, out.last_hidden_state[:, -1:].clone(), delta
+
     def _run(self) -> None:
         out = self.model(
             inputs_embeds=self.emb,
@@ -309,30 +355,49 @@ class _TalkerGraph:
             _MASK_HOLDER["mask"] = None
             raise
 
-    def capture_lanes(self):
-        self.positions = torch.zeros(self.batch, dtype=torch.long, device=self.device)
+    def capture_lanes(self, capacities=None):
+        # Every captured lane tier must reference the same position buffer, mask
+        # and full KV cache. Add tiers only before prefill; never during decoding.
+        if not hasattr(self, "positions"):
+            self.positions = torch.zeros(self.batch, dtype=torch.long, device=self.device)
         self.cache.positions = self.positions
         try:
-            for size in (_PREFIX, self.max_len):
+            for size in (capacities if capacities is not None else (self.max_len,)):
+                if not 0 < size <= self.max_len or size in self.lane_graphs:
+                    continue
                 self.cache.prefix = size
+                self.positions.fill_(size - 1)
                 self.lane_graphs[size] = self._capture(size)
         finally:
             self.cache.positions = self.cache.prefix = None
             _MASK_HOLDER["mask"] = None
 
-    def lane_step(self, frame, t, starts, short):
+    def lane_step(self, frame, t, starts, short, *, active=None, max_position=None):
         self.emb.copy_(frame)
         self.positions.copy_(t - starts)
+        # Inactive/expired lanes write a safe dummy position, never old t or an
+        # out-of-capacity offset. Future refill restores prompt and clears mask.
+        if active is not None:
+            self.positions.masked_fill_(~active, 0)
         self.pos.copy_((self.rope_deltas + self.positions[:, None]).unsqueeze(0))
         self.mask[:, 0, 0].scatter_(1, self.positions[:, None], True)
-        self.lane_graphs[_PREFIX if short and t < _PREFIX else self.max_len].replay()
+        # max_position is a conservative CPU mirror from the refill checkpoint,
+        # avoiding a per-frame CUDA .item() synchronization.
+        size = select_capacity(t if max_position is None else max_position,
+                               self.lane_graphs if short else (), self.max_len)
+        self.last_replay_capacity = size
+        self.lane_graphs[size].replay()
         return self.out_logits, self.out_hidden
 
-    def capture_prefix(self):
-        # 在 prefill 之前捕获，不会覆盖本批已写入的历史。
-        self.cache.prefix = _PREFIX
+    def capture_prefix(self, size=_PREFIX):
+        if not 0 < size < self.max_len or size in self.prefix_graphs:
+            return
+        self.cache.prefix = size
         try:
-            self.short_graph = self._capture(_PREFIX)
+            graph = self._capture(size)
+            self.prefix_graphs[size] = graph
+            if size == _PREFIX:
+                self.short_graph = graph
         finally:
             self.cache.prefix = None
             _MASK_HOLDER["mask"] = None
@@ -366,7 +431,13 @@ class _TalkerGraph:
             self.pos.copy_((self.rope_deltas + t).unsqueeze(0).expand(3, -1, -1))
         self.cpos.fill_(t)
         self.mask[:, 0, 0, t].fill_(True)
-        graph = self.short_graph if short and t < _PREFIX else self.graph
+        full = getattr(self, "max_len", self.mask.shape[-1])
+        prefixes = getattr(self, "prefix_graphs", {})
+        if short and not prefixes and getattr(self, "short_graph", None) is not None:
+            prefixes = {_PREFIX: self.short_graph}
+        capacity = select_capacity(t, prefixes if short else (), full)
+        graph = prefixes[capacity] if capacity < full else self.graph
+        self.last_replay_capacity = capacity
         assert graph is not None
         graph.replay()
         return self.out_logits, self.out_hidden
@@ -583,51 +654,201 @@ class _Result:
 
 # ---------------------------------------------------------------- 编排
 
-class _Refill:
-    """One pending batch. KV storage stays fixed; each assignment owns a time span."""
-    def __init__(self, tg, embeds, mask, limit):
-        self.width, self.length = mask.shape
-        self.limit = limit
-        self.starts = [(i, 0) for i in range(self.width)]
-        self.hidden = tg.prefill(embeds, mask)[:, -1:].clone()
-        self.logits = tg.talker.codec_head(self.hidden)
-        self.delta = tg.rope_deltas.clone()
-        self.mask = mask.bool()
-        self.sources = [(buf, buf[:, :, :self.length].clone())
-                        for layer in tg.cache.layers for buf in (layer.keys, layer.values)]
-        self.ages = torch.zeros(self.width, dtype=torch.long, device=mask.device)
-        self.next = 0
+def _refill_eos_interval() -> int:
+    try:
+        value = int(os.environ.get("NOVEL_TTS_REFILL_EOS_INTERVAL", "4"))
+        return value if value in (2, 4, 8) else 4
+    except ValueError:
+        return 4
 
-    def advance(self, tg, frames, finished, logits, hidden, history):
+
+def _kv_estimate(lengths, prompt_counts, tier_frames, batch, real_count):
+    """Approximate useful context work, not SM or memory-bandwidth utilization."""
+    capacity = int(batch) * sum(int(tier) * int(steps) for tier, steps in tier_frames.items())
+    slots = int(batch) * sum(int(steps) for steps in tier_frames.values())
+    if not slots:
+        return dict(kv_context_tokens=0, kv_capacity_tokens=0,
+                    kv_valid_audio_frames=0, kv_slot_frames=0)
+    pairs = list(zip(lengths[:real_count], prompt_counts[:real_count]))
+    useful = sum(int(n) for n, _ in pairs)
+    context = sum(int(n) * int(p) + int(n) * (int(n) + 1) // 2 for n, p in pairs)
+    return dict(kv_context_tokens=context, kv_capacity_tokens=capacity,
+                kv_valid_audio_frames=useful, kv_slot_frames=slots)
+
+
+class _Refill:
+    """A bounded ready pack and explicit sentence ownership per physical lane.
+
+    The remaining queue can span any number of full packs; only one pack has
+    prefilled K/V in a separate prompt-sized scratch allocation. The active KV
+    stays untouched until a finished lane is replaced.
+    """
+    def __init__(self, tg, embeds, mask, limit, *, trailing=None, scratch_ready=False, monitor=False):
+        self.width = tg.batch if scratch_ready else mask.shape[0]
+        self.length = int(mask.shape[1])
+        self.limit = limit
+        self.total_pending = int(mask.shape[0])
+        if self.total_pending < 1:
+            raise ValueError("pending queue must contain at least one sentence")
+        self.starts = [(i, 0) for i in range(self.width)]
+        self.ends = [None] * self.width
+        self.incomplete = []
+        self.owner = list(range(self.width))
+        self.ages = torch.zeros(self.width, dtype=torch.long, device=mask.device)
+        self.eos_ends = torch.full_like(self.ages, -1)
+        self.lane_positions = LanePositions(self.width, self.length, self.limit)
+        self.next = 0
+        self.eos_sync_ms = 0.0
+        self.eos_finalize_checks = 0
+        self.wait_frames = 0
+        self.wait_max_frames = 0
+        self.ready_start = 0
+        self.ready_end = 0
+        self.pending_embeds, self.pending_mask = embeds, mask
+        self.pending_trailing = trailing
+        self.scratch_enabled = scratch_ready
+        self.scratch = None
+        self.monitor = monitor
+        self.prefill_events = []
+        self.prefill_wall_ms = 0.0
+        self.prefill_count = 0
+        self._prepare_next(tg)
+
+    @performance.engine_stage("prefill_ready")
+    def _prepare_next(self, tg):
+        start = self.next
+        end = min(start + self.width, self.total_pending)
+        if end <= start:
+            return
+        embeds = self.pending_embeds[start:end]
+        mask = self.pending_mask[start:end]
+        # Last ready pack may be ragged. Duplicate its final prompt only for
+        # the physical scratch prefill; never assign or return a dummy sentence.
+        pad = self.width - (end - start)
+        if pad:
+            if not self.scratch_enabled:
+                raise RuntimeError("ragged ready pack requires isolated scratch")
+            embeds = torch.cat((embeds, embeds[-1:].expand(pad, *embeds.shape[1:])), dim=0)
+            mask = torch.cat((mask, mask[-1:].expand(pad, *mask.shape[1:])), dim=0)
+        self.prefill_count += 1
+        tick = time.perf_counter() if self.monitor else None
+        event = None
+        if self.monitor:
+            event = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+            event[0].record()
+        if self.scratch_enabled:
+            self.scratch, self.hidden, self.delta = tg.prefill_ready(embeds, mask, self.scratch)
+            self.sources = [(dst, src[:, :, :self.length])
+                            for live, ready in zip(tg.cache.layers, self.scratch.layers)
+                            for dst, src in ((live.keys, ready.keys), (live.values, ready.values))]
+        else:
+            # Compatibility for one pending pack in CPU/mock tests only.
+            if start:
+                raise RuntimeError("multiple ready packs require isolated scratch prefill")
+            self.hidden = tg.prefill(embeds, mask)[:, -1:].clone()
+            self.delta = tg.rope_deltas.clone()
+            self.sources = [(buf, buf[:, :, :self.length].clone())
+                            for layer in tg.cache.layers for buf in (layer.keys, layer.values)]
+        self.logits = tg.talker.codec_head(self.hidden)
+        if event is not None:
+            event[1].record()
+            self.prefill_events.append(event)
+            self.prefill_wall_ms += (time.perf_counter() - tick) * 1000
+        self.mask = mask.bool()
+        self.ready_trailing = (self.pending_trailing[start:end]
+                               if self.pending_trailing is not None else None)
+        self.ready_start, self.ready_end = start, end
+
+    def trailing_for_frame(self, frame, current, pad):
+        # Non-streaming currently has one trailing text token; use the correct
+        # local generated frame even if future streaming supplies more.
+        width = current.shape[1]
+        if width <= 0:
+            return pad
+        local = frame - self.ages
+        idx = local.clamp(min=0, max=width-1).view(-1,1,1).expand(-1,1,current.shape[-1])
+        value = current.gather(1, idx)
+        return torch.where((local < width).view(-1,1,1), value, pad)
+
+    def note_eos(self, eos, frame):
+        # The exact EOS frame is one-based. Never accept a dummy token
+        # produced during the interval after a lane reached its hard limit.
+        valid = (frame > self.ages) & (frame <= self.ages + self.limit)
+        self.eos_ends.copy_(torch.where(eos & valid & self.eos_ends.lt(0), frame, self.eos_ends))
+
+    def _close(self, row, frame, eos_end=-1):
+        assignment = self.owner[row]
+        if self.ends[assignment] is None:
+            start = self.starts[assignment][1]
+            natural = start < eos_end <= start + self.limit
+            self.ends[assignment] = min(eos_end if natural else frame, start + self.limit)
+            if not natural:
+                self.incomplete.append(assignment)
+
+    def advance(self, tg, frames, finished, logits, hidden, history, current_trailing=None):
         expired = finished | (self.ages + self.limit <= frames)
-        if self.next == self.width:
-            return bool(expired.all())
-        rows = [i for i, done in enumerate(expired.tolist()) if done][:self.width - self.next]
+        # One transfer per checkpoint: EOS end and expiration, without extra synchronization.
+        tick = time.perf_counter()
+        expired_host, ends_host = torch.stack((expired.long(), self.eos_ends)).tolist()
+        self.eos_sync_ms += (time.perf_counter() - tick) * 1000
+        for row, done in enumerate(expired_host):
+            if done:
+                self._close(row, frames, ends_host[row])
+        rows = [i for i, done in enumerate(expired_host) if done][:self.total_pending - self.next]
+        self.lane_positions.checkpoint(expired_host, rows, frames)
+        finished.logical_or_(expired)
         if not rows:
-            return False
-        ids = torch.tensor(rows, device=finished.device)
-        src = slice(self.next, self.next + len(rows))
-        self.next += len(rows)
-        self.starts.extend((row, frames) for row in rows)
-        # 写回独立的提示区。各行 KV 写入位置与 RoPE 同步从新句开始。
-        for buf, prefix in self.sources:
-            buf[:, :, :self.length].index_copy_(0, ids, prefix[src])
-        tg.mask.index_fill_(0, ids, False)
-        tg.mask[:, 0, 0, :self.length].index_copy_(0, ids, self.mask[src])
-        tg.rope_deltas.index_copy_(0, ids, self.delta[src])
-        logits.index_copy_(0, ids, self.logits[src])
-        hidden.index_copy_(0, ids, self.hidden[src])
-        if history is not None:
-            history.index_fill_(0, ids, False)
-        finished.index_fill_(0, ids, False)
-        self.ages.index_fill_(0, ids, frames)
+            return self.next == self.total_pending and all(expired_host)
+        while rows:
+            if self.next == self.ready_end:
+                self._prepare_next(tg)
+            take = min(len(rows), self.ready_end - self.next)
+            selected, rows = rows[:take], rows[take:]
+            ids = torch.tensor(selected, device=finished.device)
+            offset = self.next - self.ready_start
+            src = slice(offset, offset + take)
+            for row in selected:
+                # Only count idle frames for actual replacements, not the final queue tail.
+                wait = frames - self.ends[self.owner[row]]
+                self.wait_frames += wait
+                self.wait_max_frames = max(self.wait_max_frames, wait)
+                self.owner[row] = len(self.starts)
+                self.starts.append((row, frames))
+                self.ends.append(None)
+            self.next += take
+            for buf, prefix in self.sources:
+                buf[:, :, :self.length].index_copy_(0, ids, prefix[src])
+            tg.mask.index_fill_(0, ids, False)
+            tg.mask[:, 0, 0, :self.length].index_copy_(0, ids, self.mask[src])
+            tg.rope_deltas.index_copy_(0, ids, self.delta[src])
+            logits.index_copy_(0, ids, self.logits[src])
+            hidden.index_copy_(0, ids, self.hidden[src])
+            if current_trailing is not None and self.ready_trailing is not None:
+                current_trailing.index_copy_(0, ids, self.ready_trailing[src])
+            if history is not None:
+                history.index_fill_(0, ids, False)
+            finished.index_fill_(0, ids, False)
+            self.ages.index_fill_(0, ids, frames)
+            self.eos_ends.index_fill_(0, ids, -1)
         return False
 
+    def finalize(self, frames):
+        # Successful final checkpoint already closed every sentence; no redundant D2H.
+        if any(end is None for end in self.ends):
+            tick = time.perf_counter()
+            ends = self.eos_ends.tolist()
+            self.eos_sync_ms += (time.perf_counter() - tick) * 1000
+            self.eos_finalize_checks += 1
+            for row, end in enumerate(ends):
+                self._close(row, frames, end)
+        if self.next != self.total_pending:
+            raise RuntimeError("连续补位队列未处理完，不能将部分结果标为成功")
+
     def collect(self, values, padding):
-        # 每个片段在原槽位的首个 EOS 即终点；达到生成上限时不得越过该上限。
         stack = torch.stack(values, dim=1)
         return torch.nn.utils.rnn.pad_sequence(
-            [stack[row, start:start + self.limit] for row, start in self.starts],
+            [stack[row, start:(self.ends[i] if self.ends[i] is not None else start + self.limit)]
+             for i, (row, start) in enumerate(self.starts)],
             batch_first=True, padding_value=padding)
 
 
@@ -707,7 +928,7 @@ class GraphTalker:
         extra = sum(_EXTRA_GRAPH_RESERVE for sub in self._sub_graphs.values() if sub.frame_graph is not None)
         extra += sum(len(g.lane_graphs) * _EXTRA_GRAPH_RESERVE for g in self._talker_graphs.values())
         return extra + sum(self.graph_bytes(g.batch, g.max_len) +
-                   (_EXTRA_GRAPH_RESERVE if g.short_graph is not None else 0)
+                   len(getattr(g, "prefix_graphs", {})) * _EXTRA_GRAPH_RESERVE
                    for g in self._talker_graphs.values())
 
     def _forget(self, key: tuple[int, int]) -> None:
@@ -725,26 +946,27 @@ class GraphTalker:
             len(self._talker_graphs) + 1 > self.max_graphs
             or self.total_graph_bytes() + need > self.max_graph_bytes
         ):
-            raise GraphBudgetExceeded(
+            raise GraphAdmissionExceeded(
                 f"CUDA Graph 缓存已满（{len(self._talker_graphs)} 张 / "
                 f"{self.total_graph_bytes() // 1024**2} MiB），不再驱逐旧图"
             )
         margin = 256 * 1024**2  # 捕获期间的前向临时块
-        free, _total = torch.cuda.mem_get_info()
-        if free < need + margin:
-            raise GraphBudgetExceeded(
+        free, total = torch.cuda.mem_get_info()
+        floor = reserve_bytes(total)
+        if free < need + margin + floor:
+            raise GraphAdmissionExceeded(
                 f"显存不足，跳过 CUDA Graph 捕获（需要 {need // 1024**2} MiB，"
                 f"空闲 {free // 1024**2} MiB）"
             )
 
     def _graphs(self, batch: int, need: int) -> tuple[_TalkerGraph, _SubtalkerGraph]:
         if self._disabled:
-            raise GraphBudgetExceeded("CUDA Graph 已停用")
+            raise GraphAdmissionExceeded("CUDA Graph 已停用")
         bucket = self._stable_bucket(batch)
         if bucket == 0:
-            raise GraphBudgetExceeded(f"批 {batch} × {need} 帧超出图预算")
+            raise GraphAdmissionExceeded(f"批 {batch} × {need} 帧超出图预算")
         if need > bucket:
-            raise GraphBudgetExceeded(
+            raise GraphAdmissionExceeded(
                 f"批 {batch} 需要 {need} 帧，固定档位 {bucket} 放不下"
             )
         key = (batch, bucket)
@@ -790,11 +1012,32 @@ class GraphTalker:
 
     # -- 主流程 --------------------------------------------------------
     @torch.no_grad()
+    @performance.engine_stage("graph_setup", resume="vendor_extract")
     def generate(self, inputs_embeds, attention_mask, trailing_text_hidden, tts_pad_embed, **kwargs):
         batch = getattr(self, "refill_width", None) or int(inputs_embeds.shape[0])
         max_new = int(kwargs.get("max_new_tokens") or 256)
         length = int(inputs_embeds.shape[1])
+        monitor = performance.enabled("graph_metrics")
+        metrics_mask = attention_mask if monitor else None
+        graph_capture_count = 0
+        graph_capture_wall_ms = 0.0
+        prior_capture_count = self.capture_count
+        capture_tick = time.perf_counter() if monitor else None
         talkers, subs = self._graphs(batch, length + min(max_new, 512) + 4)
+        if monitor and self.capture_count != prior_capture_count:
+            graph_capture_count += self.capture_count - prior_capture_count
+            graph_capture_wall_ms += (time.perf_counter() - capture_tick) * 1000
+
+        def capture_timed(fn, *args):
+            nonlocal graph_capture_count, graph_capture_wall_ms
+            if not monitor:
+                return fn(*args)
+            tick = time.perf_counter()
+            try:
+                return fn(*args)
+            finally:
+                graph_capture_count += 1
+                graph_capture_wall_ms += (time.perf_counter() - tick) * 1000
         # 图容量决定了这一条最多能生成多少帧；正常一句话远到不了（512 帧 = 42 s 音频）
         max_new = max(8, min(max_new, talkers.max_len - length - 2))
 
@@ -820,27 +1063,60 @@ class GraphTalker:
         use_graph_talker = os.environ.get("NOVEL_TTS_GRAPH_TALKER", "1") != "0"
 
         short = (performance.enabled("short_kv") and use_graph_talker
-                 and self.backend == "manual" and batch > 1 and length < _PREFIX < talkers.max_len)
-        if short and talkers.short_graph is None:
-            if (self.total_graph_bytes() + _EXTRA_GRAPH_RESERVE <= self.max_graph_bytes
-                    and torch.cuda.mem_get_info()[0] >= _EXTRA_GRAPH_RESERVE + 768 * 1024**2):
-                talkers.capture_prefix()
-            else:
-                short = False
+                 and self.backend == "manual" and batch > 1)
+        refill_enabled = bool(getattr(self, "refill_width", None))
+        prefixes = planned_prefixes(talkers.max_len, length, max_new) if short else ()
+        _, total = torch.cuda.mem_get_info()
+        floor = reserve_bytes(total)
+        # Pending refill prompts are copied once, not once per tier. Reserve room
+        # for these clones and the configured safety floor before optional captures.
+        refill_reserve = batch * length * self.kv_bytes_per_frame if refill_enabled else 0
+        if refill_enabled:
+            # A bounded logical window retains generated hidden states until
+            # the vendor returns codes/hidden states in source order. Budget
+            # the worst case (clones + stack + padded result + vendor concat),
+            # not merely the next prompt-sized KV scratch.
+            logical = int(inputs_embeds.shape[0])
+            packs = (logical + batch - 1) // batch
+            bound = packs * (max_new + _refill_eos_interval())
+            hidden_bytes = talkers.emb.shape[-1] * talkers.emb.element_size()
+            refill_reserve += (2 * batch * bound + 2 * logical * max_new) * hidden_bytes
+        def extra_room():
+            return (self.total_graph_bytes() + _EXTRA_GRAPH_RESERVE <= self.max_graph_bytes
+                    and torch.cuda.mem_get_info()[0] >= _EXTRA_GRAPH_RESERVE + floor + refill_reserve)
+        # The full lane graph is mandatory. Capture it before optional sub/tier
+        # graphs; all lane graphs share this graph's KV and static buffers.
+        if refill_enabled and talkers.max_len not in talkers.lane_graphs:
+            if not extra_room():
+                raise GraphAdmissionExceeded("连续补位完整图超出预算/显存安全线")
+            capture_timed(talkers.capture_lanes, (talkers.max_len,))
         frame_key = (n_groups, sub_do_sample, sub_top_k, sub_top_p, sub_temperature)
         full_sub = (performance.enabled("full_sub") and use_sub and self.backend == "manual"
                     and batch > 1 and n_groups == 16 and not subs.frame_failed)
         if full_sub and subs.frame_graph is None:
-            if (self.total_graph_bytes() + _EXTRA_GRAPH_RESERVE <= self.max_graph_bytes
-                    and torch.cuda.mem_get_info()[0] >= _EXTRA_GRAPH_RESERVE + 768 * 1024**2):
+            if extra_room():
                 _MASK_HOLDER["mask"] = None
                 try:
-                    subs.capture_frame(talkers.emb, frame_key)
+                    capture_timed(subs.capture_frame, talkers.emb, frame_key)
                 except Exception:
                     subs.frame_failed = True
                     logging.getLogger(__name__).warning("SubTalker 整帧捕获失败，回退单步图", exc_info=True)
         # 每个批大小只保留一张整帧图，采样参数不符时沿用单步路径。
         full_sub = full_sub and subs.frame_graph is not None and subs.frame_key == frame_key
+        # Prioritize the existing full-subtalker optimization over extra prefix graphs.
+        # Never capture lazily in the middle of a live KV sequence.
+        tier_graphs = talkers.lane_graphs if refill_enabled else talkers.prefix_graphs
+        for capacity in prefixes:
+            if capacity in tier_graphs:
+                continue
+            if not extra_room():
+                break
+            if refill_enabled:
+                capture_timed(talkers.capture_lanes, (capacity,))
+            else:
+                capture_timed(talkers.capture_prefix, capacity)
+        if torch.cuda.mem_get_info()[0] < floor + refill_reserve:
+            raise GraphAdmissionExceeded("合成预填充超出显存安全线（含补位暂存区）")
         profile = os.environ.get("NOVEL_TTS_GRAPH_PROFILE", "0") == "1"
         acc = {"t_prefill": 0.0, "t_sample0": 0.0, "t_subpre": 0.0, "t_sub": 0.0, "t_asm": 0.0, "t_talk": 0.0, "frames": 0}
         p = (lambda: time.perf_counter()) if profile else None
@@ -848,17 +1124,25 @@ class GraphTalker:
         if profile:
             torch.cuda.synchronize(); c_pre = p()
         refill = None
-        if getattr(self, "refill_width", None):
-            if not talkers.lane_graphs:
-                if self.total_graph_bytes() + 2 * _EXTRA_GRAPH_RESERVE > self.max_graph_bytes:
-                    raise GraphBudgetExceeded("连续补位图超出预算")
-                talkers.capture_lanes()
-            refill = _Refill(talkers, inputs_embeds[batch:], attention_mask[batch:], max_new)
+        if refill_enabled:
+            performance.count(refill_admitted=int(inputs_embeds.shape[0]))
+            refill = _Refill(talkers, inputs_embeds[batch:], attention_mask[batch:], max_new,
+                             trailing=trailing_text_hidden[batch:], scratch_ready=True, monitor=monitor)
             inputs_embeds, attention_mask = inputs_embeds[:batch], attention_mask[:batch]
-            trailing_text_hidden = trailing_text_hidden[:batch]
+            trailing_text_hidden = trailing_text_hidden[:batch].clone()
             hidden_steps = []
+        performance.engine_mark("prefill_initial")
+        initial_prefill_event = None
+        initial_prefill_wall_ms = 0.0
+        if monitor:
+            initial_tick = time.perf_counter()
+            initial_prefill_event = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+            initial_prefill_event[0].record()
         hidden = talkers.prefill(inputs_embeds, attention_mask)[:, -1:]   # (B,1,H)
         logits = self.talker.codec_head(hidden)
+        if initial_prefill_event is not None:
+            initial_prefill_event[1].record()
+            initial_prefill_wall_ms = (time.perf_counter() - initial_tick) * 1000
         if profile:
             torch.cuda.synchronize(); acc["t_prefill"] += p() - c_pre
         past_hidden = hidden
@@ -872,14 +1156,28 @@ class GraphTalker:
         active_rows = finished[:real_count]
         incremental = performance.enabled("incremental_penalty")
         penalize = do_sample and repetition_penalty > 1.000001
-        monitor = performance.enabled("graph_metrics")
         adaptive = performance.enabled("adaptive_eos") and batch > 1
         check_interval = 8
+        refill_interval = _refill_eos_interval() if refill else 0
+        eos_checks = refill_checks = 0
+        eos_sync_ms = 0.0
+        eos_interval_checks = {}
         samples = []
+        sample_tiers = []
+        performance.engine_mark("autoregression")
         loop_start = time.perf_counter()
         frames = 0
+        trace = getattr(self, "diagnostic_trace", None)
+        max_loop_frames = (((1 + (refill.total_pending + batch - 1) // batch)
+                            * (max_new + refill_interval)) if refill else max_new)
+        all_done = False
+        replay_tiers = {}
+        tier_switches = tier_downgrades = 0
+        previous_capacity = None
         try:
-            while frames < (2 * max_new if refill else max_new):
+            while frames < max_loop_frames:
+                if trace is not None:
+                    trace(frames, refill, logits, past_hidden, finished)
                 if refill:
                     hidden_steps.append(past_hidden.clone())
                 if profile:
@@ -945,7 +1243,9 @@ class GraphTalker:
                     events[2].record()
                 if not full_sub:
                     frame_embed = torch.cat(hidden_list, dim=1).sum(dim=1, keepdim=True)
-                if frames < trailing_len:
+                if refill:
+                    frame_embed = frame_embed + refill.trailing_for_frame(frames, trailing_text_hidden, tts_pad_embed)
+                elif frames < trailing_len:
                     # 用切片而不是标量索引：批>1 时保持 (B,1,H)，避免广播成 (B,B,H)
                     frame_embed = frame_embed + trailing_text_hidden[:, frames:frames + 1]
                 else:
@@ -957,19 +1257,32 @@ class GraphTalker:
                 if events:
                     events[3].record()
                 if refill:
-                    logits, past_hidden = talkers.lane_step(frame_embed, t, refill.ages, short)
+                    active = (~finished) & (frames - refill.ages < refill.limit)
+                    logits, past_hidden = talkers.lane_step(
+                        frame_embed, t, refill.ages, short, active=active,
+                        max_position=refill.lane_positions.max_position(frames))
                 elif not use_graph_talker:
                     logits, past_hidden = talkers.step_eager(frame_embed, t)
                 elif self.backend == "inductor":
                     logits, past_hidden = talkers.step_compiled(frame_embed, t)
                 else:
                     logits, past_hidden = talkers.step(frame_embed, t, short)
+                if refill or (use_graph_talker and self.backend == "manual"):
+                    capacity = talkers.last_replay_capacity
+                    replay_tiers[capacity] = replay_tiers.get(capacity, 0) + 1
+                    if previous_capacity is not None and capacity != previous_capacity:
+                        tier_switches += 1
+                        tier_downgrades += int(capacity < previous_capacity)
+                    previous_capacity = capacity
                 t += 1
                 if profile:
                     torch.cuda.synchronize(); c5 = p(); acc["t_talk"] += c5 - c4
                 if events:
                     events[4].record()
-                records.append(((past_hidden,), codec_ids))
+                    sample_tiers.append(talkers.last_replay_capacity
+                                        if refill or (use_graph_talker and self.backend == "manual") else None)
+                if not refill:
+                    records.append(((past_hidden,), codec_ids))
                 self.last_codes.append(codec_ids.detach())
                 if penalize:
                     if incremental:
@@ -979,25 +1292,39 @@ class GraphTalker:
                     else:
                         code0_history = (code0.detach() if code0_history is None else
                                          torch.cat([code0_history, code0.detach()], dim=1))
-                finished |= code0.view(-1) == eos_id
+                eos = code0.view(-1) == eos_id
+                if refill:
+                    eos = eos & active
+                finished |= eos
                 frames += 1
+                if refill:
+                    refill.note_eos(eos, frames)
                 # 接近批末再缩短检查间隔，每个检查点只回读一个标量。
                 if refill:
-                    if frames % 4 == 0 and refill.advance(
-                            talkers, frames, finished, logits, past_hidden, code0_history):
-                        break
+                    if frames % refill_interval == 0:
+                        eos_checks += 1
+                        refill_checks += 1
+                        eos_interval_checks[refill_interval] = eos_interval_checks.get(refill_interval, 0) + 1
+                        if refill.advance(talkers, frames, finished, logits, past_hidden,
+                                          code0_history, trailing_text_hidden):
+                            break
                 elif frames % check_interval == 0:
+                    eos_checks += 1
+                    eos_interval_checks[check_interval] = eos_interval_checks.get(check_interval, 0) + 1
+                    tick = time.perf_counter()
                     if adaptive:
                         done = int(active_rows.sum().item())
-                        if done == real_count:
-                            break
-                        if done * 4 >= real_count * 3:
-                            check_interval = 2
-                    elif bool(active_rows.all()):
+                    else:
+                        done = real_count if bool(active_rows.all()) else 0
+                    eos_sync_ms += (time.perf_counter() - tick) * 1000
+                    if done == real_count:
+                        all_done = True
                         break
+                    if adaptive and done * 4 >= real_count * 3:
+                        check_interval = 2
         finally:
             _MASK_HOLDER["mask"] = None
-
+        performance.engine_mark("graph_result")
         if profile:
             self.timings = {
                 k: (v * 1000 / max(1, frames))
@@ -1011,26 +1338,81 @@ class GraphTalker:
             ) * 1000
 
         if refill:
+            refill.finalize(frames)
+            if refill.incomplete:
+                performance.count(generation_cap_hits=len(refill.incomplete))
+                if getattr(self, "_allow_partial_eos", False):
+                    self._partial_missing = (tuple(sorted(refill.incomplete)), max_new)
+                else:
+                    raise GraphIncompleteError(sorted(refill.incomplete), max_new)
             packed = refill.collect(self.last_codes, eos_id)
             states = refill.collect([h.squeeze(1) for h in hidden_steps], 0)
+            del hidden_steps
             records = [((states[:, :1],), None)]
             records.extend(((states[:, i:i+1],), packed[:, i-1]) for i in range(1, packed.shape[1]))
             records.append(((states[:, -1:],), packed[:, -1]))
+        elif not all_done and not getattr(self, "_warmup_allow_truncation", False):
+            # Only at a hard limit (never in the normal finished checkpoint).
+            missing = (~active_rows).nonzero().flatten().tolist()
+            if missing:
+                performance.count(generation_cap_hits=len(missing))
+                if getattr(self, "_allow_partial_eos", False):
+                    self._partial_missing = (tuple(missing), max_new)
+                else:
+                    raise GraphIncompleteError(missing, max_new)
         if monitor and frames:
             try:
                 # 批末一次回读，同时保证同一流上的计时事件已完成。
                 tokens = (packed if refill else torch.stack(self.last_codes, dim=1))[:, :, 0]
-                lengths = (tokens == eos_id).int().cumsum(1).eq(0).sum(1).tolist()
+                length_tensor = (tokens == eos_id).int().cumsum(1).eq(0).sum(1)
+                # Reuse the existing end-of-run transfer; no extra per-frame event
+                # or host/GPU synchronization for prompt padding statistics.
+                lengths, prompt_counts = torch.stack(
+                    (length_tensor, metrics_mask.long().sum(dim=1))).tolist()
+                valid_count = len(lengths) if refill else min(real_count, len(lengths))
+                kv = _kv_estimate(lengths, prompt_counts, replay_tiers, batch, valid_count)
                 self.last_perf = dict(
                     batch=batch, frames=frames, lengths=lengths,
-                    refilled=batch if refill else 0,
+                    refilled=refill.next if refill else 0,
+                    refill_logical_count=len(lengths) if refill else 0,
+                    refill_prompt_min_tokens=min(prompt_counts) if refill else None,
+                    refill_prompt_max_tokens=max(prompt_counts) if refill else None,
+                    refill_tail_slot_frames=(sum(max(0, frames - refill.ends[i]) for i in refill.owner)
+                                             if refill else 0),
+                    eos_checks=eos_checks, refill_checks=refill_checks,
+                    eos_sync_ms=eos_sync_ms + (refill.eos_sync_ms if refill else 0.0),
+                    eos_interval_checks=eos_interval_checks,
+                    refill_eos_interval=refill_interval,
+                    eos_finalize_checks=refill.eos_finalize_checks if refill else 0,
+                    refill_wait_frames=refill.wait_frames if refill else 0,
+                    refill_wait_max_frames=refill.wait_max_frames if refill else 0,
                     full_sub=full_sub,
-                    prefix_frames=min(frames, _PREFIX - length) if short else 0,
-                    loop_sec=time.perf_counter() - loop_start,
+                    prefix_frames=sum(count for size, count in replay_tiers.items() if size < talkers.max_len),
+                    kv_tier_frames=replay_tiers, kv_tier_switches=tier_switches,
+                    kv_tier_downgrades=tier_downgrades,
+                    loop_sec=time.perf_counter() - loop_start, event_samples=len(samples),
                     replayed=use_graph_talker and self.backend == "manual",
+                    kv_real_count_known=bool(refill or getattr(self, "real_count", None) is not None),
+                    initial_prefill_gpu_ms=initial_prefill_event[0].elapsed_time(initial_prefill_event[1]),
+                    initial_prefill_wall_ms=initial_prefill_wall_ms,
+                    ready_prefill_count=refill.prefill_count if refill else 0,
+                    ready_prefill_gpu_ms=sum(a.elapsed_time(b) for a,b in refill.prefill_events) if refill else 0.0,
+                    ready_prefill_wall_ms=refill.prefill_wall_ms if refill else 0.0,
+                    graph_capture_count=graph_capture_count,
+                    graph_capture_wall_ms=graph_capture_wall_ms,
+                    **kv,
                 )
-                for i, key in enumerate(("sample", "sub", "assembly", "talk")):
+                tier_ms, tier_samples = {}, {}
+                talk_samples = [e[3].elapsed_time(e[4]) for e in samples]
+                for tier, ms in zip(sample_tiers, talk_samples):
+                    if tier is not None:
+                        tier_ms[tier] = tier_ms.get(tier, 0.0) + ms
+                        tier_samples[tier] = tier_samples.get(tier, 0) + 1
+                self.last_perf["kv_tier_talker_ms"] = tier_ms
+                self.last_perf["kv_tier_talker_samples"] = tier_samples
+                for i, key in enumerate(("sample", "sub", "assembly")):
                     self.last_perf[key] = sum(e[i].elapsed_time(e[i + 1]) for e in samples)
+                self.last_perf["talk"] = sum(talk_samples)
             except Exception:
                 self.last_perf = None
                 logging.getLogger(__name__).debug("CUDA Event 统计失败", exc_info=True)
@@ -1090,21 +1472,54 @@ def install(talker) -> GraphTalker | None:
 
         def fast_generate(inputs_embeds, attention_mask, trailing_text_hidden, tts_pad_embed, **kwargs):
             max_new = int(kwargs.get("max_new_tokens") or 256)
+
+            def checked_original():
+                result = original(inputs_embeds=inputs_embeds, attention_mask=attention_mask,
+                                  trailing_text_hidden=trailing_text_hidden,
+                                  tts_pad_embed=tts_pad_embed, **kwargs)
+                # The startup warmup intentionally generates only a few frames,
+                # without publishing any audio. Never exempt a real request.
+                if getattr(runner, "_warmup_allow_truncation", False):
+                    return result
+                # Like the vendor decoder, look at the main codec EOS, but reject
+                # a cap-terminated sentence instead of sending truncated audio to QC.
+                states = getattr(result, "hidden_states", None)
+                if states is None:
+                    raise RuntimeError("Official TTS generation returned no codec state")
+                main_codes = [state[-1][:, 0] for state in states if state[-1] is not None]
+                if not main_codes:
+                    raise RuntimeError("Official TTS generation returned no codec frames")
+                eos_id = int(getattr(talker.config, "codec_eos_token_id", 2150))
+                missing = (~torch.stack(main_codes, dim=1).eq(eos_id).any(dim=1)).nonzero().flatten().tolist()
+                if missing:
+                    performance.count(official_generation_cap_hits=len(missing))
+                    if getattr(runner, "_allow_partial_eos", False):
+                        runner._partial_missing = (tuple(missing), max_new)
+                    else:
+                        raise OfficialGenerationIncompleteError(missing, max_new)
+                return result
+
+            if runner._disabled:
+                return checked_original()
             try:
                 width = getattr(runner, "refill_width", None)
                 if width:
                     length = int(inputs_embeds.shape[1])
-                    if (inputs_embeds.shape[0] != 2 * width or trailing_text_hidden.shape[1] != 1
-                            or length + 2 * max_new + 4 > runner._stable_bucket(width)
-                            or torch.cuda.mem_get_info()[0] < 2 * 1024**3):
-                        raise GraphBudgetExceeded("连续补位容量不足")
+                    free, total = torch.cuda.mem_get_info()
+                    if (inputs_embeds.shape[0] <= width
+                            or length + min(max_new, 512) + 4 > runner._stable_bucket(width)
+                            or free < reserve_bytes(total)):
+                        raise GraphAdmissionExceeded("连续补位容量不足")
                 elif not runner.can_run(inputs_embeds, max_new):
-                    return original(inputs_embeds=inputs_embeds, attention_mask=attention_mask,
-                                    trailing_text_hidden=trailing_text_hidden,
-                                    tts_pad_embed=tts_pad_embed, **kwargs)
+                    if int(inputs_embeds.shape[0]) > 1 and not runner._disabled:
+                        raise GraphBudgetExceeded("批量任务超出 CUDA Graph 容量，将按显存预算分片合成")
+                    raise GraphBudgetExceeded("CUDA Graph capacity unavailable; use budgeted official generation")
                 return runner.generate(inputs_embeds, attention_mask, trailing_text_hidden,
                                        tts_pad_embed, **kwargs)
-            except GraphBudgetExceeded:
+            except GraphBudgetExceeded as exc:
+                if (isinstance(exc,GraphAdmissionExceeded) and refill_windows.current() is not None
+                        and int(inputs_embeds.shape[0])==refill_windows.current().rows):
+                    raise
                 # 只是"这张图形状不划算/显存不够"，官方路径完全可用，静默回退
                 # 但大 batch 的官方 generate 会申请 batch×max_new_tokens 的动态
                 # KV cache（32×1024 帧约 3.7 GB），显存紧张时会把整机拖死。
@@ -1112,9 +1527,7 @@ def install(talker) -> GraphTalker | None:
                 # 图已停用（或单句）时才直接用官方路径。
                 if int(inputs_embeds.shape[0]) > 1 and not runner._disabled:
                     raise
-                return original(inputs_embeds=inputs_embeds, attention_mask=attention_mask,
-                                trailing_text_hidden=trailing_text_hidden,
-                                tts_pad_embed=tts_pad_embed, **kwargs)
+                return checked_original()
             except Exception as exc:  # noqa: BLE001
                 import traceback
 
@@ -1151,9 +1564,7 @@ def install(talker) -> GraphTalker | None:
                     raise GraphBudgetExceeded(
                         f"CUDA Graph 出错，批 {int(inputs_embeds.shape[0])} 需拆小批重试: {exc}"
                     ) from exc
-                return original(inputs_embeds=inputs_embeds, attention_mask=attention_mask,
-                                trailing_text_hidden=trailing_text_hidden,
-                                tts_pad_embed=tts_pad_embed, **kwargs)
+                return checked_original()
 
         talker.generate = fast_generate
         setattr(talker, _MARK, True)

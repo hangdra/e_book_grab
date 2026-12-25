@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .book_text import render_book_text
+from .backup_retention import snapshot_directory, write_manifest
 from .database import Database
 from .t2s_converter import is_simplified_text, traditional_to_simplified
 
@@ -327,74 +328,62 @@ def _create_backup(
     plans: Sequence[BookCleanPlan],
 ) -> Path:
     """写入真实书库前，备份数据库和受影响书籍的 TXT。"""
-    base = data_dir / "backups" / "chapter_cleaner"
-    base.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_dir = base / stamp
-    suffix = 1
-    while backup_dir.exists():
-        backup_dir = base / f"{stamp}-{suffix}"
-        suffix += 1
-    backup_dir.mkdir(parents=False, exist_ok=False)
+    with snapshot_directory(data_dir / "backups" / "chapter_cleaner") as backup_dir:
+        source = sqlite3.connect(str(db_path), timeout=15.0)
+        destination = sqlite3.connect(str(backup_dir / "library.sqlite3"))
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
 
-    source = sqlite3.connect(str(db_path), timeout=15.0)
-    destination = sqlite3.connect(str(backup_dir / "library.sqlite3"))
-    try:
-        source.backup(destination)
-    finally:
-        destination.close()
-        source.close()
-
-    copied_files: set[str] = set()
-    books_manifest: list[dict[str, Any]] = []
-    for plan in plans:
-        book = db.get_book(plan.book_id)
-        if not book:
-            continue
-        relative_files: list[str] = []
-        for key in ("original_file", "simplified_file"):
-            relative = book.get(key)
-            if relative and relative not in relative_files:
-                relative_files.append(str(relative))
-        for name in _SIMPLIFIED_CHECKPOINT_NAMES:
-            relative_files.append(f"books/{plan.book_id}/{name}")
-
-        for relative in relative_files:
-            source_path = _safe_data_path(data_dir, relative)
-            if not source_path.is_file():
+        copied_files: set[str] = set()
+        books_manifest: list[dict[str, Any]] = []
+        for plan in plans:
+            book = db.get_book(plan.book_id)
+            if not book:
                 continue
-            destination_path = backup_dir / relative
-            # 备份目录里也校验一次，避免异常路径把文件写到备份目录之外。
-            destination_path = _safe_data_path(backup_dir, relative)
-            destination_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, destination_path)
-            copied_files.add(relative)
+            relative_files: list[str] = []
+            for key in ("original_file", "simplified_file"):
+                relative = book.get(key)
+                if relative and relative not in relative_files:
+                    relative_files.append(str(relative))
+            for name in _SIMPLIFIED_CHECKPOINT_NAMES:
+                relative_files.append(f"books/{plan.book_id}/{name}")
 
-        books_manifest.append(
-            {
-                "id": plan.book_id,
-                "title": plan.title,
-                "changed_chapters": [
-                    {"idx": change.idx, "title": change.title}
-                    for change in plan.changes
-                ],
-            }
-        )
+            for relative in relative_files:
+                source_path = _safe_data_path(data_dir, relative)
+                if not source_path.is_file():
+                    continue
+                destination_path = backup_dir / relative
+                # 备份目录里也校验一次，避免异常路径把文件写到备份目录之外。
+                destination_path = _safe_data_path(backup_dir, relative)
+                destination_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source_path, destination_path)
+                copied_files.add(relative)
 
-    manifest = {
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-        "source_data_dir": str(data_dir),
-        "books": books_manifest,
-        "files": sorted(copied_files),
-        "restore": (
-            "先停止服务，再把本目录的 library.sqlite3 和 books/ 覆盖回数据目录。"
-            "覆盖前请备份当前数据。"
-        ),
-    }
-    (backup_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+            books_manifest.append(
+                {
+                    "id": plan.book_id,
+                    "title": plan.title,
+                    "changed_chapters": [
+                        {"idx": change.idx, "title": change.title}
+                        for change in plan.changes
+                    ],
+                }
+            )
+
+        manifest = {
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "source_data_dir": str(data_dir),
+            "books": books_manifest,
+            "files": sorted(copied_files),
+            "restore": (
+                "先停止服务，再把本目录的 library.sqlite3 和 books/ 覆盖回数据目录。"
+                "覆盖前请备份当前数据。"
+            ),
+        }
+        write_manifest(backup_dir, manifest)
     return backup_dir
 
 

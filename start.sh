@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+
+# Default lazy model loading; explicit environment values are preserved.
+export NOVEL_TTS_PRELOAD="${NOVEL_TTS_PRELOAD:-none}"
+export NOVEL_TTS_WARMUP_SYNTH="${NOVEL_TTS_WARMUP_SYNTH:-0}"
 # 启动云台书屋电子书采集台（macOS / Linux，默认后台运行）
 #
 # 用法：

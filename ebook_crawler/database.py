@@ -299,6 +299,12 @@ class Database:
             self._migrate_chapter_storage(connection)
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS replacement_history (
+                    id INTEGER PRIMARY KEY, mode TEXT NOT NULL, pattern TEXT NOT NULL,
+                    replacement TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+                    last_used TEXT NOT NULL, use_seq INTEGER NOT NULL UNIQUE,
+                    UNIQUE(mode, pattern, replacement)
+                );
                 CREATE TABLE IF NOT EXISTS books (
                     id TEXT PRIMARY KEY,
                     source_url TEXT NOT NULL,
@@ -368,6 +374,46 @@ class Database:
                     FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS canonical_aliases (
+                    alias TEXT PRIMARY KEY, work_id TEXT NOT NULL, source TEXT NOT NULL,
+                    FOREIGN KEY (work_id) REFERENCES books(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS canonical_identity (
+                    work_id TEXT PRIMARY KEY, book_md5 TEXT NOT NULL, revision TEXT NOT NULL,
+                    file_md5 TEXT NOT NULL, text_md5 TEXT NOT NULL, size INTEGER NOT NULL,
+                    algorithm TEXT NOT NULL,
+                    FOREIGN KEY (work_id) REFERENCES books(id) ON DELETE CASCADE
+                );
+                CREATE TRIGGER IF NOT EXISTS canonical_books_title
+                   AFTER UPDATE OF title ON books WHEN OLD.title IS NOT NEW.title
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = NEW.id; END;
+                CREATE TRIGGER IF NOT EXISTS canonical_chapters_insert
+                   AFTER INSERT ON chapters
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = NEW.book_id; END;
+                CREATE TRIGGER IF NOT EXISTS canonical_chapters_update
+                   AFTER UPDATE ON chapters WHEN OLD.title IS NOT NEW.title OR OLD.legacy_idx IS NOT NEW.legacy_idx OR OLD.volume_id IS NOT NEW.volume_id OR OLD.volume_title_override IS NOT NEW.volume_title_override OR OLD.seq IS NOT NEW.seq
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = NEW.book_id; END;
+                CREATE TRIGGER IF NOT EXISTS canonical_chapters_delete
+                   AFTER DELETE ON chapters
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = OLD.book_id; END;
+                CREATE TRIGGER IF NOT EXISTS canonical_volumes_insert
+                   AFTER INSERT ON volumes
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = NEW.book_id; END;
+                CREATE TRIGGER IF NOT EXISTS canonical_volumes_update
+                   AFTER UPDATE ON volumes WHEN OLD.title IS NOT NEW.title OR OLD.legacy_idx IS NOT NEW.legacy_idx OR OLD.seq IS NOT NEW.seq
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = NEW.book_id; END;
+                CREATE TRIGGER IF NOT EXISTS canonical_volumes_delete
+                   AFTER DELETE ON volumes
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = OLD.book_id; END;
+                CREATE TRIGGER IF NOT EXISTS canonical_chapter_contents_insert
+                   AFTER INSERT ON chapter_contents
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = (SELECT book_id FROM chapters WHERE id = NEW.chapter_id); END;
+                CREATE TRIGGER IF NOT EXISTS canonical_chapter_contents_update
+                   AFTER UPDATE ON chapter_contents WHEN OLD.content IS NOT NEW.content
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = (SELECT book_id FROM chapters WHERE id = NEW.chapter_id); END;
+                CREATE TRIGGER IF NOT EXISTS canonical_chapter_contents_delete
+                   AFTER DELETE ON chapter_contents
+                   BEGIN DELETE FROM canonical_identity WHERE work_id = (SELECT book_id FROM chapters WHERE id = OLD.chapter_id); END;
                 -- 简体转换的断点也放在数据库里，不再把转换到一半的正文写进
                 -- books/<id>/.simplified.partial.txt 这类临时 TXT 文件。
                 CREATE TABLE IF NOT EXISTS simplified_checkpoints (
@@ -1657,8 +1703,9 @@ class Database:
                 ).fetchone()
         return dict(row) if row else None
 
-    def get_all_chapters(self, book_id: str, *, include_content: bool = True) -> list[dict[str, Any]]:
-        with self._connection() as connection:
+    def get_all_chapters(self, book_id: str, *, include_content: bool = True, connection=None) -> list[dict[str, Any]]:
+        from contextlib import nullcontext
+        with (self._connection() if connection is None else nullcontext(connection)) as connection:
             chapter_rows = connection.execute(
                 f"""
                 SELECT c.id, c.legacy_idx AS idx, c.seq AS ordinal, c.title,
@@ -2524,10 +2571,26 @@ class Database:
                 )
         return crawled, words
 
+    def replacement_history_page(self, before=None):
+        with self._connection() as connection:
+            query = "SELECT * FROM replacement_history"
+            args = ()
+            if before is not None:
+                query += " WHERE use_seq < ?"
+                args = (before,)
+            rows = connection.execute(query + " ORDER BY use_seq DESC LIMIT 51", args).fetchall()
+        return {"items": [dict(row) for row in rows[:50]], "next": rows[49]["use_seq"] if len(rows) > 50 else None}
+
+    def update_replacement_note(self, rule_id, note):
+        with self._connection() as connection:
+            return connection.execute("UPDATE replacement_history SET note = ? WHERE id = ?",
+                                      (note, rule_id)).rowcount == 1
+
     def save_chapter_cleaning_results(
         self,
         book_id: str,
         changes: list[tuple[int, str, int]],
+        *, history_rule: tuple[str, str, str] | None = None,
     ) -> tuple[int, int]:
         """批量保存正文清洗结果，并同步这本书的已爬取章节数和总字数。
 
@@ -2584,6 +2647,13 @@ class Database:
             connection.execute(
                 "UPDATE books SET updated_at = ? WHERE id = ?", (now, book_id)
             )
+            if history_rule is not None:
+                connection.execute("""
+                    INSERT INTO replacement_history(mode,pattern,replacement,last_used,use_seq)
+                    VALUES (?,?,?,?,(SELECT COALESCE(MAX(use_seq),0)+1 FROM replacement_history))
+                    ON CONFLICT(mode,pattern,replacement) DO UPDATE SET
+                      last_used=excluded.last_used, use_seq=excluded.use_seq
+                """, (*history_rule, ts))
         return crawled, words
 
     def stats(self) -> dict[str, int]:

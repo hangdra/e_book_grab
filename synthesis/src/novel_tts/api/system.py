@@ -45,8 +45,20 @@ def performance(request: Request):
 
     from ..batch_tuning import latest
 
+    from ..engines import lifecycle
     gpu = gpu_sample() or {}
+    lifecycle_status = lifecycle.info()
+    qwen = next((e for e in list_engines() if e.get("name") == "qwen3tts"), {})
+    lifecycle_status.update(loaded=qwen.get("loaded", {}), load_ms=qwen.get("load_ms", {}),
+                            graph_used_bytes=(qwen.get("graph") or {}).get("used_bytes", 0))
+    # Do not import torch or initialize a CUDA context for polling.
+    torch = sys.modules.get("torch")
+    process_vram = {"torch_allocated_mb": 0, "torch_reserved_mb": 0}
+    if torch is not None and torch.cuda.is_initialized():
+        process_vram = {"torch_allocated_mb": torch.cuda.memory_allocated() // 1024**2,
+                        "torch_reserved_mb": torch.cuda.memory_reserved() // 1024**2}
     return {**snapshot(), "gpu": gpu, "editable": _local(request),
+            "lifecycle": lifecycle_status, "vram": process_vram,
             "batch_size": settings.batch_size,
             "tuning": latest(gpu.get("name"), gpu.get("total"))}
 

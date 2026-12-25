@@ -5949,3 +5949,8 @@ input[type="checkbox"] {
 [data-local-books] p {font-size: 13px; margin: 8px 0;}
 .shared-row {display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 6px 0; overflow-wrap: anywhere;}
 .shared-row button {flex-shrink: 0;}
+
+/* Full content fingerprint is selectable and wraps on narrow screens. */
+.book-md5-tag {font-family: ui-monospace, Consolas, monospace; height: auto; min-height: 22px;
+  max-width: 100%; overflow-wrap: anywhere; white-space: normal; user-select: all;
+  padding: 3px 8px; font-size: 11px;}

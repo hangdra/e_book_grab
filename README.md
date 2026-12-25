@@ -1,32 +1,77 @@
 # 云台书屋 · 电子书阅读、管理与合成
 
-一个仓库，书屋与可选的 Qwen3-TTS 合成服务共用 **8111** 端口：书屋负责阅读、书库和采集清洗，合成接口与合成工具也通过同一端口提供。推荐在 Mac 运行书屋，在 Windows RTX 5070 Ti 上运行带合成服务的书屋。两台机器各用自己的数据目录，通过 HTTP 同步。
+一个仓库、一个对外端口（默认 **8111**），包含抓取清洗工作台、阅读器、书籍管理与可选 TTS。推荐 Mac 运行书屋，Windows RTX 5070 Ti 运行 GPU 合成；两台机器用不同数据目录，经 HTTP 同步，不共写数据库。
 
-| 首页入口 | 用途 |
-|---|---|
-| [书籍阅读](http://127.0.0.1:8111/reader) | 阅读、听书、书签、改句与修改卷章标题 |
-| [书籍管理](http://127.0.0.1:8111/manage) | 导入导出、音色和语料同步、朗读服务、本机合成开关 |
-| [抓取与清洗](http://127.0.0.1:8111/#library) | 下载或上传 TXT、清洗、繁简转换、调整章节，完成后推送到阅读库 |
-| [语料合成](http://127.0.0.1:8111/#synthesis) | 选择本机或远程服务，进入批量合成、语料管理、朗读台、音色工坊和读音训练场 |
+## 1. 总览：业务流、运行边界与入口
 
-## Mac 或普通 Windows 书屋
+```mermaid
+flowchart TD
+    A["抓取或上传 TXT"] --> B["工作台：清洗、拆章、繁简转换"]
+    IP["Batch 上传 TXT（IP上传）"] --> B
+    B --> C["阅读库：推送定稿 / 本机共享"]
+    B --> D["批量合成登记"]
+    C --> E{"朗读当前句已有语料？"}
+    E -->|正式或可用本地音频| F["直接播放"]
+    E -->|在线 AI 缺语料| G["提交最多 32 句预合成"]
+    G --> H{"本机 / 远程朗读服务"}
+    D --> H
+    H --> I["统一分句和内容指纹"]
+    I --> J{"共享池中同配置可复用？"}
+    J -->|是| K["引用压缩资产"]
+    J -->|否| L["模型推理 → 质检"]
+    L -->|合格| K
+    L -->|不合格| M["记录书、章、句和原因 / 人工处理"]
+    K --> N["单句持久断点 → 完整块索引"]
+    N --> F
+    M --> O["勾选重试，或预览确认删除生成新修订"]
+    O --> C
+```
 
-**Mac 用户请看 [macOS 启动说明](README_MAC.md)**。macOS / Linux 上重复运行 `start.sh` 会先调用 `stop.sh` 停止本项目各端口的书屋实例及托管的本机合成服务，再按本次参数启动。请先等运行中的任务完成。
+**运行边界**：允许的客户端只连接书屋公共端口。书屋的 `AdminServer` 检查客户端访问范围，将合成请求代理给本机回环 worker（内部动态端口），或由阅读页连接用户配置的远程合成服务。不需要额外对外开放 worker 端口。Windows 脚本默认本机 TTS 和快速模式开启；macOS/Linux 脚本默认只启书屋，合成另选。
 
-需要 Python 3.10 或更高版本。以下命令均从仓库根目录运行。启动脚本首次运行会准备书屋的 Python 环境。macOS/Linux 默认不启动合成进程；Windows 默认启动本机合成（普通配置），可用 `.\start.bat --no-tts` 关闭。两个启动脚本默认监听所有网卡，但局域网设备只能访问合成 API；加 `--lan` 后局域网设备才可以访问书屋的全部页面。
-
-| 系统 | 启动 | 停止 |
+| 用户要做什么 | 入口 | 规则详情 |
 |---|---|---|
-| macOS / Linux | `./start.sh --open` | `./stop.sh` |
-| Windows | `.\start.bat` | 窗口内 Ctrl+C，或另开窗口运行 `.\stop.bat` |
+| 阅读、听书、书签、改句、改章节 | [阅读](http://127.0.0.1:8111/reader) | [阅读与迁移](docs/reader.md) |
+| 导入导出、音色/语料同步、朗读服务、本机合成 | [管理](http://127.0.0.1:8111/manage) | [阅读库](docs/reader.md) |
+| 抓取、上传 TXT、清洗、替换、分句预测、推送定稿 | [电子书工作台](http://127.0.0.1:8111/#library) | [工作台](docs/crawler.md)、[替换历史](docs/replacement-history.md) |
+| 选服务、进入批量合成/语料管理/朗读台/音色工坊 | [语料合成](http://127.0.0.1:8111/#synthesis)、[Batch](http://127.0.0.1:8111/tts/batch) | [语料与质检](docs/narration.md)、[性能](docs/tts-performance.md) |
+| 数据结构、消费端协议 | [数据模型](docs/data-model.md)、[统一书籍权威与动态 ID](docs/canonical-books.md) | [Readify 接入](docs/readify-tts.md) |
 
-Windows 只有一个启动脚本 `start.bat`，默认同时启动书屋和本机合成，二者共用 **8111**，并默认启用 `--fast` 的 GPU 合成配置；`--no-tts` 只启动书屋，`--no-fast` 关闭快速配置。完整参数见 `.\start.bat --help` 和下方「Windows 启动参数」。`stop.bat` 是唯一的停止入口，内部调用 `stop.ps1` 查找并停止书屋以及它启动的本机合成服务。
+### 1.1 身份、分句及持久化决策
 
-升级后，已有朗读服务地址中的旧默认端口 `8787` 会在启动时自动改为 `8111`，原 `services.json` 会备份为 `services.json.bak`；也可以在「书籍管理 → 朗读服务」中手动修改。
+- **先判断正文而非文件名**。整书 `book_md5` 是按章节顺序拼接的原文句子（句间 LF、章间两个 LF）UTF-8 MD5；`text_md5` 是解码全文统一换行、去首尾空白后的 MD5；`file_md5` 是原文件字节。三个值不是同一个概念。作品 UUID 用于关联同作品修订，语料 key 还包含音色、引擎、采样、语速、标注等真实合成条件。
+- **后台优先**。切分硬上限默认 160 字符，尽量贴自然标点与闭引号，无法找到合法停顿必须强制切分；不擅自修复正文，TTS 文本归一化不是原文改写。浏览器保留兼容切分实现，必须与后端规则同步测试。
+- **共享池优先**。检索当前断点、同配置共享池的已有压缩句段/变体及可用旧索引，剩余才推理；新流程质检合格片段直接压缩写入 SQLite，持久化后才算进度，不再生成新的 raw PCM `.part`。旧断点兼容读取，旧 Ogg 不因迁移自动重编码或删除。原文件、索引、压缩资产、逻辑引用大小并非相同指标。
+- **失败不停止整项任务**。单句质检耗尽则记录定位信息，其他句继续；未齐的块不得假报完成。Batch 失败清单支持勾选定向重试及显式删除预览；删除生成新修订，原版保留。本机引用更新失败保留待同步事务，重试同一事务不重复删除。
+- **阅读端**：正式语料/已持久缓存优先；冷缺失当前句时最多 32 句一个窗口，等待全部终态后播当前句，后续按半窗滚动；有现成语料的当前句无需等待缺失后续。跳章、停播、切换音色/服务取消旧会话；失败句走兼容兜底。不把后台完成标成正在播放。
 
-打开 [首页](http://127.0.0.1:8111/)。Windows 直接启动后（默认局域网只开放合成 API；如还要访问 Windows 上的书屋页面，再加 `--lan`），Mac 在「书籍管理 → 朗读服务」添加 `http://192.168.0.120:8111`，测试连接并设为默认。若 Windows 地址变化，请更新此地址。在 Mac 的「本机合成」勾选「强制关闭并禁止启动」可阻止误启动，包括启动参数 `--tts`。解除禁用后仍需手动启动。
+### 1.2 代码责任定位（行号为当前版本定位提示，函数名优先）
 
-Mac 也可以使用本机语音合成：Apple Silicon 机型可尝试 MLX，8GB 的 M1 Air 默认使用 4bit 量化模型；也可用 mock 验证流程或连接 Windows 朗读服务，安装与启动方式见 [macOS 启动说明](README_MAC.md)。
+| 责任 | 路径、函数或接口 |
+|---|---|
+| 启动、局域网权限、同端口路由 | [app.py](app.py#L107) `main`；[server.py](ebook_crawler/server.py#L198) `AdminHandler.do_GET/do_POST`；[worker.py](reader_app/worker.py#L15) `LocalSpeech` |
+| TXT 统一入库、IP 标签 | [service.py](ebook_crawler/service.py#L4896) `LibraryService.import_txt_book`；[server.py](ebook_crawler/server.py#L362) `_import_tts_txt_via_workbench`，POST `/api/v1/reader/import` |
+| 书/章/句身份、分句 | [bookid.py](reader_app/bookid.py#L70) `book_md5_from_chapter_texts / parse_book / split_sentences`；[identity.py](synthesis/src/novel_tts/services/identity.py#L36)；[segment.py](synthesis/src/novel_tts/frontend/segment.py#L245) `split_text_to_segments` 与 [sentence-splitter.js](synthesis/web/sentence-splitter.js) |
+| 推理、断点、压缩池 | [synth.py](synthesis/src/novel_tts/services/synth.py#L85) `_check_engine_texts / _generate_isolated`；[library.py](synthesis/src/novel_tts/services/library.py)；[asset_pool.py](synthesis/src/novel_tts/services/asset_pool.py#L322) `checkpoint_put / checkpoint_compose / publish` |
+| 阅读批窗口 | [ds2V2.html](reader_app/ds2V2.html#L4030) `getPrefetchedAudio / playIndexed / playLiveAi`；[speech.py](synthesis/src/novel_tts/api/speech.py#L580) POST/GET/DELETE `/api/v1/tts/prefetch`；[live_prefetch.py](synthesis/src/novel_tts/services/live_prefetch.py#L47) `LivePrefetch` |
+| 失败选择、修订引用 | [reader.py](synthesis/src/novel_tts/api/reader.py#L267) `/batch/failures` 查询、retry、delete/preview、delete/sync；[local_revision.py](ebook_crawler/local_revision.py#L114) `commit` |
+| 替换历史、书签 | [replacement-history.md](docs/replacement-history.md)；[ds2V2.html](reader_app/ds2V2.html#L8243) `hydrateBookmarks` |
+| 性能和显存 | [performance.py](synthesis/src/novel_tts/engines/performance.py)；[graph_tiers.py](synthesis/src/novel_tts/engines/graph_tiers.py#L10) `select_capacity`；[vram_budget.py](synthesis/src/novel_tts/engines/vram_budget.py#L7) `reserve_percent / reserve_bytes` |
+
+## 2. 启动路径选择及操作约束
+
+| 场景 | 建议命令 | 默认行为 |
+|---|---|---|
+| Mac 只阅读/抓取，连接 Windows 合成 | `./start.sh --open` | 后台，不启动模型；默认允许可信局域网页面 |
+| Mac 仅本机 | `./start.sh --host 127.0.0.1 --open` | 仅回环；也可以用 `--no-lan` 保留局域网合成 API |
+| Apple Silicon 本机 MLX / mock | `./start.sh --tts --open` | 需另装依赖；详见 [macOS](README_MAC.md) |
+| Windows GPU 服务 | `.\start.bat --detach` | TTS/fast 开启，默认所有网卡监听但局域网仅合成 API |
+| Windows 只书屋 | `.\start.bat --no-tts` | 不自动启合成 |
+| Windows 允许远端开全部页面 | `.\start.bat --lan --detach` | 可信局域网才允许 |
+
+两端需要 Python 3.10+，从项目根目录执行。停止 Windows 用 Ctrl+C 或 `.\stop.bat`，Mac/Linux 用 `./stop.sh`。**Mac 重跑 start.sh 会先停止本项目旧实例**，先等待运行任务完成；代理不得为测试执行真实重启。强制关闭并禁止本机合成的管理页开关优先于启动参数，解除后仍需手动启动。旧默认端口 8787 在启动时自动迁为 8111，旧 `services.json` 备份为 `services.json.bak`；也可手动维护服务地址。
+
+无登录鉴权，禁止直接映射到公网。实际 Windows 地址通过系统网络配置确认，Mac 管理 → 朗读服务填 `http://<Windows IP>:8111`，测试连接再设默认；Mac 上的 localhost 是 Mac 而非 Windows。脚本不自动开放防火墙。
 
 ### 向远程朗读服务同步电子书
 
@@ -34,7 +79,9 @@ Mac 也可以使用本机语音合成：Apple Silicon 机型可尝试 MLX，8GB 
 
 两端都需要更新代码。远端由 `synthesis/src/novel_tts/api/reader.py` 提供 `GET` 和 `POST /api/v1/reader/ebook-sync/{digest}`。本地先按正文指纹查重，远端缺书时才发送 TXT（单本上限 60 MB）、书名和作品编号。远端校验正文后导入。同名不同正文可以分别保留。查重失败时不会上传。此操作不传输朗读语料，也不会启动合成。
 
-## Windows 5070 Ti 首次迁移
+## 3. Windows GPU 环境与启动
+
+### Windows 5070 Ti 首次迁移
 
 1. 先备份旧合成项目的 `data`。若要使用同一个 8111 端口，等旧任务完成再正常停止旧服务。升级时保留原 Python 环境。
 2. 把原项目的 **`data\models` 整个文件夹复制到合并项目的 `data\synthesis\models`**。保留全部子目录、分词器和权重。只复制模型可以使用预置音色，但旧音色 ID、历史语料和服务身份也需要迁移时，建议首次启动前把旧 `data` 的内容完整复制到空的 `data\synthesis`。勿覆盖已有书库。若原索引记录了绝对路径，迁移后需检查书目和音频路径。
@@ -58,13 +105,9 @@ Mac 也可以使用本机语音合成：Apple Silicon 机型可尝试 MLX，8GB 
 
 遇到 TorchInductor 报 `WinError 5` 时，快速模式会先创建编译缓存目录，再用合成 Python 检查文件写权限。探测失败时继续实际导入 PyTorch，以实际报错为准。项目缓存不可写时自动尝试 `%LOCALAPPDATA%\EBookTTS\GPUCache`。也可先运行 `$env:EBOOK_TTS_GPU_CACHE = 'F:\tts-cache'` 指定可写目录，再运行 `.\start.bat --check` 或 `.\start.bat`。此设置不改变模型、音色和书库路径。
 
-## Windows 启动参数
+### Windows 启动参数
 
 Windows 只保留 [start.bat](start.bat) 一个启动脚本。不带参数默认同时启动书屋和启用 GPU 优化配置的本机合成，二者共用 8111；`--no-tts` 只启动书屋；`--no-fast` 关闭快速配置。默认监听 `0.0.0.0`，局域网设备只能访问合成 API；`--lan` 才允许局域网访问书屋全部页面。本机合成需要按迁移步骤准备的 `.venv`（含合成依赖）；`--fast`、快速模式和 `--check` 会直接检查现有 `.venv`，`--no-tts` 这种普通书屋启动会在首次运行时创建基础环境。快速模式默认启用 CUDA Graph、模型预热、合成期间暂停自动垃圾回收和流式批量合成。batch 是批量推理上限，实际每批大小由待处理片段数决定。
-
-在「语料合成 → 批量合成 → Qwen 合成性能」查看最近 32 个批次。面板每 4 秒刷新，统计当前服务进程内的批量推理调用，可能包含其他任务和重试。RTF 为调用耗时除以实际返回的音频时长，越低越快。有效帧占比为真实片段在首个结束标记前的帧数之和除以计算总帧数，分母包含补位。阶段耗时按 Graph 解码循环的抽样比例估算，SubTalker 包括内部采样。音频解码单独计时，其他包括预填充和调用开销。GPU 硬件数据来自 nvidia-smi。任务端到端 RTF 为已执行时间除以本任务新合成音频时长。稳定性中的重试、最终异常和显存降级次数按服务启动以来累计。
-
-本机通过 127.0.0.1 或 localhost 打开页面即可逐项调整开关，局域网远端只读。开关影响当前服务进程，重启后按环境变量恢复。切换时清空最近批次的内存统计，已排序的片段保持原顺序。面板的短图帧占比表示使用短图的解码步数占所有已统计 Graph 解码步数的比例。开启分阶段计时后，面板也显示最近窗口内实际使用 SubTalker 整帧图的批次数。关闭短图或整帧图后已捕获的图仍保留到进程退出，避免运行中销毁 CUDA Graph。
 
 下表中的环境变量默认开启，启动合成服务前设为 `0` 可分别关闭。对比性能时建议固定文本、音色和批大小，并排除预热和缓存命中。
 
@@ -73,17 +116,18 @@ Windows 只保留 [start.bat](start.bat) 一个启动脚本。不带参数默认
 | `NOVEL_TTS_DURATION_SORT` | 从按标点、英文词长和汉字估算时长排序切回按字数排序 |
 | `NOVEL_TTS_INCREMENTAL_PENALTY` | 从增量标记已生成 token 切回按完整历史计算重复惩罚 |
 | `NOVEL_TTS_ADAPTIVE_EOS` | 关闭批末加密检查，恢复每 8 帧检查一次。开启时，至少 75% 的句子结束后每 2 帧检查一次 |
-| `NOVEL_TTS_SHORT_KV` | 关闭 Talker 短序列图，全程使用完整 KV 长度。默认在手动 CUDA Graph 的多条批次中，前 256 个位置（含提示词）使用短图，之后自动接回完整图。两张图共用 KV 缓存，预算不足时沿用完整图 |
+| `NOVEL_TTS_SHORT_KV` | 关闭 Talker 短序列图，全程使用完整 KV 长度。开启时根据活跃槽位最大物理位置选择已捕获的 256/512/768/1024 档或完整图。档位共用 KV 缓存，补位后允许降档，预算不足时回退 |
 | `NOVEL_TTS_FULL_SUB` | 关闭 SubTalker 整帧图，恢复逐步执行。开启后，手动 CUDA Graph 多条批次可合并子模型预填充、15 次采样与嵌入组装。每种批大小保留一套采样参数，参数不匹配或预算不足时沿用单步路径 |
 | `NOVEL_TTS_CODEC_TRIM` | 恢复解码所有图补位条目。默认跳过只含补位的尾部解码组，真实句子所在的最后一组完整保留，避免改变卷积的批形状。满批不受影响 |
 | `NOVEL_TTS_GRAPH_METRICS` | 关闭 Graph 帧数统计和 CUDA Event 耗时抽样，保留批次 RTF |
 
-另外两项实验开关默认关闭，可在本机面板单独开启，也可在启动前把对应环境变量设为 `1`。它们会改变解码小批的形状或输入长度，固定种子也可能产生波形差异。
+下面三个开关在引擎自身默认关闭；**Windows 快速启动脚本**会默认启用 `NOVEL_TTS_REAL_EOS=1` 和 `NOVEL_TTS_CONTINUOUS=1`（用户已配置值优先），`NOVEL_TTS_CODEC_SORT` 仍默认关闭。可在本机面板单独切换，重启从环境恢复。它们可能改变解码小批形状、调度与浮点计算，固定种子不承诺波形逐点相同。
 
 - `NOVEL_TTS_CODEC_SORT` 按实际音频码帧数从长到短分组，只有在解码组数不增加且补齐后的总帧数减少时采用，输出恢复原序。
-- `NOVEL_TTS_REAL_EOS` 仅等待真实句子的结束标记，补位句还未结束时也可提前结束推理。
+- `NOVEL_TTS_REAL_EOS` 仅等待真实句子的结束标记，填充占位还未结束时也可提前结束推理。
+- `NOVEL_TTS_CONTINUOUS` 开启连续补位，是否走实际 Graph 路径仍取决于输入、已捕获容量、显存与配置；看面板准入、实际补位、回退与 cap 计数，不能根据开关直接认定已执行。
 
-面板中的音频解码累计耗时和跳过补位条数只统计最近窗口内开启分阶段计时的 Graph 批次。跳过条数不包含混合组中保留的补位。
+性能面板最近 32 批窗口可能包含其他任务和重试；批次 RTF=调用耗时/实际输出音频秒数，任务 RTF=端到端耗时/本任务新合成音频秒数，不是同一口径。有效帧为真实槽位在 EOS 前的帧数/总计算帧数，KV 效率是另一指标。SubTalker 整帧统计包含采样等操作；百分比分布是估算，绝对 CUDA Event 毫秒是抽样值，核对样本覆盖。稳定性重试、显存回退按进程累计。音频解码阶段跳过条数不含混合组保留的补位。本机面板参数可写，局域网远端只读；切换清空最近批次内存统计，保留已捕获 Graph 到进程退出，避免在线销毁。
 
 
 
@@ -130,12 +174,12 @@ Windows 只保留 [start.bat](start.bat) 一个启动脚本。不带参数默认
 
 **启动验收**　Windows 使用 `--fast` 启动后打开 [系统信息](http://127.0.0.1:8111/api/v1/system/info)，检查 `default_engine` 为 `qwen3tts`、`batch_size` 与所选档位一致（默认 32），再试听一句。Mac 打开 [远程健康检查](http://192.168.0.120:8111/healthz)。若合成接口没有响应，检查强制禁用、书屋端口占用与 `data/synthesis/worker.log`。健康检查成功只表示服务可以访问。
 
-## 通用启动选项
+### 通用启动选项
 
 | 选项 | 含义 |
 |---|---|
 | `--host`、`--port` | 书屋监听地址和端口，默认 0.0.0.0 和 8111；`--host 127.0.0.1` 仅本机 |
-| `--lan` | 允许局域网访问书屋全部页面；不加时局域网只能访问合成 API |
+| `--lan` | 开放局域网全部页面；Windows 默认关闭，macOS/Linux 脚本默认开启，后者用 `--no-lan` 限为合成 API |
 | `--open` | 打开浏览器，Windows 批处理已默认开启 |
 | `--foreground` | 仅限 start.sh，前台运行 |
 | `--tts` | 同时启动本机合成；Windows 默认已开启（用 `--no-tts` 关闭），Mac 需显式指定 `./start.sh --tts` |
@@ -145,22 +189,7 @@ Windows 只保留 [start.bat](start.bat) 一个启动脚本。不带参数默认
 
 单独运行 `python -m novel_tts serve` 时，合成服务也默认监听 8111。通过 Windows 启动脚本合并运行时，书屋和合成对外仍只使用书屋端口，不需要再配置或放行第二个端口。
 
-## 数据与项目结构
-
-- `ebook_crawler/` 和 `web/` 提供采集与清洗，采集库位于 `data/library.sqlite3`。
-- `reader_app/` 提供阅读器和管理页。阅读库在 `data/reader/`，章节索引在 `reading.sqlite3`，正文 TXT、书签和音频随书库一起备份。
-- `synthesis/` 存放合成源码、前端及独立依赖清单，模型和运行数据默认在 `data/synthesis/`。Mac 和 Windows 通过 Git 同步同一仓库的代码、启动脚本和文档。
-- `data/speech/` 保存单句音频。整机迁移前正常停止服务并备份整个数据目录。不要用 Git 同步实时数据库或让两台机器共享写入同一数据目录。
-
-作品 UUID 在修订时保留。导入按含标题的全文去重，朗读按正文、章节和片段分别匹配。选书导出支持 TXT、含正文的元数据 ZIP 和含音频的完整 ZIP。跨服务传递修订版优先使用单本元数据 ZIP。
-
-## 详细文档
-
-- [阅读、书库迁移与导入导出](docs/reader.md)
-- [语料复用、旧音频导入与 Mock 联调](docs/narration.md)
-- [抓取、网络设置和清洗脚本](docs/crawler.md)
-- [采集数据库结构](docs/data-model.md)
-- [数据保护和测试约定](AGENTS.md) · [OpenCC 词典来源与许可](ebook_crawler/opencc_data/README.md)
+## 4. 书籍操作与合成入口
 
 ### 合成前检查单字片段
 
@@ -169,14 +198,39 @@ Windows 只保留 [start.bat](start.bat) 一个启动脚本。不带参数默认
 3. 替换只更新清洗书库的原文章节正文。写入前自动备份到 `backups/preprocess/`，查找后原文变化会要求重新查找。已翻译的简体版会失效，需要重新转换。已推送的版本、语料和音频保持原样，更新时请重新推送定稿。
 4. 批量合成页选书、选章节后点击「语句预切分」，按同样的字数区间检查所选范围，包含已合成章节。预览使用新切分规则，已有旧版断点的块续跑时保留旧切分，以便复用片段。
 
-### 断点续跑和质检
-
-默认流式批量合成时，上传修订稿后请选择关联为同一作品。任务实际切分后会先恢复当前版本断点，再查同作品同音色的历史中间片段和最终语料。章节、句子或块的位置变化不会影响中间片段匹配。音色、采样、语速、标注和引擎输入等必须匹配。独立的「语句预切分」预览只展示切分结果。
-
-新版 `.part` 头保存原句 MD5 和片段指纹。暂停或任务结束时，服务把仍存在的片段指纹、PCM 字节偏移和采样数批量写入各音色的 `partial/parts.sqlite3`。异常退出后可从新增或变化的文件补建索引。旧格式无指纹的片段仍可在原版本续跑。语料管理删除中间数据会一并删除索引，建议等修订版完成后再删除。
-
-续跑先过滤完成片段，复用历史音频，再把剩余片段凑成整批。质检失败攒满一批、每 16 批或窗口结束时会换种子重试。已尝试的固定种子保存在对应中间目录的 `retry-seeds.json`，成功后移除该条记录。重试耗尽的片段不写入音频，其他正常片段继续合成，在窗口结束时报告错误。单条调用也计入最近 32 批的性能统计。
-
 ### 本机共享书籍
 
 清洗工作区、阅读库和批量合成页的已收录列表均可展开「本机共享书籍」。仅本机回环访问可用，开启局域网页面也不会开放共享接口。分句预测可直接勾选共享书籍。要编辑正文，请先加入清洗书库，按原有 TXT 上传设置处理。加入合成书库会登记并选中，按原有内容指纹复用。来源和目标各自保留版本，修改不自动回写。
+
+## 5. 数据与测试保护
+
+| 目录 | 内容/保护原则 |
+|---|---|
+| `data/library.sqlite3`、`data/books/` | 清洗采集真实书库 |
+| `data/reader/` | 阅读正文、`reading.sqlite3`、书签及音频，整体备份 |
+| `data/synthesis/` | 模型、音色、共享句段池、索引、历史/任务状态 |
+| `data/speech/` | 单句音频 |
+| `run/`、`logs/`、`.venv/` | 正在运行的 PID/状态、日志、依赖；禁止作为测试垃圾清除 |
+
+完整保护规则以 [AGENTS.md](AGENTS.md) 为准。只允许测试使用自己创建的系统临时目录（TemporaryDirectory/临时 EBOOK_DATA_DIR），随机高端口，不触碰实际书库和运行实例。清理前确认解析后的绝对路径；严禁项目根目录递归清理、重建真实库、覆盖运行 PID。任何真实数据迁移先备份或验证副本。经用户明确批准的生产重启/迁移和单句删除是独立的业务操作，不是测试清理。
+
+```bash
+python -m unittest discover -s tests -t . -v
+```
+
+Mac 与 Windows 通过 Git 同步代码/文档，不同步运行中的 SQLite 数据库或共写同目录。整机迁移前正常停止并备份完整数据目录。导入按全文去重，选书导出支持 TXT、含正文的元数据 ZIP、含音频的完整 ZIP；修订版跨服务传递优先单本元数据 ZIP。
+
+## 6. 验收与规范性排错
+
+1. **页打不开/端口不通**：先看书屋 `/api/health`、监听地址和 `logs/server.log`。默认 Windows 局域网页面 403 是预期权限；Mac 脚本默认开，`--no-lan` 才禁。不要为排错清空目录。
+2. **合成健康/模型**：`/healthz`、`/api/v1/system/info` 核对真正引擎、batch上限与服务地址；看 `data/synthesis/worker.log`、强制禁用状态、模型路径、CUDA/FFmpeg环境。`healthz` 成功不是质量保证。跨机检查端口/防火墙及实际 IP。
+3. **书 MD5 不同/断点未复用**：比对是否同一指定版本、书/章/文本/文件指纹、服务器端切分与音色配置，不凭前8位作唯一身份判断。工作台替换会产生新正文，未推送修订前旧语料保持不变。按 [语料规则](docs/narration.md) 查看索引与缓存拒绝原因。
+4. **批合成卡住或显存高**：Batch 性能面板只在展开可见时低频刷新（性能4秒、池30秒）；看实时 producer/writer 阶段、有效槽位/有效 KV 两个维度、档位回退、EOS cap、实际 CUDA Event ms 与估算墙时比例、编解码/提交队列吞吐及背压。GPU Busy 不等于 SM Active，显存控制器忙不等于实际 DRAM 带宽；缺计数器显示不可用，进一步用离线 profiler 验证。默认 CUDA 显存保留 15%（可配），batch 32 是上限而非保证每次32；基于实际 prompt、预测帧/预算和剩余显存防止超载，不把所有长句简单砍成极小批。详见 [性能优化](docs/tts-performance.md) 和 [离线寻优](#windows-批大小离线寻优)。
+5. **质检/阅读中断**：先查失败清单的书、章节、句序、错误与尝试次数，按选择重试；确认确需修改原文才预览删除。读取语料失败、共享池积压、模型报错分别排查，不把未完成的块标记成功。
+6. **书签和替换纠错**：核对同作品/修订及本机同步状态，按 [阅读](docs/reader.md) 和 [替换历史](docs/replacement-history.md) 操作，禁止清库来修复个别记录。
+
+## 7. 已实现和待验证
+
+当前代码含统一 TXT 导入、160 硬切分、共享池直接压缩断点、可重复句变体/复用、批量失败选择与同步、混长连续补位及多档共享 KV、冷书整窗预合成、书签及替换历史等实现。具体功能的自动化/实机证据和触发阈值以专题文档为准；**代码存在不等于所有音色、设备、语速、混长场景均实测稳定**。Mac 的 MLX/mock 是可选路线，不能引用 Windows CUDA 数据作为 Mac 结果。长时并发、跨平台音质/缓存迁移及新的性能调度应在隔离库与合理显存余量下验证后推广。
+
+开发与新 Agent 先读 [AGENTS.md](AGENTS.md)，再根据第1节导航进入具体专题。运行前先核对当前代码、配置与数据归属，后续更改应同步专题中的流程图、判定条件、测试与未验证边界。OpenCC 词典见 [来源与许可](ebook_crawler/opencc_data/README.md)。

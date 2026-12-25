@@ -882,7 +882,7 @@
   <main class="main">
     <header class="topbar">
       <button class="icon-btn" id="btnToc" title="目录">☰</button>
-      <div class="book-title" id="bookTitle">未加载书籍</div>
+      <div class="book-title" id="bookTitle">未加载书籍</div><span id="bookIdentity" style="font-size:10px;max-width:15vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:help" hidden></span>
       <span class="svc-dot" id="svcDot" title="朗读服务状态"></span>
       <div class="grow"></div>
       <button class="icon-btn" id="btnTts" title="朗读（A 开始 · 空格/P 暂停/继续 · S 停止；快捷键可在顶部 ⌨ 修改）">🔊</button>
@@ -1104,6 +1104,7 @@
         <button class="mini" id="bmClose" title="关闭">×</button>
       </div>
       <div class="bm-hint" id="bmHint">鼠标当前划过的句子优先；正在朗读但未划过正文时记录正在朗读的句子，否则记录当前阅读句。点击书签可跳转并开始朗读，× 可删除。</div>
+      <div class="bm-hint" id="bmStatus" role="status" hidden></div>
       <div class="bm-list" id="bmList"></div>
     </div>
 
@@ -1157,14 +1158,16 @@
       <button type="button" id="insertBefore">前面插入</button>
       <button type="button" id="insertAfter">后面插入</button>
       <button type="button" id="deleteSentence">删除本句</button>
+      <button type="button" id="regenerateSentence" hidden>重合成此句音频</button>
       <button type="button" id="editWhole">编辑整章</button>
     </div>
     <small id="fixMessage" role="status"></small>
     <footer><button type="button" id="resetFix">恢复原句</button><button type="button" id="cancelFix">取消</button><button type="submit" id="saveFix">保存本句</button></footer>
   </form>
 </dialog>
-<script src="sentence-splitter.js?v=2"></script>
+<script src="sentence-splitter.js?v=5"></script>
 <script src="pause-settings.js"></script>
+<script src="/static/local-books.js" defer></script>
 <script>
 (function () {
   'use strict';
@@ -1352,7 +1355,10 @@
     retries: 0,
     mode: 'idle',          // idle | file | live
     liveKind: 'none',      // live 模式：ai=朗读服务逐段合成，browser=浏览器语音
-    liveAudio: new Map(),  // "章:句" -> { promise, url, controller }：逐句合成缓存/预取
+    liveAudio: new Map(),  // legacy 单句接口缓存（兼容旧服务）
+    livePrefetch: null,  // 当前书/章/修订/音色/速度绑定的32句服务端预取会话
+    prefetchSentence: false,
+    sentencePauseTimer: 0,
     liveChunks: new Map(), // "章:段号" -> { promise, url, controller }：逐段合成缓存
     livePlan: null,        // 当前章的逐段合成计划：{ chapter, voiceId, chunks, synthDone }
     liveGenToken: 0,       // 逐段合成链代号；停止 / 重播 / 换章时自增以取消旧链
@@ -1610,6 +1616,10 @@
     return raw.length > 0 && INDENT_RE.test(raw);
   }
 
+  function proseHeadingLine(raw) {
+    const title=raw.trim().replace(/\s+/g,' ');
+    return !VOLUME_RE.test(title) && !CHAPTER_RE.test(title) && /[。！？!?；;][”’"'）)】\]」』》]*$/u.test(title);
+  }
   function parseBook(text) {
     const lines = text.split(/\r\n|\r|\n/);
     const blocks = [];
@@ -1669,7 +1679,7 @@
           cur.lines.push(raw);
           continue;
         }
-        if (t.length > MAX_HEADING_CHARS) {
+        if (t.length > MAX_HEADING_CHARS || proseHeadingLine(raw)) {
           /* 顶格但明显是正文长句（排版漏了缩进）：归入当前章正文 */
           if (!cur) {
             cur = { type: 'chap', title: '', lines: [] };
@@ -1686,7 +1696,7 @@
           if (
             !next.trim() ||
             isIndentedLine(next) ||
-            next.trim().length > MAX_HEADING_CHARS
+            next.trim().length > MAX_HEADING_CHARS || proseHeadingLine(next)
           ) break;
           end++;
         }
@@ -1765,14 +1775,14 @@
     return s.replace(/[\s“”‘’"'「」『』（）()【】《》〈〉\[\]{}]/g, '').length;
   }
 
-  function splitSentences(text) {
-    // 与后端 web/sentence-splitter.js 使用同一套 R1–R7 规则：
-    // 引号 / 括号内部不切，数字、文件名、英文缩写保护，连续边界标点整体处理。
-    if (typeof SentenceSplitter !== 'undefined' && SentenceSplitter) {
-      return SentenceSplitter.splitTextToStrings(text);
+  function chapterSentenceLines(ch) {
+    // Managed books receive exact per-paragraph sentences from the backend.
+    if (Array.isArray(ch.sentence_lines)) return ch.sentence_lines;
+    if (typeof SentenceSplitter === 'undefined' || SentenceSplitter.SPLITTER_VERSION !== 5) {
+      throw new Error('分句模块未加载或版本不一致，请刷新页面。');
     }
-    // 脚本未加载时的保守兜底：只按行切，绝不拆引号内部。
-    return String(text || '').split(/\r\n|\r|\n/).map(s => s.trim()).filter(Boolean);
+    // Local/offline files have no backend; use the tested shared JS mirror.
+    return SentenceSplitter.chapterSentenceLines(ch.text);
   }
 
   function tailChar(text) {
@@ -1783,18 +1793,7 @@
 
   /* 一整章的句子（与 renderChapter 的切分完全一致） */
   function chapterSentences(ch) {
-    const lines = (ch.text || '').split(/\r\n|\r|\n/);
-    const sentences = [];
-    for (let i = 0; i < lines.length; i++) {
-      const t = lines[i].trim();
-      if (!t) continue;
-      const sents = splitSentences(t);
-      for (let k = 0; k < sents.length; k++) {
-        const s = sents[k].trim();
-        if (s) sentences.push(s);
-      }
-    }
-    return sentences;
+    return chapterSentenceLines(ch).flat();
   }
 
   /* =========================================================
@@ -1865,16 +1864,13 @@
       setVolCollapsed(ch.vol, false);
     }
 
-    const lines = ch.text.split(/\r\n|\r|\n/);
+    const sentenceLines = chapterSentenceLines(ch);
     const sentences = [];
     let html = ch.title ? '<h2>' + esc(ch.title) + '</h2>' : '';
     let paraIndex = 0;
     const pbuf = [];
 
-    for (let i = 0; i < lines.length; i++) {
-      const t = lines[i].trim();
-      if (!t) continue;
-      const sents = splitSentences(t);
+    for (const sents of sentenceLines) {
       let inner = '';
       for (let k = 0; k < sents.length; k++) {
         inner += '<span class="sent" data-s="' + sentences.length + '">' + esc(sents[k]) + '</span>';
@@ -2106,6 +2102,7 @@
   }, { passive: true });
 
   window.addEventListener('beforeunload', saveProgress);
+  window.addEventListener('pagehide', cancelLivePrefetch);
 
   /* =========================================================
      6. HTTP 层
@@ -2499,7 +2496,7 @@
     if (profile && profile.id) params.set('profile', profile.id);
     params.set('chapter', String(state.current || 0));
     params.set('overwrite', '0');
-    params.set('probe', '1');
+    params.set('probe', '0'); // Estimate is read-only; explicit voice evaluation calibrates.
     return '/api/v1/reader/books/' + encodeURIComponent(state.bookId) +
       '/estimate?' + params.toString();
   }
@@ -3006,7 +3003,12 @@
     }
     let libShelf = await loadLibraryShelf();
     if (!libShelf.length && LIB) libShelf = libraryShelfItems();
-    svc.shelf = libShelf.concat(ttsShelf);
+    const canonical=libShelf.some(b=>b.work_id);
+    // A canonical shelf already contains the local synthesis registrations.
+    // Do not list a second card for the same local current/historical content.
+    const knownContent=new Set(libShelf.map(b=>b.tts_book_id).filter(Boolean));
+    const localBase=svc.base && new URL(svc.base,location.href).origin===location.origin;
+    svc.shelf = libShelf.concat(ttsShelf.filter(b=>!knownContent.has(b.book_id||b.id) && !(canonical&&localBase)));
     renderShelf();
   }
 
@@ -3016,6 +3018,7 @@
       id: 'lib:' + b.id,
       source: 'library',
       lib_id: b.id,
+      work_id:b.work_id||b.canonical_ref||'',tts_book_id:b.tts_book_id||b.book_id||'',
       name: b.name,
       size: b.book_size,
       modified: b.book_modified,
@@ -3044,10 +3047,12 @@
       if (!res.ok) return [];
       const data = await res.json();
       if (!Array.isArray(data.books)) return [];
+      LIB.books=data.books;
       return data.books.map(b => ({
         id: 'lib:' + b.id,
         source: 'library',
         lib_id: b.id,
+        work_id:b.work_id||b.canonical_ref||'',tts_book_id:b.tts_book_id||b.book_id||'',
         name: b.name,
         size: b.book_size,
         modified: b.book_modified,
@@ -3062,7 +3067,8 @@
   }
 
   function mergeLibraryShelf(list) {
-    const rest = svc.shelf.filter(x => x && x.source !== 'library');
+    const ids=new Set(list.map(b=>b.tts_book_id).filter(Boolean));
+    const rest = svc.shelf.filter(x => x && x.source !== 'library' && !ids.has(x.book_id||x.id));
     svc.shelf = list.concat(rest);
     renderShelf();
   }
@@ -3139,7 +3145,9 @@
     toast('已恢复本机书架里隐藏的书');
   }
 
+  let shelfOpenSequence=0;
   async function openShelfNovel(id) {
+    const openSequence=++shelfOpenSequence;
     if (String(id).indexOf('lib:') === 0) {
       const libId = String(id).slice(4);
       try {
@@ -3154,9 +3162,13 @@
           throw new Error(msg);
         }
         const edition = await res.json();
+        if(openSequence!==shelfOpenSequence)return;
+        if(book.revision && edition.revision && book.revision!==edition.revision)
+          throw new Error('书籍正文已更新，请重新打开。');
         const fileName = (book.name || book.file_name || '未命名') + '.txt';
         openBook('', fileName, {
-          edition, libraryId: libId,
+          edition, libraryId:book.id||libId, canonicalWorkId:book.work_id||book.canonical_ref||'', legacyIds:book.legacy_ids||[], incomplete:book.complete===false||book.ready===false,
+          ttsBookId:edition.tts_book_id||edition.book_id||book.tts_book_id||book.book_id||'',bookMd5:edition.book_md5||book.book_md5||book.identity?.book_md5||'',
           libraryAudioDir: book.audio_dir_abs || book.audio_dir || '',
           libraryProgress: book.progress || null
         });
@@ -3491,6 +3503,7 @@
   }
 
   async function startGen(indices) {
+    if(state.canonicalIncomplete){toast('抓取尚未完成，本书暂不能生成正式语料。');return;}
     if (!svc.online) { toast('服务未连接，先启动服务或改设置里的服务地址'); return; }
     if (!state.bookId) { toast('还没有加载书籍'); return; }
     try {
@@ -3770,15 +3783,7 @@
 
   function chapterSentenceTexts(idx) {
     const chapter = state.chapters[idx];
-    if (!chapter) return [];
-    const out = [];
-    const lines = String(chapter.text || '').split(/\r\n|\r|\n/);
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t) continue;
-      for (const s of splitSentences(t)) out.push(s);
-    }
-    return out;
+    return chapter ? chapterSentences(chapter) : [];
   }
 
   function sentenceTextAt(chapter, idx) {
@@ -3789,6 +3794,7 @@
   }
 
   function clearLiveAudio() {
+    cancelLivePrefetch();
     for (const entry of tts.liveAudio.values()) {
       try { if (entry && entry.controller) entry.controller.abort(); } catch (e) {}
       try { if (entry && entry.url) URL.revokeObjectURL(entry.url); } catch (e) {}
@@ -3835,7 +3841,7 @@
     return !!(svc.online && selectedLiveVoiceId());
   }
 
-  function ensureLiveAudio(chapter, idx, text) {
+  function ensureLiveAudioLegacy(chapter, idx, text) {
     const key = liveKey(chapter, idx);
     const existing = tts.liveAudio.get(key);
     if (existing) return existing.promise;
@@ -3880,6 +3886,240 @@
     return entry.promise;
   }
 
+  /* LIVE_PREFETCH_BEGIN: pure coordination boundaries are tested with mocked fetch. */
+  const LIVE_WINDOW_SIZE = 32;
+  const LIVE_WINDOW_LOW_WATER = 16;
+  const LIVE_STATUS_POLL_MS = 1200;
+  const LIVE_STATUS_WAITING_MS = 3000;
+  function prefetchSessionId() {
+    if (!globalThis.crypto?.getRandomValues) throw Object.assign(new Error('浏览器不支持安全会话标识'),{unavailable:true});
+    const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);
+    // UUID v4 also works on ordinary HTTP LAN origins where randomUUID is absent.
+    bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+    const h=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+    return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);
+  }
+  function prefetchContextKey(voiceId) {
+    return JSON.stringify([svc.base.replace(/\/+$/,''),state.libraryId||state.bookId||state.fileKey||'',
+      state.current,state.revision||'',String(voiceId),Number(svc.speed)]);
+  }
+  function currentPrefetchContext(ctx) {
+    return !ctx.cancelled && tts.livePrefetch===ctx && prefetchContextKey(ctx.voiceId)===ctx.key;
+  }
+  function prefetchAbortError() {const e=new Error('预取会话已取消');e.name='AbortError';return e;}
+  function prefetchPath(ctx,win,suffix='') {
+    return ctx.base+'/api/v1/tts/prefetch/'+encodeURIComponent(win.id)+suffix;
+  }
+  function cancelPrefetchWindow(ctx,win) {
+    if (win.cancelSent || !win.id)return;
+    win.cancelSent=true;
+    fetch(prefetchPath(ctx,win)+'?session_id='+encodeURIComponent(ctx.sessionId),{
+      method:'DELETE',cache:'no-store',keepalive:true
+    }).catch(()=>{});
+  }
+  function cancelLivePrefetch() {
+    clearTimeout(tts.sentencePauseTimer);tts.sentencePauseTimer=0;
+    tts.prefetchSentence=false;
+    const ctx=tts.livePrefetch;tts.livePrefetch=null;
+    if (!ctx)return;
+    ctx.cancelled=true;ctx.controller.abort();
+    for (const win of ctx.windows)cancelPrefetchWindow(ctx,win);
+    for(const entry of ctx.entries.values())if(entry.url)URL.revokeObjectURL(entry.url);
+    ctx.entries.clear();
+  }
+  function getLivePrefetchContext(voiceId) {
+    const key=prefetchContextKey(voiceId);
+    let ctx=tts.livePrefetch;
+    if(ctx && ctx.key===key && !ctx.cancelled)return ctx;
+    cancelLivePrefetch();
+    ctx={key,base:svc.base.replace(/\/+$/,''),sessionId:prefetchSessionId(),voiceId,
+      bookId:state.libraryId||state.bookId||'',chapter:state.current,revision:state.revision||'',
+      speed:Number(svc.speed)||1,texts:state.sentences.map(s=>String(s.text||'').trim()),
+      controller:new AbortController(),windows:[],entries:new Map(),cancelled:false,firstWaitMs:null};
+    tts.livePrefetch=ctx;return ctx;
+  }
+  function updateWindowStatus(win,data) {
+    if(data.window_id && String(data.window_id)!==String(win.id))throw new Error('预取窗口标识不一致');
+    const returned=new Map((Array.isArray(data.items)?data.items:[]).map(item=>[String(item.id),item]));
+    for (const idx of win.indices) {
+      const item=returned.get(String(idx));
+      if(item)win.items.set(idx,item);
+    }
+    win.status=data.status||win.status;
+    // Once completed, a rolling same-session POST may cancel the old handle,
+    // while its already ready WAVs remain readable until consumed.
+    win.complete=win.complete||data.complete===true||(data.complete==null && win.status==='done');
+    win.sampledAt=Date.now();
+  }
+  async function parsePrefetchResponse(response) {
+    const data=await response.json().catch(()=>({}));
+    if (!response.ok) {
+      const msg=data.detail||data.error||response.statusText||'预取接口失败';
+      const error=new Error(typeof msg==='string'?msg:JSON.stringify(msg));
+      error.unavailable=[404,405,501].includes(response.status)||response.status>=500;
+      error.status=response.status;throw error;
+    }
+    return data;
+  }
+  function openPrefetchWindow(ctx,start) {
+    if(!currentPrefetchContext(ctx))throw prefetchAbortError();
+    const existing=ctx.windows.find(w=>start>=w.start && start<w.end);
+    if(existing)return existing;
+    const end=Math.min(ctx.texts.length,start+LIVE_WINDOW_SIZE);
+    const indices=[];
+    for(let i=start;i<end;i++)if(ctx.texts[i])indices.push(i);
+    if(!indices.length)return null;
+    const win={id:'',start,end,indices,items:new Map(),status:'active',openPromise:null,pollPromise:null,
+      sampledAt:0,cancelSent:false,error:null,complete:false};
+    ctx.windows.push(win);
+    // Do not abort the POST before receiving its window ID: a superseded POST
+    // may have reached the server. Once it returns, cancel precisely that window.
+    win.openPromise=(async()=>{
+      try {
+        const res=await fetch(ctx.base+'/api/v1/tts/prefetch',{
+          method:'POST',headers:{'content-type':'application/json'},cache:'no-store',
+          body:JSON.stringify({session_id:ctx.sessionId,items:indices.map(i=>({id:String(i),text:ctx.texts[i]})),
+            voice_id:ctx.voiceId,speed:ctx.speed,cache:true,auto_markup:true,
+            book_id:ctx.bookId,chapter:ctx.chapter,revision:ctx.revision,
+            context_before:start>0?ctx.texts[start-1]:'',
+            context_after:end<ctx.texts.length?ctx.texts[end]:''})
+        });
+        const data=await parsePrefetchResponse(res);
+        if(!data.window_id)throw Object.assign(new Error('服务未返回预取窗口'),{unavailable:true});
+        win.id=String(data.window_id);
+        if(!currentPrefetchContext(ctx)){cancelPrefetchWindow(ctx,win);throw prefetchAbortError();}
+        updateWindowStatus(win,data);return win;
+      } catch(e) {win.error=e;throw e;}
+    })();
+    win.openPromise.catch(()=>{});
+    return win;
+  }
+  function pollPrefetchWindow(ctx,win) {
+    if(win.pollPromise)return win.pollPromise;
+    win.pollPromise=(async()=>{
+      await win.openPromise;
+      if(!currentPrefetchContext(ctx))throw prefetchAbortError();
+      const res=await fetch(prefetchPath(ctx,win)+'?session_id='+encodeURIComponent(ctx.sessionId),
+        {cache:'no-store',signal:ctx.controller.signal});
+      const data=await parsePrefetchResponse(res);
+      if(!currentPrefetchContext(ctx))throw prefetchAbortError();
+      updateWindowStatus(win,data);
+    })().finally(()=>{win.pollPromise=null;});
+    return win.pollPromise;
+  }
+  function prefetchSleep(ctx,ms) {
+    return new Promise((resolve,reject)=>{
+      if(ctx.controller.signal.aborted){reject(prefetchAbortError());return;}
+      const done=()=>{ctx.controller.signal.removeEventListener('abort',abort);resolve();};
+      const id=setTimeout(done,ms);
+      const abort=()=>{clearTimeout(id);reject(prefetchAbortError());};
+      ctx.controller.signal.addEventListener('abort',abort,{once:true});
+    });
+  }
+  function maybeRollPrefetch(ctx,win,idx) {
+    if(!currentPrefetchContext(ctx) || win.end>=ctx.texts.length || idx-win.start<LIVE_WINDOW_LOW_WATER)return;
+    // Same-session POST cancels the previous window's unstarted tasks. Only
+    // roll after all remaining items are terminal; prior ready WAVs remain
+    // fetchable, so the next 32 can be generated while we play this half.
+    const remaining=win.indices.filter(i=>i>=idx);
+    if(!remaining.every(i=>['ready','failed','cancelled'].includes(win.items.get(i)?.status))){
+      // A stale status might still show queued despite the server buffer being
+      // ready. Probe at most once per normal poll interval and only after half.
+      if(!win.rollProbe && Date.now()-win.sampledAt>=LIVE_STATUS_POLL_MS){
+        win.rollProbe=pollPrefetchWindow(ctx,win).then(()=>maybeRollPrefetch(ctx,win,idx))
+          .catch(()=>{}).finally(()=>{win.rollProbe=null;});
+      }
+      return;
+    }
+    if(!ctx.windows.some(w=>w.start===win.end))openPrefetchWindow(ctx,win.end);
+  }
+  function prefetchModeLine(ctx,win,idx,item) {
+    const ready=win.indices.filter(i=>win.items.get(i)?.status==='ready').length;
+    const failed=win.indices.filter(i=>win.items.get(i)?.status==='failed').length;
+    const total=win.indices.length;
+    const cached=item?.available_immediately===true||item?.cached===true?' · 已有语料':item?.shared===true?' · 同任务复用':'';
+    const elapsed=ctx.firstWaitMs==null?'':' · 首次播放等待 '+(ctx.firstWaitMs/1000).toFixed(2)+' 秒';
+    setModeLine('AI 批量预合成 · 第 '+(idx+1)+'/'+ctx.texts.length+' 句 · 已合成 '+ready+'/'+total+' 句'+
+      (failed?' · 失败 '+failed+' 句':'')+cached+elapsed+
+      (win.status==='waiting'?' · 等待服务端调度':''));
+  }
+  function canPlayPrefetchItem(win,item) {
+    // A cold item that just became ready waits for the entire batch. Only
+    // explicitly previously available audio may start before that barrier.
+    return item?.status==='ready' && (win.complete || item.available_immediately===true || item.cached===true);
+  }
+  async function getPrefetchedAudio(chapter,idx,voiceId,requestAt) {
+    if(chapter!==state.current)throw prefetchAbortError();
+    const ctx=getLivePrefetchContext(voiceId), existing=ctx.entries.get(idx);
+    if(existing)return existing.promise||existing;
+    const startAt=Number.isFinite(requestAt)?requestAt:performance.now();
+    const task=(async()=>{
+      for (const old of ctx.windows.slice())if(old.end<=idx){
+        cancelPrefetchWindow(ctx,old);ctx.windows.splice(ctx.windows.indexOf(old),1);
+      }
+      const win=openPrefetchWindow(ctx,idx);
+      if(!win)return null;
+      await win.openPromise;
+      let item=win.items.get(idx);
+      while(!canPlayPrefetchItem(win,item)){
+        if(item && ['failed','cancelled'].includes(item.status))throw new Error(item.error||'该句预合成未成功');
+        if(win.status==='cancelled')throw prefetchAbortError();
+        if(!currentPrefetchContext(ctx))throw prefetchAbortError();
+        prefetchModeLine(ctx,win,idx,item);
+        if(performance.now()-startAt>LIVE_TTS_TIMEOUT_MAX_MS)
+          throw Object.assign(new Error('等待预取音频超时'),{unavailable:true});
+        const interval=win.status==='waiting'?LIVE_STATUS_WAITING_MS:LIVE_STATUS_POLL_MS;
+        const wait=Math.max(0,interval-(Date.now()-win.sampledAt));
+        if(wait)await prefetchSleep(ctx,wait);
+        await pollPrefetchWindow(ctx,win);
+        item=win.items.get(idx);
+      }
+      if(item.status!=='ready')throw new Error(item.error||'该句预取未成功');
+      if(!currentPrefetchContext(ctx))throw prefetchAbortError();
+      const audioUrl=prefetchPath(ctx,win,'/audio')+'?session_id='+encodeURIComponent(ctx.sessionId)+
+        '&item_id='+encodeURIComponent(String(idx));
+      let res;
+      // CPU decoder capacity can temporarily return 429; wait on the same
+      // durable item, never submit another synthesis request to bypass it.
+      for(let retry=0;retry<5;retry++){
+        if(!currentPrefetchContext(ctx))throw prefetchAbortError();
+        res=await fetch(audioUrl,{cache:'no-store',signal:ctx.controller.signal});
+        if(res.ok || ![409,429].includes(res.status))break;
+        const wait=Number(res.headers?.get('Retry-After')||1)*1000;
+        await prefetchSleep(ctx,Math.max(800,Math.min(5000,wait||1000)));
+      }
+      if(!res.ok)throw Object.assign(new Error('预取音频读取失败：'+res.status),
+        {unavailable:[404,405,501].includes(res.status)||res.status>=500});
+      const blob=await res.blob();
+      if(!blob?.size)throw new Error('预取音频为空');
+      if(!currentPrefetchContext(ctx))throw prefetchAbortError();
+      const entry={promise:null,url:URL.createObjectURL(blob),ctx,win,item,startedAt:startAt};
+      if(!currentPrefetchContext(ctx)){URL.revokeObjectURL(entry.url);throw prefetchAbortError();}
+      ctx.entries.set(idx,entry);
+      maybeRollPrefetch(ctx,win,idx);
+      return entry;
+    })();
+    ctx.entries.set(idx,{promise:task,url:''});
+    try {return await task;}
+    catch(e){if(ctx.entries.get(idx)?.promise===task)ctx.entries.delete(idx);throw e;}
+  }
+  async function ensureLiveAudio(chapter,idx,text) {
+    const voiceId=selectedLiveVoiceId();
+    if(!voiceId)throw new Error('没有可用的 AI 音色');
+    if(chapter!==state.current)return ensureLiveAudioLegacy(chapter,idx,text);
+    const ctx=tts.livePrefetch;
+    const existing=ctx && currentPrefetchContext(ctx) && ctx.entries.get(idx);
+    if(existing)return existing.promise||existing;
+    return getPrefetchedAudio(chapter,idx,voiceId);
+  }
+  function releasePrefetchSentence(idx) {
+    const ctx=tts.livePrefetch;
+    const entry=ctx?.entries.get(idx);
+    if(entry?.url)URL.revokeObjectURL(entry.url);
+    ctx?.entries.delete(idx);
+  }
+  /* LIVE_PREFETCH_END */
+
   function prewarmNextChapterLive(chapter, count) {
     if (!canLiveAi()) return;
     const total = chapterSentenceTexts(chapter).length;
@@ -3889,7 +4129,7 @@
     for (let i = 0; i < max; i++) {
       const text = sentenceTextAt(chapter, i);
       if (!text) continue;
-      chain = chain.then(() => ensureLiveAudio(chapter, i, text).catch(() => {}));
+      chain = chain.then(() => ensureLiveAudioLegacy(chapter, i, text).catch(() => {}));
     }
   }
 
@@ -3946,18 +4186,12 @@
   function chapterParagraphs(chapterIdx) {
     const chapter = state.chapters[chapterIdx];
     if (!chapter) return [];
-    const out = [];
     let sentOffset = 0;
-    const lines = String(chapter.text || '').split(/\r\n|\r|\n/);
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t) continue;
-      const sents = splitSentences(t).filter(s => String(s || '').trim());
-      if (!sents.length) continue;
-      out.push({ first: sentOffset, sentences: sents.map(s => String(s).trim()) });
-      sentOffset += sents.length;
-    }
-    return out;
+    return chapterSentenceLines(chapter).map(sentences => {
+      const paragraph = { first: sentOffset, sentences };
+      sentOffset += sentences.length;
+      return paragraph;
+    });
   }
 
   /* 从第 fromIdx 句开始，把正文切成段落块；同一块不跨段落，单块字符数 <= maxChars */
@@ -4238,7 +4472,7 @@
     playLiveParagraphChunk(plan, index, my);
   }
 
-  function startLiveAiParagraph(chapter, idx, my, voiceId) {
+  function startLegacyLiveAiParagraph(chapter, idx, my, voiceId) {
     resetLiveParagraphState();
     const chunks = buildLiveParagraphChunks(chapter, idx, liveTextLimit());
     if (!chunks.length) {
@@ -4270,6 +4504,15 @@
     startPolling();
     startLiveParagraphSynthesis(plan, voiceId);
     playLiveParagraphChunk(plan, 0, my).catch(() => {});
+  }
+
+  function startLiveAiParagraph(chapter,idx,my,voiceId) {
+    if(my!==tts.session || !tts.playing || tts.paused)return;
+    resetLiveParagraphState();
+    tts.mode='live';tts.liveKind='ai';tts.chapter=chapter;tts.chunk=-1;tts.part=-1;
+    tts.indexed=false;tts.prefetchSentence=true;tts.idx=idx;tts.awaiting=false;
+    startPolling();
+    playLiveAi(idx);
   }
 
   async function chapterFullyReady(chapter, entry) {
@@ -4682,6 +4925,7 @@
   }
 
   function haltAll() {
+    cancelLivePrefetch();
     clearInterval(tts.clipTimer);
     tts.indexed = false;
     tts.session++;
@@ -4854,16 +5098,20 @@
   }
 
   function finishIndexed() {
-    if (!tts.indexed || !tts.liveReady || !tts.playing || tts.paused) return;
+    if ((!tts.indexed && !tts.prefetchSentence) || !tts.liveReady || !tts.playing || tts.paused) return;
     clearInterval(tts.clipTimer);
+    clearTimeout(tts.sentencePauseTimer);
     player.pause();
     tts.liveReady = false;
-    const my = tts.session, next = tts.idx + 1;
-    const delay = pauseFor(state.sentences[tts.idx].text) + paraGap(tts.idx, next);
-    setTimeout(() => {
+    const my = tts.session, next = tts.idx + 1, indexed=tts.indexed;
+    const delay = pauseFor(state.sentences[tts.idx]?.text||'') + paraGap(tts.idx, next);
+    releasePrefetchSentence(tts.idx);
+    tts.sentencePauseTimer=setTimeout(() => {
+      tts.sentencePauseTimer=0;
       if (my !== tts.session || tts.paused || !tts.playing) return;
       if (next >= state.sentences.length) onChapterEnd();
-      else playIndexed(next);
+      else if(indexed)playIndexed(next);
+      else playLiveAi(next);
     }, delay);
   }
 
@@ -4885,14 +5133,44 @@
     const voice = shelfVoice();
     try {
       if (!voice) throw new Error('尚未选择音色');
-      const response = await fetch(libraryApi('/books/' + encodeURIComponent(state.libraryId) + '/sentence-audio'), {
+      const chapter=state.current, revision=state.revision, libId=state.libraryId, requestAt=performance.now();
+      const localOnly=tts.readMode==='local';
+      const shelfRequest=offline=>fetch(libraryApi('/books/' + encodeURIComponent(libId) + '/sentence-audio'), {
         method:'POST', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({chapter:state.current,position:idx,revision:state.revision,voice,speed:svc.speed,
-          service:svc.base.replace(/\/+$/, ''),offline:tts.readMode === 'local'})
+        body:JSON.stringify({chapter,position:idx,revision,voice,speed:svc.speed,
+          service:svc.base.replace(/\/+$/, ''),offline})
       });
-      const data = await response.json();
+      // Authoritative shelf lookup preserves formal audio and occurrence repair
+      // priority. A 503 in offline mode means there is no direct local audio.
+      let response=await shelfRequest(true), data=await response.json();
+      if(my!==tts.session || !tts.playing || tts.paused || state.current!==chapter ||
+          state.revision!==revision || state.libraryId!==libId)return;
+      if(response.status===503 && !localOnly && svc.online){
+        try {
+          const entry=await getPrefetchedAudio(chapter,idx,voice,requestAt);
+          if(my!==tts.session || !tts.playing || tts.paused || !entry || !currentPrefetchContext(entry.ctx))return;
+          player.src=entry.url;player.playbackRate=tts.rate;player.volume=tts.volume;
+          tts.liveReady=true;tts.prefetchSentence=true;clearInterval(tts.clipTimer);
+          await player.play();
+          if(my!==tts.session || !currentPrefetchContext(entry.ctx))return;
+          if(entry.ctx.firstWaitMs==null)entry.ctx.firstWaitMs=performance.now()-entry.startedAt;
+          prefetchModeLine(entry.ctx,entry.win,idx,entry.item);
+          maybeRollPrefetch(entry.ctx,entry.win,idx);return;
+        } catch(err) {
+          if(my!==tts.session || err.name==='AbortError')return;
+          if(!err.unavailable)throw err;
+          cancelLivePrefetch(); // old service compatibility: single-sentence shelf request
+          tts.indexed=true;response=await shelfRequest(false);data=await response.json();
+        }
+      }
+      if(response.status===503 && !localOnly && !svc.online){
+        // Browser connectivity may fail while the established shelf-to-service
+        // path still works; keep the old online route as compatibility fallback.
+        response=await shelfRequest(false);data=await response.json();
+      }
       if (!response.ok) throw new Error(data.error);
-      if (my !== tts.session || !tts.playing || tts.paused) return;
+      if (my !== tts.session || !tts.playing || tts.paused || state.current!==chapter ||
+          state.revision!==revision || state.libraryId!==libId) return;
       const start = (data.start_ms || 0) / 1000;
       const end = data.end_ms / 1000;
       const src = data.url || '/api/speech/' + data.key;
@@ -4918,6 +5196,7 @@
 
   async function startFilePlayback(idx, partIdx) {
     if (state.libraryId) return playShelfSentence(idx);
+    cancelLivePrefetch();
     const my = tts.session;
     const chapter = state.current;
     clearCorpusWaitPrompt();
@@ -4998,8 +5277,8 @@
     tts.idx = idx;
     tts.awaiting = false;
     /* 浏览器语音：直接回退；已选 AI 音色（包括本地语料缺本章）则走逐段实时合成 */
-    if (tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') {
-      startBrowserLive(idx);
+    if (state.canonicalIncomplete || tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') {
+      startBrowserLive(idx,{skipAutoGen:state.canonicalIncomplete});
       return;
     }
     if (state.libraryId) return playShelfSentence(idx);
@@ -5017,6 +5296,7 @@
     clearInterval(tts.clipTimer);
     tts.indexed = false;
     tts.liveKind = 'browser';
+    cancelLivePrefetch();
     tts.awaitingCorpus = false;
     clearCorpusWaitPrompt();
     resetLiveParagraphState();
@@ -5056,39 +5336,40 @@
     startBrowserLive(Math.max(0, tts.idx), {skipAutoGen:tts.indexed});
   }
 
-  function playLiveAi(idx) {
-    const my = tts.session;
-    const chapter = state.current;
-    if (!tts.playing || tts.paused) return;
-    if (tts.mode !== 'live' || tts.liveKind !== 'ai') return;
-    const arr = state.sentences || [];
-    if (idx >= arr.length) { onChapterEnd(); return; }
-    const text = String(arr[idx].text || '').trim();
-    if (!text) { tts.idx = idx + 1; updateTtsProgress(); playLiveAi(idx + 1); return; }
-    tts.idx = idx;
-    highlightSentence(idx);
-    updateTtsProgress();
-    tts.liveReady = false;
-    setModeLine('AI 音色实时逐句合成 · 第 ' + (idx + 1) + '/' + arr.length + ' 句');
-    // 当前句播放时后台预取后面两句，避免逐句朗读出现空档
-    if (idx + 1 < arr.length) ensureLiveAudio(chapter, idx + 1).catch(() => {});
-    if (idx + 2 < arr.length) ensureLiveAudio(chapter, idx + 2).catch(() => {});
-    ensureLiveAudio(chapter, idx, text)
-      .then(entry => {
-        if (!entry) return;
-        if (my !== tts.session || !tts.playing || tts.paused) return;
-        if (tts.mode !== 'live' || tts.liveKind !== 'ai') return;
-        player.src = entry.url;
-        player.playbackRate = tts.rate;
-        player.volume = tts.volume;
-        tts.liveReady = true;
-        player.play().catch(err => liveAudioFallback(err));
-      })
-      .catch(err => {
-        if (my !== tts.session) return;
-        logGen('实时逐句合成失败（' + (err && err.message ? err.message : '未知错误') + '），改用浏览器语音');
-        startBrowserLive(tts.idx);
-      });
+  async function playLiveAi(idx) {
+    const my=tts.session,chapter=state.current,voiceId=selectedLiveVoiceId();
+    if(!tts.playing || tts.paused || tts.mode!=='live' || tts.liveKind!=='ai')return;
+    const arr=state.sentences||[];
+    if(idx>=arr.length){onChapterEnd();return;}
+    if(!String(arr[idx].text||'').trim()){tts.idx=idx+1;updateTtsProgress();playLiveAi(idx+1);return;}
+    // A formal audio block that has become available still takes priority.
+    if(localChunkAt(idx,voiceId) || (remoteVoiceMatchesSelection() && chunkForSentence(pre.chapters.get(chapter),idx))){
+      await startFilePlayback(idx);return;
+    }
+    tts.idx=idx;tts.prefetchSentence=true;tts.indexed=false;tts.liveReady=false;
+    highlightSentence(idx);updateTtsProgress();
+    setModeLine('AI 音色批量预合成（最多32句） · 正在等待第 '+(idx+1)+' 句');
+    try {
+      const entry=await ensureLiveAudio(chapter,idx,arr[idx].text);
+      if(!entry || my!==tts.session || !tts.playing || tts.paused || !entry.ctx ||
+         !currentPrefetchContext(entry.ctx))return;
+      tts.prefetchSentence=true;player.src=entry.url;player.playbackRate=tts.rate;player.volume=tts.volume;
+      tts.liveReady=true;await player.play();
+      if(my!==tts.session || !currentPrefetchContext(entry.ctx))return;
+      if(entry.ctx.firstWaitMs==null)entry.ctx.firstWaitMs=performance.now()-entry.startedAt;
+      clearCorpusWaitPrompt();prefetchModeLine(entry.ctx,entry.win,idx,entry.item);
+      maybeRollPrefetch(entry.ctx,entry.win,idx);
+    }catch(err){
+      if(my!==tts.session || err.name==='AbortError')return;
+      if(err.unavailable && voiceId){
+        cancelLivePrefetch();
+        logGen('批量预合成接口不可用，兼容原实时逐段模式：'+err.message);
+        startLegacyLiveAiParagraph(chapter,idx,my,voiceId);
+      }else{
+        logGen('实时预取失败（'+err.message+'），本句改用浏览器语音');
+        startBrowserLive(tts.idx,{skipAutoGen:true});
+      }
+    }
   }
 
   function speakCurrent() {
@@ -5199,8 +5480,9 @@
     if (state.libraryId || tts.indexed) return;
     if (tts.readMode === 'local' || tts.readMode === 'browser') return;
     if (tts.mode !== 'live' || !tts.playing || tts.paused) return;
-    /* 逐段实时合成模式会一直按当前计划读到本章末，不能因为后台刚好有块就重头切换 */
-    if (tts.liveKind === 'ai' && tts.livePlan) return;
+    /* 不在正在播放/等待的实时句子中间切换正式块，避免重播当前句。
+       新32队列在下一句开始处再检查正式语料优先。 */
+    if (tts.liveKind === 'ai' && (tts.livePlan || tts.prefetchSentence || tts.livePrefetch)) return;
     if (Date.now() < tts.noSwitchUntil) return;
     const entry = pre.chapters.get(state.current);
     if (entry && svc.voiceId && entry.voice_id &&
@@ -5256,7 +5538,13 @@
   function onTimeUpdate() {
     if (!tts.playing || tts.paused) return;
     if (tts.mode === 'live' && tts.liveKind === 'ai') {
-      if (tts.liveReady) liveParagraphTimeUpdate();
+      if (tts.liveReady) {
+        if(tts.prefetchSentence && !tts.indexed && Number(player.duration)>0){
+          const frac=Math.min(1,Math.max(0,player.currentTime/player.duration));
+          const total=state.sentences.length||1;
+          ttsFill.style.width=((tts.idx+frac)/total*100).toFixed(2)+'%';
+        }else liveParagraphTimeUpdate();
+      }
       return;
     }
     if (tts.mode !== 'file') return;
@@ -5285,7 +5573,7 @@
   }
 
   function onFileEnded() {
-    if (tts.indexed) return finishIndexed();
+    if (tts.indexed || tts.prefetchSentence) return finishIndexed();
     if (tts.mode === 'live' && tts.liveKind === 'ai') {
       if (!tts.playing) return;
       const plan = tts.livePlan;
@@ -5400,10 +5688,12 @@
     openTtsBar();
     /* 点句即停：设置和本地语料还要异步载入，不能让旧音频在等待期间继续读到别处 */
     haltAll();
+    const requestSession=tts.session,requestChapter=state.current;
     /* 刚进入 / 继续阅读时书库本地语料还在载入：等它载完再决定用哪个音色，避免误走浏览器语音 */
     const audioTask = tts.libraryAudioTask;
     if (audioTask) { try { await audioTask; } catch (e) {} }
     await refreshPauseSettings();
+    if(requestSession!==tts.session || requestChapter!==state.current)return;
     haltAll();
     lastHoveredSentence = null;
 
@@ -7510,7 +7800,8 @@
   function openBook(text, fileName, opts) {
     const parsed = opts?.edition || parseBook(text);
     state.revision = parsed.revision || '';
-    $('#editMode').hidden = !state.revision;
+    state.canonicalIncomplete=opts?.incomplete===true || parsed.complete===false || parsed.ready===false;
+    $('#editMode').hidden = !state.revision || state.canonicalIncomplete;
     setCorrectionMode(false);
     if (!parsed.chapters.length) { alert('文件内容为空或无法解析。'); return; }
 
@@ -7541,8 +7832,12 @@
     state.bookName = String(fileName || '未命名.txt').replace(/\.txt$/i, '');
     state.fileKey = fileName + '::' + (opts?.libraryId || text.length);
     state.novelId = (opts && opts.novelId) || null;
-    state.bookId = bookIdFor(state.bookName, parsed.chapters);
+    const canonicalRef=opts?.canonicalWorkId||parsed.work_id||parsed.canonical_ref||'';
+    state.bookId=opts?.ttsBookId||parsed.tts_book_id||parsed.book_id||(canonicalRef?'':bookIdFor(state.bookName,parsed.chapters));
+    state.bookMd5=opts?.bookMd5||parsed.book_md5||'';
     state.libraryId = (opts && opts.libraryId) || null;
+    state.canonicalWorkId=opts?.canonicalWorkId||parsed.work_id||parsed.canonical_ref||'';
+    state.legacyLibraryIds=Array.isArray(opts?.legacyIds)?opts.legacyIds:[];
     state.libraryAudioDir = (opts && opts.libraryAudioDir) || '';
     state.libraryProgress = (opts && opts.libraryProgress) || null;
 
@@ -7553,6 +7848,7 @@
     tocClearEl.hidden = true;
 
     bookTitle.textContent = state.bookName;
+    updateBookIdentityLabel();
     document.title = state.bookName + ' · 阅读器';
     welcome.classList.add('gone');
     chapterNav.hidden = false;
@@ -7672,6 +7968,41 @@
     highlightSentence(idx);
   }
 
+  function updateBookIdentityLabel(){
+    const el=$('#bookIdentity');if(!el)return;
+    el.hidden=!state.bookId;el.textContent=state.bookId?'book_id: '+state.bookId:'';
+    el.title=state.bookId?'book_id: '+state.bookId+(state.bookMd5?' · book_md5: '+state.bookMd5:''):'';
+    bookTitle.title=el.title;
+  }
+  /* CANONICAL_READER_REFRESH_BEGIN */
+  let editionRefreshPending=false;
+  async function checkCanonicalEdition(event){
+    if(document.hidden || !state.libraryId || editionRefreshPending)return;
+    const scope=event?.detail?.work_id;
+    if(scope && state.canonicalWorkId && scope!==state.canonicalWorkId)return;
+    const libraryId=state.libraryId,rev=state.revision;
+    editionRefreshPending=true;
+    try{
+      const res=await fetch(libraryApi('/books/'+encodeURIComponent(libraryId)),{cache:'no-store'});
+      if(!res.ok)return;
+      const data=await res.json(),book=data.book||data;
+      if(state.libraryId!==libraryId || state.revision!==rev)return;
+      if(book.revision && rev && book.revision!==rev){
+        stopSpeaking();
+        if(fixDialog.open){
+          $('#fixMessage').textContent='其他页面已更新正文；请关闭编辑窗口并重新打开当前书籍。';
+          return;
+        }
+        await openShelfNovel('lib:'+libraryId);
+        toast('书籍正文已更新，已重新载入当前版本。');
+      }
+    }catch(e){}finally{editionRefreshPending=false;}
+  }
+  window.addEventListener('book-catalog-changed',event=>{
+    if(!document.hidden){loadLibraryShelf().then(mergeLibraryShelf);checkCanonicalEdition(event);}
+  });
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkCanonicalEdition();});
+  /* CANONICAL_READER_REFRESH_END */
   function bookmarkKey() {
     if (!state.chapters.length) return '';
     if (state.libraryId) return 'lib:' + state.libraryId;
@@ -7685,6 +8016,36 @@
   let bookmarkServerFresh = Object.create(null);   // key -> 是否已从服务端成功拉取
   let bookmarkHydrateSeq = 0;
   const bookmarkSyncTimers = Object.create(null);
+  const bookmarkRequests = Object.create(null);
+  const bookmarkStatus = Object.create(null);
+
+  function setBookmarkStatus(key, text) {
+    bookmarkStatus[key] = text;
+    if (bookmarkKey() === key) {
+      const el = $('#bmStatus');
+      el.textContent = text;
+      el.hidden = !text;
+    }
+  }
+
+  function queueBookmarkRequest(key, task) {
+    const previous = bookmarkRequests[key] || Promise.resolve();
+    const next = previous.catch(() => {}).then(task);
+    bookmarkRequests[key] = next;
+    next.finally(() => { if (bookmarkRequests[key] === next) delete bookmarkRequests[key]; }).catch(() => {});
+    return next;
+  }
+
+  async function fetchBookmark(url, opts) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch(url, {...opts, signal:controller.signal});
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const payload = await res.json();
+      return payload;
+    } finally { clearTimeout(timer); }
+  }
 
   function bookmarkIdFor(record) {
     const id = record && record.id != null ? String(record.id).trim() : '';
@@ -7788,6 +8149,7 @@
     if (state.libraryId) {
       out.push('lib:' + state.libraryId);
       out.push(state.libraryId);
+      for(const id of state.legacyLibraryIds||[]){if(id){out.push('lib:'+id);out.push(String(id));}}
     }
     if (state.fileKey) out.push(state.fileKey);
     if (state.bookName) out.push('book:' + state.bookName);
@@ -7888,7 +8250,7 @@
   async function postBookmarksToServer(key, list) {
     if (!LIB || !key) return;
     try {
-      const res = await fetch(libraryApi('/bookmarks'), {
+      const data = await fetchBookmark(libraryApi('/bookmarks'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -7897,9 +8259,8 @@
           bookmarks: list
         })
       });
-      if (!res.ok) return;
-      const data = await res.json();
-      const serverList = Array.isArray(data.bookmarks) ? data.bookmarks : [];
+      if (!Array.isArray(data.bookmarks)) throw new Error('invalid bookmarks');
+      const serverList = data.bookmarks;
       bookmarkServerFresh[key] = true;
       bookmarkServerCache[key] = mergeBookmarkLists(
         bookmarkServerCache[key] || [], serverList
@@ -7910,7 +8271,7 @@
       if (gone.length) merged = merged.filter(b => gone.indexOf(String(b.id)) < 0);
       writeLocalBookmarks(key, merged);
       renderBookmarkList();
-    } catch (e) {}
+    } catch (e) { setBookmarkStatus(key, '书签同步失败，已保留本机书签；重新打开书签面板可重试。'); }
   }
 
   function scheduleBookmarkSync(key, list) {
@@ -7918,19 +8279,21 @@
     if (bookmarkSyncTimers[key]) clearTimeout(bookmarkSyncTimers[key]);
     bookmarkSyncTimers[key] = setTimeout(() => {
       delete bookmarkSyncTimers[key];
-      postBookmarksToServer(key, list);
+      queueBookmarkRequest(key, () => {
+        const gone = bookmarkTombstones(key);
+        const latest = bookmarkKey() === key ? loadAllBookmarks() : mergeBookmarkLists(readBookmarkStorage(key), bookmarkServerCache[key] || []);
+        return postBookmarksToServer(key, latest.filter(b => !gone.includes(String(b.id))));
+      });
     }, 120);
   }
 
   async function deleteBookmarkOnServer(key, id) {
     if (!LIB || !key) return false;
     try {
-      const res = await fetch(
+      const data = await fetchBookmark(
         libraryApi('/bookmarks/' + encodeURIComponent(key) + '/' + encodeURIComponent(id)),
         { method: 'DELETE' }
       );
-      if (!res.ok) return false;
-      const data = await res.json();
       if (Array.isArray(data.bookmarks)) {
         bookmarkServerCache[key] = data.bookmarks;
         bookmarkServerFresh[key] = true;
@@ -7948,19 +8311,18 @@
       renderBookmarkList();
       return;
     }
+    setBookmarkStatus(key, '正在加载服务端书签…');
+    return queueBookmarkRequest(key, async () => {
+    if (seq !== bookmarkHydrateSeq || bookmarkKey() !== key) return;
     let serverList = [];
     let gotServer = false;
     try {
-      const res = await fetch(
+      const data = await fetchBookmark(
         libraryApi('/bookmarks?key=' + encodeURIComponent(key)),
         { cache: 'no-store' }
       );
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.bookmarks)) serverList = data.bookmarks;
-        else if (data.items && Array.isArray(data.items[key])) serverList = data.items[key];
-        gotServer = true;
-      }
+      if (Array.isArray(data.bookmarks)) { serverList = data.bookmarks; gotServer = true; }
+      else if (data.items && Array.isArray(data.items[key])) { serverList = data.items[key]; gotServer = true; }
     } catch (e) {}
     if (seq !== bookmarkHydrateSeq || bookmarkKey() !== key) return;
     if (gotServer) {
@@ -7972,11 +8334,12 @@
       );
     }
     const gone = bookmarkTombstones(key);
-    if (gone.length) {
-      await Promise.all(gone.map(id => deleteBookmarkOnServer(key, id)));
+    if (gotServer && gone.length) {
+      for (const id of gone) await deleteBookmarkOnServer(key, id);
       if (seq !== bookmarkHydrateSeq || bookmarkKey() !== key) return;
     }
     const stillGone = bookmarkTombstones(key);
+    setBookmarkStatus(key, gotServer && !stillGone.length ? '' : '书签同步失败，已显示本机缓存；重新打开书签面板可重试。');
     let merged = mergeBookmarkLists(readLocalBookmarks(key), bookmarkServerCache[key]);
     if (stillGone.length) {
       merged = merged.filter(b => stillGone.indexOf(String(b.id)) < 0);
@@ -7984,7 +8347,9 @@
     writeLocalBookmarks(key, merged);
     renderBookmarkList();
     /* 把只在浏览器里出现过的历史书签补写到服务端（服务端仍按 id 合并）。 */
-    if (merged.length) await postBookmarksToServer(key, merged);
+    const localOnly = merged.filter(b => !bookmarkServerCache[key].some(s => s.id === b.id && String(s.createdAt || '') >= String(b.createdAt || '')));
+    if (gotServer && localOnly.length) await postBookmarksToServer(key, localOnly);
+    });
   }
 
   function saveBookmarks(list) {
@@ -8102,6 +8467,11 @@
       String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
     );
     if (!list.length) {
+      const syncing = bookmarkStatus[bookmarkKey()];
+      if (syncing) {
+        listEl.textContent = syncing;
+        return;
+      }
       const hint = state.chapters.length
         ? '还没有书签。把鼠标移到正文句子上后按 B，或点“添加书签”；鼠标不在句子上时记录当前阅读句。'
         : '打开一本书后可以把句子保存为书签。';
@@ -8143,9 +8513,10 @@
   function openBookmarkPanel() {
     closeGenPanel();
     panel.classList.remove('open');
-    renderBookmarkList();
     $('#bookmarkPanel').classList.add('open');
+    renderBookmarkList();
     $('#btnBookmark').classList.add('on');
+    setBookmarkStatus(bookmarkKey(), bookmarkStatus[bookmarkKey()] || '');
     hydrateBookmarks();
   }
 
@@ -8188,7 +8559,7 @@
     renderBookmarkList();
     toast('已删除书签');
     if (LIB) {
-      deleteBookmarkOnServer(key, sid).then(ok => {
+      queueBookmarkRequest(key, () => deleteBookmarkOnServer(key, sid)).then(ok => {
         if (!ok || bookmarkKey() !== key) return;
         const gone = bookmarkTombstones(key);
         let merged = mergeBookmarkLists(
@@ -8490,7 +8861,7 @@
     tts.rate = parseFloat(e.target.value) || 1;
     try { localStorage.setItem('novel.ttsRate', String(tts.rate)); } catch (err) {}
     if (tts.playing && !tts.paused) {
-      if (tts.mode === 'file') {
+      if (tts.mode === 'file' || (tts.mode === 'live' && tts.liveKind === 'ai')) {
         try { player.playbackRate = tts.rate; } catch (err) {}
       } else {
         const my = ++tts.session;
@@ -8711,6 +9082,7 @@
     const field = $('#fixText');
     fixDialog.classList.remove('wide');
     $('#sentenceActions').hidden = !!label;
+    $('#regenerateSentence').hidden = true;
     field.required = true;
     field.rows = label ? 1 : 4;
     if (label) field.maxLength = 60;
@@ -8748,6 +9120,7 @@
     stopSpeaking();
     const old = state.sentences[idx].text;
     editTarget = { chapter:state.current, position:idx, old, revision:state.revision };
+    $('#regenerateSentence').hidden = !state.libraryId;
     $('#fixTitle').textContent = state.chapters[state.current].title + ' · 第 ' + (idx+1) + ' 句';
     $('#fixBefore').textContent = state.sentences[idx-1]?.text || '';
     $('#fixAfter').textContent = state.sentences[idx+1]?.text || '';
@@ -8798,6 +9171,28 @@
     $('#fixText').required = false;
     $('#fixForm').requestSubmit();
   };
+  $('#regenerateSentence').onclick = async () => {
+    const target = editTarget;
+    const voice = shelfVoice();
+    if (!state.libraryId || !Number.isInteger(target?.position) || !voice) { toast('请先选择阅读库书籍与音色'); return; }
+    if ($('#fixText').value !== target.old) { toast('请先保存正文，再重合成音频'); return; }
+    const button = $('#regenerateSentence');
+    button.disabled = true;
+    $('#fixMessage').textContent = '正在重合成并质检，原音频仍保留…';
+    try {
+      const response = await fetch(libraryApi('/books/' + encodeURIComponent(state.libraryId) + '/sentence-audio'), {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({chapter:target.chapter, position:target.position, revision:target.revision,
+          voice, speed:svc.speed, service:svc.base.replace(/\/+$/, ''), regenerate:true})
+      });
+      const result = await response.json();
+      if (!response.ok || !result.replaced) throw new Error(result.error || '重合成失败');
+      if (editTarget === target) $('#fixMessage').textContent = '该句音频已经替换，其他相同句不受影响。';
+      toast('单句音频替换成功');
+    } catch (err) {
+      if (editTarget === target) $('#fixMessage').textContent = err.message + '，旧音频仍保留。';
+    } finally { button.disabled = false; }
+  };
   $('#cancelFix').onclick = () => fixDialog.close();
   $('#resetFix').onclick = () => {
     $('#fixText').value = ['before','after'].includes(editTarget.action) ? '' : editTarget.old;
@@ -8825,8 +9220,18 @@
       const saved = await response.json();
       if (!response.ok) throw new Error(saved.error || '无法保存');
       const {chapter,position} = editTarget;
+      const previousBookId=state.bookId, nextBookId=saved.tts_book_id||saved.book_id||'';
+      state.bookMd5=saved.book_md5||state.bookMd5;
+      stopSpeaking(); // invalidates live-prefetch sessions and queued playback
+      if(state.canonicalWorkId&&!nextBookId){await openShelfNovel('lib:'+state.libraryId);fixDialog.close();return;}
+      window.notifyBookCatalogChanged?.({work_id:saved.work_id||state.canonicalWorkId,book_md5:saved.book_md5});
       if (editTarget.kind) {
         state.revision = saved.revision;
+        if(nextBookId && nextBookId!==previousBookId){
+          state.bookId=nextBookId;svc.registered=false;svc.registerTask=null;svc.status=null;svc.chapterMap.clear();
+          pre.chapters.clear();pre.manifests.clear();resetLocalMirror();gen.job=null;
+        }
+        updateBookIdentityLabel();
         const ch = state.chapters[chapter];
         ch.title = saved.title;
         if (saved.volume != null) state.volumes[ch.vol].title = saved.volume;
@@ -8839,12 +9244,17 @@
         return;
       }
       state.chapters[chapter].text = saved.body;
+      state.chapters[chapter].sentence_lines = saved.sentence_lines;
       state.revision = saved.revision;
-      state.bookId = bookIdFor(state.bookName, state.chapters);
+      state.bookId = nextBookId || (state.canonicalWorkId?'':bookIdFor(state.bookName,state.chapters));
+      updateBookIdentityLabel();
       svc.registered = false;
+      svc.registerTask=null;
       svc.status = null;
       svc.chapterMap.clear();
-      pre.chapters.delete(chapter);
+      // Block manifests and remote chapter status belong to a content revision,
+      // not the stable shelf ID. Re-check them rather than treating old data as current.
+      pre.chapters.clear();
       pre.manifests.clear();
       pre.local?.chapters.delete(chapter);
       for (const corpus of pre.voices.values()) corpus.chapters?.delete(chapter);

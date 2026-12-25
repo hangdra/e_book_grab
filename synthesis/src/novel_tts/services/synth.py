@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from ..engines import lifecycle as _gpu_lifecycle
+
 import hashlib
 import json
 import logging
@@ -19,7 +21,8 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -29,7 +32,7 @@ import numpy as np
 
 from ..assets.model import VoiceAsset
 from ..config import settings
-from ..engines import TTSEngine, get_engine, performance
+from ..engines import TTSEngine, get_engine, performance, refill_windows
 from ..frontend import clean, markup, normalize, segment
 from ..frontend.speech import (
     SpeechPart, SpeechUnit, _has_speakable, _unit_from_parts,
@@ -39,7 +42,8 @@ from ..platform import audio, paths
 from . import markup_config
 from . import pauses as pause_service
 from . import partials
-from . import quality, tts_cache
+from .checkpoint_adapter import manage_pending_encoder
+from . import quality, quality_pipeline, tts_cache
 from .sampling import SamplingParams
 
 logger = logging.getLogger(__name__)
@@ -75,6 +79,150 @@ def _duration_score(text: str) -> float:
 def _batch_order(texts):
     key = _duration_score if performance.enabled("duration_sort") else len
     return sorted(range(len(texts)), key=lambda i: key(texts[i]))
+
+
+def _engine_text_limit() -> int:
+    return segment.DEFAULT_MAX_SEGMENT_CHARS
+
+
+def _check_engine_texts(texts) -> None:
+    for i, text in enumerate(texts):
+        if len(text) > _engine_text_limit():
+            raise ValueError(f"拒绝超长引擎输入：第 {i+1} 段 {len(text)} 字，硬上限 {_engine_text_limit()}；原文未删除")
+
+
+def _input_rejected(groups):
+    """Reject stale registered sentences before cleaning, markup or GPU use."""
+    return [(g, i, len(str(t or "").strip())) for g, group in enumerate(groups)
+            for i, t in enumerate(group) if len(str(t or "").strip()) > _engine_text_limit()]
+
+
+def _padded_budget(engine_name):
+    if not str(engine_name or "").lower().startswith("qwen3tts"):
+        return None
+    # Fixed-width CUDA Graph pads every non-single batch to the configured width.
+    # Shrinking logical slots on characters alone never reduces this allocation.
+    raw = os.environ.get("NOVEL_TTS_BATCH_MAX_PADDED_CHARS", "").strip()
+    try:
+        return max(_engine_text_limit(), int(raw)) if raw and int(raw) > 0 else None
+    except ValueError:
+        return None
+
+
+def _safe_slot(order, start, texts, batch_size, engine_name):
+    budget = _padded_budget(engine_name)
+    slot = []
+    longest = 0
+    for i in order[start:start + batch_size]:
+        length = max(longest, len(texts[i]))
+        if slot and budget is not None and (len(slot) + 1) * length > budget:
+            break
+        slot.append(i)
+        longest = length
+    return slot
+
+
+def _safe_slots(order, texts, batch_size, engine_name):
+    start = 0
+    while start < len(order):
+        slot = _safe_slot(order, start, texts, batch_size, engine_name)
+        yield slot
+        start += len(slot)
+
+
+def _wait_for_interactive(should_stop=None):
+    while interactive_pending():
+        if should_stop and should_stop():
+            return False
+        time.sleep(0.02)
+    return not (should_stop and should_stop())
+
+
+def _memory_failure(exc):
+    msg = str(exc).lower()
+    return isinstance(exc, MemoryError) or "out of memory" in msg or "显存不足" in msg
+
+
+def _isolatable_failure(exc):
+    # Keep this check free of torch/model imports. The GPU engine raises the
+    # structured exception types below; generic RuntimeError is systemic.
+    return (not _memory_failure(exc) and
+            (isinstance(exc, quality.QualityError)
+             or (type(exc).__name__ in {"GraphIncompleteError","OfficialGenerationIncompleteError"}
+                 and hasattr(exc,"indices"))))
+
+
+def _capacity_recovery_required(exc):
+    limit=getattr(exc,"limit",None);requested=getattr(exc,"requested_limit",None)
+    return bool(getattr(exc,"full_budget_recovery",False) and
+                isinstance(limit,int) and isinstance(requested,int) and 0<limit<requested)
+
+
+def _generation_failure_report(exc):
+    if isinstance(exc, quality.QualityError):
+        return exc.report
+    metrics={"generation_limit":getattr(exc,"limit",None)}
+    if _capacity_recovery_required(exc):
+        metrics.update(graph_capacity_recovery=True,requested_limit=exc.requested_limit)
+    return quality.QualityReport(ok=False, issues=["generation_cap_no_eos"],metrics=metrics)
+
+
+def _generate_isolated(engine, jobs, *, speed, sample_rate, sampling, batch_size, should_stop=None):
+    """Bounded isolation of attributable generation/QC failures.
+
+    Returns ordered (relative index, PCM or None, exception or None) records.
+    No placeholder PCM is generated. Failed windows are retried as ordinary
+    physical batches then bisected (only attributable failures); at most
+    one terminal observation per singleton in this attempt. System failures
+    propagate immediately rather than starting a storm of single retries.
+    """
+    results = []
+    stopped = False
+
+    def run(lo, hi):
+        nonlocal stopped
+        if should_stop and should_stop():
+            stopped = True
+            return
+        try:
+            pieces = engine.synthesize_batch(jobs[lo:hi],speed=speed,
+                                             sample_rate=sample_rate,sampling=sampling)
+            if len(pieces) != hi-lo:
+                raise RuntimeError("合成引擎返回片段数不匹配")
+        except Exception as exc:
+            if not _isolatable_failure(exc):
+                raise
+            partial = getattr(exc, "partial_pcm", None)
+            if partial is not None:
+                failed = set(exc.indices)
+                if set(partial).isdisjoint(failed) and set(partial) | failed == set(range(hi-lo)):
+                    # True EOS rows stay in the existing QC/checkpoint path.
+                    # Capped rows enter the per-sentence retry ledger only.
+                    results.extend((lo+j,partial.get(j),
+                                    type(exc)((j,),exc.limit) if j in failed else None)
+                                   for j in range(hi-lo))
+                    return
+            if hi-lo == 1:
+                results.append((lo,None,exc))
+                return
+            if hi-lo > batch_size:
+                # A failed continuous window must not repeatedly enter
+                # the same larger refill path during isolation.
+                for start in range(lo,hi,batch_size):
+                    run(start,min(hi,start+batch_size))
+                    if stopped:
+                        break
+            else:
+                mid = lo+(hi-lo)//2
+                run(lo,mid)
+                if not stopped:
+                    run(mid,hi)
+            return
+        results.extend((lo+j,piece,None) for j,piece in enumerate(pieces))
+
+    if jobs:
+        run(0,len(jobs))
+    return results, stopped
 
 
 def interactive_begin() -> None:
@@ -130,7 +278,7 @@ class SegmentInfo:
 
 @dataclass
 class SynthResult:
-    audio: np.ndarray
+    audio: np.ndarray | None
     sample_rate: int
     cache_key: str
     cached: bool
@@ -146,10 +294,26 @@ class SynthResult:
     markup: dict = field(default_factory=dict)
     reusable_parts: list[dict] = field(default_factory=list)
     reused_parts: int = 0
+    pool_pcm: np.ndarray | None = None
+    pool_gain: float | None = None
+    pool_recipe: dict | None = None
+    pending_checkpoint: Any = None
+    # Metadata-only durable results use a real integer count, not fake PCM.
+    audio_sample_count: int | None = None
+    available_immediately: bool = False
+
+    @property
+    def sample_count(self) -> int:
+        if self.audio is not None:
+            return len(self.audio)
+        value=self.audio_sample_count
+        if type(value) is not int or value < 0:
+            raise ValueError("metadata result requires a nonnegative integer sample count")
+        return value
 
     @property
     def duration_sec(self) -> float:
-        return round(len(self.audio) / self.sample_rate, 3)
+        return round(self.sample_count / self.sample_rate, 3)
 
 
 def _engine_for(voice: VoiceAsset, engine_name: str | None):
@@ -375,17 +539,60 @@ def _raise_quality_failure(
     )
 
 
+class _SlowRate(float):
+    """Numeric rate plus the exact threshold used for this QC decision."""
+    def __new__(cls,value,threshold):
+        result=super().__new__(cls,value);result.threshold=float(threshold);return result
+
+
 def _slow_rate(piece: np.ndarray, text: str, sample_rate: int) -> float | None:
-    """返回大于慢速阈值的“秒/字”速率；不慢时返回 None。"""
-    rate = quality.speech_rate_sec_per_char(piece, sample_rate, text)
-    if rate is not None and rate > quality.slow_sec_per_char():
-        return rate
+    rate=quality.speech_rate_sec_per_char(piece,sample_rate,text)
+    if rate is not None:
+        threshold=quality.slow_sec_per_char()
+        if rate>threshold:return _SlowRate(rate,threshold)
     return None
+
+
+def _slow_assessment(rate,report):
+    # Do not invent historical/mocked thresholds: only the actual decision
+    # carries its exact threshold. Hard duration limits are existing measured
+    # QC metrics, with the allowed time including short/punctuation grace.
+    threshold=getattr(rate,"threshold",None)
+    if threshold is None:return None
+    actual=float(rate);delta=actual-threshold
+    result=dict(threshold_sec_per_char=threshold,actual_sec_per_char=actual,
+                delta_sec_per_char=delta,delta_percent=delta/threshold*100,
+                basis="duration_sec / spoken_units")
+    for key in ("duration_sec","spoken_units","sec_per_char","max_sec_per_char","max_allowed_sec","pause_allowance_sec"):
+        value=report.metrics.get(key)
+        if isinstance(value,(int,float)) and not isinstance(value,bool) and np.isfinite(value):result[key]=value
+    return result
 
 
 def _retry_text(text: str) -> str:
     # 单字角引号在旧断点中仍可能独立成段。仅重试时去掉装饰引号，保留原文时间轴。
     return re.sub(r"『([\u3400-\u9fff])』", r"\1", text)
+
+
+def _retry_selection_slot(candidates,batch_size,engine_name,default_seed,*,full_only):
+    """Choose one compatible next-seed retry batch, not a mixed-seed
+    pseudo-full batch. A true configured padded-char cap may close a safe
+    slot before batch_size; otherwise fewer rows wait for the natural tail.
+    """
+    by_seed={}
+    for rec in candidates:
+        seed=rec.get("seed",default_seed)
+        key=None if seed is None else (int(seed)+1)%(2**32)
+        by_seed.setdefault(key,[]).append(rec)
+    best=[]
+    for same in by_seed.values():
+        indices=_safe_slot(list(range(len(same))),0,[r["text"] for r in same],batch_size,engine_name)
+        slot=[same[i] for i in indices]
+        if len(slot)==batch_size or (_padded_budget(engine_name) is not None and len(slot)<len(same)):
+            return slot
+        if not full_only and len(slot)>len(best):
+            best=slot
+    return best
 
 
 def _retry_failed_pieces(
@@ -401,6 +608,9 @@ def _retry_failed_pieces(
     on_qc_failure: Callable[[int], None] | None = None,
     on_attempt: Callable | None = None,
     deferred: list | None = None,
+    resolved_seeds: dict | None = None,
+    keep_valid_on_stop: bool = False,
+    measure_pipeline: bool = False,
 ) -> tuple[dict[int, np.ndarray], int, bool]:
     """按批重试质检失败的片段，流式任务可延后报告最终失败。
 
@@ -411,6 +621,8 @@ def _retry_failed_pieces(
     """
     if not failures:
         return {}, 0, False
+    if resolved_seeds is None:
+        resolved_seeds={}
 
     def report_qc_failure() -> None:
         if on_qc_failure is None:
@@ -428,7 +640,7 @@ def _retry_failed_pieces(
     unrecoverable: list[dict[str, Any]] = []
     for raw in failures:
         mode = str(raw.get("mode") or "hard")
-        piece = np.asarray(raw["piece"], dtype=np.float32)
+        piece = np.asarray(raw["piece"], dtype=np.float32) if raw["piece"] is not None else None
         report = raw["report"]
         rec: dict[str, Any] = {
             "index": int(raw["index"]),
@@ -439,21 +651,27 @@ def _retry_failed_pieces(
             "last_piece": piece,
             "last_report": report,
             "reports": [report],
-            "seeds": [raw.get("seed", params.seed)],
+            "seeds": list(raw.get("seed_history") or [raw.get("seed", params.seed)]),
+            "base_seed": raw.get("seed", params.seed),
+            "engine_error": raw.get("engine_error"),
+            "failed_path": raw.get("failed_path", ""),
             "best_piece": None,
             "best_rate": None,
-            "budget": (
+            "best_seed": None,
+            "budget": raw.get("budget", (
                 quality.slow_retries()
                 if mode == "slow"
                 else quality.seed_retries()
-            ),
+            )),
         }
         if mode == "slow":
             rec["best_piece"] = piece
             rec["best_rate"] = raw.get("rate")
+            rec["best_seed"] = rec["base_seed"]
         if rec["budget"] <= 0:
             if mode == "slow":
                 resolved[rec["index"]] = piece
+                resolved_seeds[rec["index"]]=rec["base_seed"]
             else:
                 unrecoverable.append(rec)
             continue
@@ -468,50 +686,68 @@ def _retry_failed_pieces(
         if should_stop is not None and should_stop():
             stopped = True
             break
-        round_params = (
-            params
-            if params.seed is None
-            else replace(params, seed=int(params.seed) + round_no)
-        )
         eligible = [rec for rec in active if rec["budget"] >= round_no]
-        for start in range(0, len(eligible), batch_size):
+        _check_engine_texts([rec["text"] for rec in eligible])
+        # Preserve each actual failed sentence's seed. Group only identical
+        # next seeds to retain ordinary batching and independent retry budgets.
+        by_seed = {}
+        for rec in eligible:
+            base = rec["base_seed"]
+            seed = (int(base) + round_no) % (2**32) if base is not None else None
+            by_seed.setdefault(seed, []).append(rec)
+        chunks = [(seed, [same[i] for i in slot])
+                  for seed, same in by_seed.items()
+                  for slot in _safe_slots(list(range(len(same))), [r["text"] for r in same], batch_size, engine.name)]
+        for seed, chunk in chunks:
+            round_params = replace(params, seed=seed)
             if should_stop is not None and should_stop():
                 stopped = True
                 break
-            if wait_interactive:
-                while interactive_pending():
-                    time.sleep(0.02)
-            chunk = eligible[start : start + batch_size]
+            if wait_interactive and not _wait_for_interactive(should_stop):
+                stopped = True
+                break
             if round_no == 1:
                 performance.count(retried=len(chunk))
             jobs = [(_retry_text(rec["text"]), rec["voice"]) for rec in chunk]
             retry_started = time.perf_counter()
-            try:
-                pieces = engine.synthesize_batch(
-                    jobs,
-                    speed=speed,
-                    sample_rate=sample_rate,
-                    sampling=round_params,
-                )
-            except MemoryError:
-                raise
-            except Exception:
-                pieces = [
-                    engine.synthesize(
-                        text,
-                        voice,
-                        speed=speed,
-                        sample_rate=sample_rate,
-                        sampling=round_params,
-                    )
-                    for text, voice in jobs
-                ]
-            if on_attempt:
-                elapsed_ms = (time.perf_counter() - retry_started) * 1000
-                on_attempt([rec["index"] for rec in chunk], round_params.seed, elapsed_ms)
-            for rec, piece in zip(chunk, pieces):
-                piece = np.asarray(piece, dtype=np.float32)
-                report = quality.check_audio(piece, sample_rate, rec["text"])
+            if measure_pipeline:
+                performance.set_pipeline_phase("producer","engine_infer")
+            if deferred is not None:
+                outcomes, isolated_stop = _generate_isolated(engine,jobs,speed=speed,
+                    sample_rate=sample_rate,sampling=round_params,batch_size=batch_size,
+                    should_stop=should_stop)
+                stopped = stopped or isolated_stop
+            else:
+                # Interactive callers retain their error contract.
+                pieces = engine.synthesize_batch(jobs,speed=speed,sample_rate=sample_rate,
+                                                sampling=round_params)
+                if len(pieces)!=len(chunk):
+                    raise RuntimeError("重试引擎返回片段数不匹配")
+                outcomes = [(j,piece,None) for j,piece in enumerate(pieces)]
+            elapsed_ms = (time.perf_counter() - retry_started) * 1000
+            if measure_pipeline:
+                performance.record_pipeline("engine_infer",elapsed_ms,items=len(outcomes))
+                performance.set_pipeline_phase("producer","quality_delivery")
+            delivery_started=time.perf_counter()
+            quality_ms=0.
+            quality_items=0
+            if on_attempt and outcomes:
+                on_attempt([chunk[j]["index"] for j,_,_ in outcomes], round_params.seed, elapsed_ms)
+            for j, piece, error in outcomes:
+                rec = chunk[j]
+                if error is not None:
+                    report = _generation_failure_report(error)
+                    rec["engine_error"] = str(error)
+                    rec["failed_path"] = getattr(error,"failed_path","")
+                else:
+                    piece = np.asarray(piece, dtype=np.float32)
+                    t_qc=time.perf_counter()
+                    report = quality.check_audio(piece, sample_rate, rec["text"])
+                    quality_ms+=(time.perf_counter()-t_qc)*1000
+                    quality_items+=1
+                    rec["engine_error"] = None
+                    if rec["first_piece"] is None:
+                        rec["first_piece"] = piece
                 rec["last_piece"] = piece
                 rec["last_report"] = report
                 rec["reports"].append(report)
@@ -520,14 +756,23 @@ def _retry_failed_pieces(
                 if not report.ok:
                     report_qc_failure()
                     continue
+                t_qc=time.perf_counter()
                 slow_rate = _slow_rate(piece, rec["text"], sample_rate)
+                quality_ms+=(time.perf_counter()-t_qc)*1000
                 if slow_rate is None:
                     resolved[rec["index"]] = piece
+                    resolved_seeds[rec["index"]]=round_params.seed
                     continue
                 report_qc_failure()
                 if rec["best_rate"] is None or slow_rate < rec["best_rate"]:
                     rec["best_piece"] = piece
                     rec["best_rate"] = slow_rate
+                    rec["best_seed"] = round_params.seed
+            if measure_pipeline:
+                if quality_items:
+                    performance.record_pipeline("quality_check",quality_ms,items=quality_items)
+                performance.record_pipeline("quality_delivery",(time.perf_counter()-delivery_started)*1000,
+                                            items=len(outcomes))
         if stopped:
             break
         next_active: list[dict[str, Any]] = []
@@ -537,23 +782,31 @@ def _retry_failed_pieces(
             if rec["budget"] <= round_no:
                 if rec["mode"] == "slow" or rec["best_piece"] is not None:
                     resolved[rec["index"]] = rec["best_piece"]
+                    resolved_seeds[rec["index"]]=rec["best_seed"]
                 else:
                     unrecoverable.append(rec)
             else:
                 next_active.append(rec)
         active = next_active
 
+    if stopped and keep_valid_on_stop:
+        # Retry of a previously hard-failed row may already have yielded a
+        # valid slow candidate. Preserve the best QC-approved result on stop.
+        for rec in active:
+            if rec["index"] not in resolved and rec["best_piece"] is not None:
+                resolved[rec["index"]] = rec["best_piece"]
+                resolved_seeds[rec["index"]] = rec["best_seed"]
     if not stopped:
         for rec in active:
             if rec["mode"] == "slow" or rec["best_piece"] is not None:
                 resolved[rec["index"]] = rec["best_piece"]
+                resolved_seeds[rec["index"]]=rec["best_seed"]
             else:
                 unrecoverable.append(rec)
     if unrecoverable and not stopped:
         performance.count(abnormal=len(unrecoverable))
         if deferred is not None:
-            if not deferred:
-                deferred.append(unrecoverable[0])
+            deferred.extend(unrecoverable)
             return resolved, retries, stopped
         rec = unrecoverable[0]
         _raise_quality_failure(
@@ -601,6 +854,7 @@ def _synth_pieces(
         raise ValueError("voices 与 sentences 数量不一致")
     if kinds is not None and len(kinds) != len(sentences):
         raise ValueError("kinds 与 sentences 数量不一致")
+    _check_engine_texts(sentences)
     job_voices = voices if voices is not None else [voice] * len(sentences)
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
     batch_size = max(1, settings.batch_size)
@@ -625,13 +879,13 @@ def _synth_pieces(
     failures: list[dict[str, Any]] = []
     # 先按预计时长排序，再按批大小切：长句自然聚到末尾的小尾批，短句仍能吃满批。
     # 实测跨 200 句的大池子排序 + 批 32，比逐块 10 句快约 2 倍。
-    for start in range(0, len(order), batch_size):
+    done_units = 0
+    for slot in _safe_slots(order, sentences, batch_size, engine.name):
         if background:
             # 后台整书任务每批开始前检查交互式请求：先让逐句朗读拿到引擎，
             # 再继续吃满 GPU 的批合成（当前正在跑的批不打断）。
             while interactive_pending():
                 time.sleep(0.02)
-        slot = order[start : start + batch_size]
         group = [sentences[i] for i in slot]
         group_jobs = [(sentences[i], job_voices[i]) for i in slot]
         t0 = time.perf_counter()
@@ -645,7 +899,9 @@ def _synth_pieces(
         except MemoryError:
             # 显存保护主动中止：不要退化成逐句重试（那样只会继续往显存里塞）
             raise
-        except Exception:
+        except Exception as exc:
+            if _memory_failure(exc):
+                raise
             group_pieces = [
                 engine.synthesize(
                     sentence,
@@ -682,7 +938,7 @@ def _synth_pieces(
                     }
                 )
             quality_ms += (time.perf_counter() - t_qc) * 1000
-        done_units = min(start + len(slot), len(order))
+        done_units += len(slot)
         if progress is not None:
             try:
                 progress(done_units, len(order))
@@ -1056,6 +1312,7 @@ def _render(
     )
 
 
+@_gpu_lifecycle.scoped
 def synthesize(
     text: str,
     voice: VoiceAsset,
@@ -1091,6 +1348,7 @@ def synthesize(
     )
 
 
+@_gpu_lifecycle.scoped
 def synthesize_sentences(
     sentences: list[str],
     voice: VoiceAsset,
@@ -1108,6 +1366,7 @@ def synthesize_sentences(
     不做分句（只做清洗/规范化），保证 `segments[i]` 对应的就是 `sentences[i]`，
     阅读器据此把音频时间映射回页面上的句子。
     """
+    _check_engine_texts([str(raw or "").strip() for raw in sentences])
     t_frontend = time.perf_counter()
     prepared: list[tuple[int, str]] = []
     for i, raw in enumerate(sentences or []):
@@ -1199,6 +1458,7 @@ def _annotate_flat_sentences(
     return marked
 
 
+@_gpu_lifecycle.scoped
 def synthesize_groups(
     groups: list[list[str]],
     voice: VoiceAsset,
@@ -1253,6 +1513,8 @@ def synthesize_groups(
         return cached_results
 
     started = time.perf_counter()
+    for group in groups:
+        _check_engine_texts([str(t or "").strip() for t in group])
     prepared_groups = [_prepared_sentences(group) for group in groups]
     flat_meta = [
         (group_index, original_index, text)
@@ -1392,6 +1654,57 @@ def synthesize_groups(
     return results
 
 
+def streaming_context_markup(prepared,before,after):
+    prefix=[x for _,x in _prepared_sentences([before or ""]) if len(x)<=_engine_text_limit()]
+    suffix=[x for _,x in _prepared_sentences([after or ""]) if len(x)<=_engine_text_limit()]
+    return _annotate_flat_sentences(prefix+[prepared]+suffix)[len(prefix)]
+
+
+def streaming_part_hashes(config_key,raw_sentence,part,part_i):
+    signature=[config_key,raw_sentence,part.text,part.kind,part.emotion,part_i]
+    legacy=hashlib.sha256(json.dumps(signature,ensure_ascii=False).encode()).hexdigest()
+    spoken=hashlib.sha256(json.dumps([config_key,part.text,part.kind,part.emotion],
+                                     ensure_ascii=False).encode()).hexdigest()
+    return legacy,spoken
+
+
+def streaming_variant_key(legacy_key,slot):
+    return legacy_key if slot==0 else hashlib.sha256(f"{legacy_key}:variant:{slot}".encode()).hexdigest()
+
+
+def streaming_reuse_key(spoken,slot):
+    return hashlib.sha256(f"spoken-v1:{spoken}:{slot}".encode()).hexdigest()
+
+
+def streaming_part_char_shares(raw_sentence,unit):
+    total=len(raw_sentence)
+    lengths=[max(1,len(part.text)) for part in unit.parts]
+    weight=sum(lengths) or 1
+    remaining=total
+    out=[]
+    for part_i,length in enumerate(lengths):
+        share=remaining if part_i==len(lengths)-1 else max(0,min(remaining,int(round(total*length/weight))))
+        out.append(share)
+        remaining-=share
+    return out
+
+
+def streaming_config_signature(voice,engine,speed,sample_rate,params,effective_auto_markup,use_markup,quote_dialogue):
+    """Single canonical speech configuration shared by batch and live callers."""
+    return {
+        "v":1,"engine":engine.name,"engine_version":str(getattr(engine,"version","")),
+        "voice_id":voice.voice_id,"voice_content_hash":str(voice.content_hash or ""),
+        "ref_text":str(voice.ref_text or ""),"design":voice.design or {},
+        "attributes":voice.attributes.to_dict(),"speed":round(float(speed),4),
+        "sample_rate":int(sample_rate),"sampling":params.canonical(),
+        "auto_markup":effective_auto_markup,"inline_markup":bool(use_markup),
+        "quote_dialogue":bool(quote_dialogue),"markup_version":markup.MARKUP_VERSION,
+        "pipeline_version":CACHE_PIPELINE_VERSION,
+    }
+
+
+@manage_pending_encoder
+@_gpu_lifecycle.scoped
 def synthesize_groups_streaming(
     groups: list[list[str]],
     voice: VoiceAsset,
@@ -1409,6 +1722,7 @@ def synthesize_groups_streaming(
     on_parts: Callable[[list[tuple[int, int, int, int]]], None] | None = None,
     on_batch_groups: Callable[[list[int]], None] | None = None,
     on_qc_failure: Callable[[int], None] | None = None,
+    on_failed_group: Callable[[int, dict], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
     partial_dir: str | Path | None = None,
     partial_dirs: list[str | Path | None] | None = None,
@@ -1416,6 +1730,18 @@ def synthesize_groups_streaming(
     previous_parts: Callable | None = None,
     index_rows: list[dict] | None = None,
     context_breaks: Iterable[int] | None = None,
+    retry_targets: dict[int, set[tuple[int, int | None]]] | None = None,
+    on_retry_resolved: Callable[[int, dict], None] | None = None,
+    checkpoint_factory: Callable | None = None,
+    variant_locations: list[int] | None = None,
+    item_contexts: list[tuple[str,str]] | None = None,
+    group_contexts: list[list[tuple[str,str]]] | None = None,
+    interactive_priority: bool = False,
+    cache_only: bool = False,
+    live_mode: bool = False,
+    retry_failures=None,
+    retry_phase: str = "first_pass",
+    _checkpoint_encoder=None,
 ) -> dict:
     """任务级按预计时长排序的流式合成：块完成一个就回调一个。
 
@@ -1429,21 +1755,88 @@ def synthesize_groups_streaming(
     """
     if not groups:
         return {"stopped": False, "parts": 0, "groups": 0}
+    if variant_locations is not None and len(variant_locations)!=len(groups):
+        raise ValueError("variant location/group mismatch")
+    if item_contexts is not None and (len(item_contexts)!=len(groups) or any(len(g)!=1 for g in groups)):
+        raise ValueError("live context requires one original sentence per group")
+    if group_contexts is not None and (len(group_contexts)!=len(groups)
+            or any(len(c)!=len(g) for c,g in zip(group_contexts,groups))):
+        raise ValueError("group context requires one real adjacency per sentence")
     started = time.perf_counter()
-    prepared_groups = [_prepared_sentences(group) for group in groups]
-    flat_meta = [
-        (group_index, original_index, text)
-        for group_index, prepared in enumerate(prepared_groups)
-        for original_index, text in prepared
-    ]
-    flat = [text for _group_index, _original_index, text in flat_meta]
+    # Only the formal whole-book task owns this producer lane. Leave live
+    # playback and manual re-synthesis phase/metrics semantics unchanged.
+    measure_pipeline = retry_failures is not None and not live_mode and retry_targets is None
+    # None means normal unrestricted synthesis; an explicit empty map means
+    # no new missing parts should be synthesized.
+    def targeted(group, sentence, part):
+        if retry_targets is None:
+            return True
+        selected = retry_targets.get(group, ())
+        return (sentence,None) in selected or ((sentence,part) in selected if part is not None else
+                                                any(i==sentence for i,_ in selected))
+
+    def selected_rejections():
+        return [(g,i,n) for g,i,n in rejected if targeted(g,i,None)]
+
+    rejected = _input_rejected(groups)
+    rejected_groups = {g for g, _, _ in rejected}
+    # Keep original sentence positions. Do not create a completed manifest for a block
+    # containing a rejected sentence: other valid parts remain resumable.
+    safe_groups = [[t if len(str(t or "").strip()) <= _engine_text_limit() else "" for t in group] for group in groups]
+    prepared_groups = [_prepared_sentences(group) for group in safe_groups]
+    flat_meta = []
+    kept_positions = []
+    position = 0
+    for g, (original, prepared) in enumerate(zip(groups, prepared_groups)):
+        normalized = dict(prepared)
+        for i, text in enumerate(original):
+            if not str(text or "").strip():
+                continue
+            if i in normalized:
+                value = normalized[i]
+                if len(value) > _engine_text_limit():
+                    rejected.append((g, i, len(value)))
+                    rejected_groups.add(g)
+                else:
+                    flat_meta.append((g, i, value))
+                    kept_positions.append(position)
+            position += 1
+    if rejected:
+        logger.warning("丢弃超长合成输入（不删除原文）：%s", rejected[:20])
+    def _rejection_message():
+        def location(g):
+            if group_keys is not None and g < len(group_keys):
+                return f"第 {group_keys[g][0]+1} 章/块 {group_keys[g][1]+1}"
+            return f"块 {g+1}"
+        details = "，".join(f"{location(g)} 第 {i+1} 句 {n} 字" for g, i, n in rejected[:8])
+        return f"已拒绝 {len(rejected)} 个超长句/片段（硬上限 {_engine_text_limit()}），原文未删除；有效片段已保留。{details}"
+    def _report_rejected():
+        if on_failed_group is not None:
+            for g, i, n in selected_rejections():
+                on_failed_group(g, dict(sentence_index=i, part_index=None,
+                    reason="input_too_long", attempts=0, retry_count=0, raw_text=str(groups[g][i])[:100],
+                    message=f"输入超长 {n} 字，硬上限 {_engine_text_limit()}，未送入 GPU"))
+    flat = [text for _, _, text in flat_meta]
     if not flat:
-        raise ValueError("文本为空")
+        if rejected and on_failed_group is not None:
+            _report_rejected()
+            return {"stopped": False, "parts": 0, "groups": len(groups), "failed": len(selected_rejections())}
+        raise ValueError(_rejection_message() if rejected else "文本为空")
+    if context_breaks:
+        from bisect import bisect_left
+        context_breaks = [bisect_left(kept_positions, int(b)) for b in context_breaks]
     engine = _engine_for(voice, engine_name)
     use_markup = _uses_inline_markup(engine)
     quote_dialogue = _uses_quote_dialogue(engine)
     effective_auto_markup = bool(auto_markup and use_markup)
-    if effective_auto_markup:
+    if effective_auto_markup and (item_contexts is not None or group_contexts is not None):
+        # Preserve each actual adjacent sentence even when cached/coalesced
+        # entries are omitted from a live batch. Never invent adjacency.
+        marked_flat=[]
+        for g,i,prepared in flat_meta:
+            before,after=group_contexts[g][i] if group_contexts is not None else item_contexts[g]
+            marked_flat.append(streaming_context_markup(prepared,before,after))
+    elif effective_auto_markup:
         marked_flat = _annotate_flat_sentences(flat, context_breaks)
     else:
         marked_flat = flat
@@ -1470,10 +1863,18 @@ def synthesize_groups_streaming(
         )
         if unit is None:
             continue
+        oversized = max((len(p.text) for p in unit.parts), default=0)
+        if oversized > _engine_text_limit():
+            rejected.append((group_index, original_index, oversized))
+            rejected_groups.add(group_index)
+            continue
         group_units[group_index].append((original_index, unit))
         flat_units.append(unit)
     if not flat_units:
-        raise ValueError("文本为空")
+        if rejected and on_failed_group is not None:
+            _report_rejected()
+            return {"stopped": False, "parts": 0, "groups": len(groups), "failed": len(selected_rejections())}
+        raise ValueError(_rejection_message() if rejected else "文本为空")
 
     params = SamplingParams.coerce(sampling, base=SamplingParams.defaults())
     pause_cfg = pause_service.current()
@@ -1492,29 +1893,14 @@ def synthesize_groups_streaming(
         and len(group_keys) == len(groups)
         and all(item is not None for item in resolved_partial_dirs)
     )
+    if retry_targets is not None and not persistent:
+        raise ValueError("精准重试必须提供持久化断点目录和组键")
     config_key = ""
     config_sig: dict[str, Any] = {}
     group_hashes: list[str] = []
     if persistent:
         # 中间片段只在同一套语音/采样/自动标注规则下复用；任何一项变化就重来。
-        config_sig = {
-            "v": 1,
-            "engine": engine.name,
-            "engine_version": str(getattr(engine, "version", "")),
-            "voice_id": voice.voice_id,
-            "voice_content_hash": str(voice.content_hash or ""),
-            "ref_text": str(voice.ref_text or ""),
-            "design": voice.design or {},
-            "attributes": voice.attributes.to_dict(),
-            "speed": round(float(speed), 4),
-            "sample_rate": int(sample_rate),
-            "sampling": params.canonical(),
-            "auto_markup": effective_auto_markup,
-            "inline_markup": bool(use_markup),
-            "quote_dialogue": bool(quote_dialogue),
-            "markup_version": markup.MARKUP_VERSION,
-            "pipeline_version": CACHE_PIPELINE_VERSION,
-        }
+        config_sig = streaming_config_signature(voice,engine,speed,sample_rate,params,effective_auto_markup,use_markup,quote_dialogue)
         config_key = hashlib.sha256(
             json.dumps(
                 config_sig, ensure_ascii=False, sort_keys=True, default=str
@@ -1525,6 +1911,33 @@ def synthesize_groups_streaming(
             for group in groups
         ]
 
+    if checkpoint_factory is not None and not persistent:
+        raise ValueError("共享池断点要求持久化书籍和块位置")
+    checkpoints = [
+        checkpoint_factory(resolved_partial_dirs[g],*group_keys[g],group_hashes[g],config_key,sample_rate)
+        if checkpoint_factory is not None else None for g in range(len(groups))]
+    durable = checkpoint_factory is not None
+    soft_capable=durable and all(callable(getattr(getattr(c,"pool",None),"advance_slow",None)) for c in checkpoints)
+    defer_soft=bool(soft_capable and retry_failures is not None and retry_targets is None and not live_mode)
+    # Metadata only, no unbounded waveform retention.
+    soft_rows={}
+    soft_engine_times={}
+    if retry_failures is not None:
+        if not hasattr(retry_failures,"soft_engine_times"):retry_failures.soft_engine_times={}
+        if not hasattr(retry_failures,"soft_pending_ids"):retry_failures.soft_pending_ids=set()
+        if not hasattr(retry_failures,"soft_attempted"):retry_failures.soft_attempted=0
+        if not hasattr(retry_failures,"soft_finalized"):retry_failures.soft_finalized=0
+        if not hasattr(retry_failures,"soft_source_map"):retry_failures.soft_source_map={}
+        if not hasattr(retry_failures,"soft_members"):retry_failures.soft_members={}
+        if not hasattr(retry_failures,"soft_finalized_unreported"):retry_failures.soft_finalized_unreported=set()
+        soft_engine_times=retry_failures.soft_engine_times
+    def soft_time_key(i):
+        ck=checkpoints[part_groups[i]]
+        return (ck.info["owner"],ck.info["generation"],part_idents[i])
+    saved_pending = [
+        ck.get_all() if ck is not None and hasattr(ck,"get_all") else None
+        for ck in checkpoints]
+
     def _header(g):
         index = {}
         for i in group_part_ids[g]:
@@ -1533,10 +1946,21 @@ def synthesize_groups_streaming(
             if "md5" not in row:
                 row["md5"] = hashlib.md5(groups[g][sentence].encode("utf-8")).hexdigest()
             row["parts"][str(piece)] = part_keys[i]
+            if variant_limit:
+                row.setdefault("reuse", {})[str(piece)] = reuse_keys[i]
         return dict(config_sig, embedded_char_v2=g not in legacy_groups, sentence_index=index)
 
     # 把每个块拆成引擎最小合成片段，记录 片段 -> 块 的归属和块内顺序。
     part_keys: list[str] = []
+    base_legacy_keys: list[str] = []
+    spoken_hashes: list[str] = []
+    reuse_keys: list[str] = []
+    variant_slots: list[int] = []
+    variation_key=streaming_variant_key
+    try:
+        variant_limit = max(0, min(8, int(os.environ.get("NOVEL_TTS_SENTENCE_VARIANTS", "4"))))
+    except ValueError:
+        variant_limit = 4
     part_texts: list[str] = []
     part_voices: list[VoiceAsset] = []
     part_groups: list[int] = []
@@ -1548,6 +1972,13 @@ def synthesize_groups_streaming(
     group_part_ids: list[list[int]] = [[] for _ in groups]
     styled_voices: dict[str | None, VoiceAsset] = {None: voice}
     for group_index, units in enumerate(group_units):
+        prior_header = None
+        if persistent and group_keys is not None and resolved_partial_dirs[group_index] is not None:
+            path = partials.part_path(resolved_partial_dirs[group_index], *group_keys[group_index])
+            prior_header = partials.read_header(path)
+            if prior_header and (prior_header.get("hash") != group_hashes[group_index]
+                                 or prior_header.get("config") != config_key):
+                prior_header = None
         for orig_i, unit in units:
             unit_id = len(unit_remaining)
             unit_remaining.append(len(unit.parts))
@@ -1557,10 +1988,7 @@ def synthesize_groups_streaming(
                 else unit.text
             )
             unit_chars.append(len(raw_sentence))
-            unit_total_chars = len(raw_sentence)
-            part_lengths = [max(1, len(part.text)) for part in unit.parts]
-            weight_total = sum(part_lengths) or 1
-            remaining_chars = unit_total_chars
+            char_shares=streaming_part_char_shares(raw_sentence,unit)
             for part_i, part in enumerate(unit.parts):
                 styled = styled_voices.get(part.emotion)
                 if styled is None:
@@ -1570,27 +1998,70 @@ def synthesize_groups_streaming(
                 part_texts.append(part.text)
                 part_voices.append(styled)
                 # Include the actual engine input and resolved style, independent of position.
-                signature = [config_key, raw_sentence, part.text, part.kind, part.emotion, part_i]
-                part_keys.append(hashlib.sha256(json.dumps(signature, ensure_ascii=False).encode()).hexdigest())
+                legacy_key,spoken=streaming_part_hashes(config_key,raw_sentence,part,part_i)
+                location = (int(variant_locations[group_index]) if variant_locations is not None else
+                            sum(group_keys[group_index]) if persistent and group_keys is not None else group_index)
+                slot = (location + orig_i + part_i) % max(1, variant_limit)
+                # Keep in-progress files on the variant plan recorded in their header,
+                # even if a new window or configuration chooses a different slot.
+                if prior_header:
+                    old_key = (prior_header.get("sentence_index") or {}).get(str(orig_i), {}).get("parts", {}).get(str(part_i))
+                    slot = next((n for n in range(8) if variation_key(legacy_key, n) == old_key), slot)
+                if durable:
+                    saved = (saved_pending[group_index].get((orig_i,part_i))
+                             if saved_pending[group_index] is not None else checkpoints[group_index].get_any((orig_i,part_i)))
+                    if saved is not None:
+                        saved_slot=int(saved["variant_slot"])
+                        if 0<=saved_slot<8 and saved["key"]==variation_key(legacy_key,saved_slot):
+                            slot=saved_slot
+                reuse_keys.append(streaming_reuse_key(spoken,slot))
+                variant_slots.append(slot)
+                part_keys.append(variation_key(legacy_key, slot))
+                base_legacy_keys.append(legacy_key)
+                spoken_hashes.append(spoken)
                 part_groups.append(group_index)
                 part_idents.append((orig_i, part_i))
                 part_units.append(unit_id)
                 group_part_ids[group_index].append(part_index)
-                if part_i == len(unit.parts) - 1:
-                    char_share = remaining_chars
-                else:
-                    char_share = int(
-                        round(unit_total_chars * part_lengths[part_i] / weight_total)
-                    )
-                    char_share = max(0, min(char_share, remaining_chars))
-                remaining_chars -= char_share
-                part_chars.append(char_share)
+                part_chars.append(char_shares[part_i])
 
     total_parts = len(part_texts)
+    selected_parts = {i for i,(sentence,piece) in enumerate(part_idents)
+                      if targeted(part_groups[i],sentence,piece)}
+    if retry_failures is not None and (not durable or retry_targets is not None or live_mode):
+        raise ValueError("Deferred hard retries require full-book durable synthesis")
+    deferred_keys = {}
+    deferred_rows = {}
+    if retry_failures is not None:
+        group_valid_keys = [set() for _ in groups]
+        for i in selected_parts:
+            g = part_groups[i]
+            key = retry_failures.key(resolved_partial_dirs[g],group_keys[g],group_hashes[g],
+                                     config_key,part_idents[i],part_keys[i])
+            deferred_keys[i] = key
+            group_valid_keys[g].add(key)
+            row = retry_failures.get(key)
+            if row is not None:
+                deferred_rows[i] = row
+        for g,keys in enumerate(group_valid_keys):
+            retry_failures.revalidate(resolved_partial_dirs[g],group_keys[g],keys,strict=retry_phase=="retry")
+    def deferred_success(i):
+        if i in deferred_keys:
+            retry_failures.remove(deferred_keys[i])
+
+    matched_targets = {(part_groups[i],part_idents[i][0],part_idents[i][1]) for i in selected_parts}
+    matched_sentences = {(g,i) for g,i,_ in matched_targets}
+    rejected_targets = {(g,i) for g,i,_ in selected_rejections()}
+    unmatched_targets = [
+        dict(group_index=g,sentence_index=i,part_index=p)
+        for g,items in (retry_targets or {}).items() for i,p in items
+        if (g,i) not in rejected_targets and ((g,i) not in matched_sentences if p is None else (g,i,p) not in matched_targets)]
+
     # 片段音频不留在内存：每批合成完立刻写进该块自己的中间文件（int16 PCM，
     # 2 字节/采样）。持久化模式下文件落在 variant/partial/，任务停止后保留，
     # 下次只补缺失片段；块最终落盘成功后由写盘线程删除。
     part_meta: list[tuple[int, int] | None] = [None] * total_parts
+    pool_meta: list[dict | None] = [None] * total_parts
     part_ready: list[bool] = [False] * total_parts
     # 长度排序会让大量块同时处于未完成状态。持久化块只记路径和偏移，
     # 每次追加或组装时短暂打开，避免整本书占满 Windows 文件描述符。
@@ -1635,6 +2106,31 @@ def synthesize_groups_streaming(
             logger.debug("synth QC failure callback failed", exc_info=True)
 
     reused_counts = [0] * len(groups)
+    preexisting_counts = [0] * len(groups)
+
+    def _retry_success(part_id, count, from_checkpoint=False):
+        deferred_success(part_id)
+        if retry_targets is None or part_id not in selected_parts or on_retry_resolved is None:
+            return
+        g = part_groups[part_id]
+        sentence, piece = part_idents[part_id]
+        try:
+            on_retry_resolved(g,dict(sentence_index=sentence,part_index=piece,
+                raw_text=str(groups[g][sentence]),text=part_texts[part_id],
+                part_key=part_keys[part_id],reuse_key=reuse_keys[part_id],
+                variant_slot=variant_slots[part_id],sample_count=int(count),
+                sentence_complete=unit_remaining[part_units[part_id]]<=0,
+                from_checkpoint=from_checkpoint,persisted=True))
+        except Exception:
+            logger.warning("精准重试成功回调失败；断点仍已保留",exc_info=True)
+
+    def _retry_result():
+        if retry_targets is None:
+            return {}
+        ready = sum(part_ready[i] for i in selected_parts)
+        return dict(retry_selected_parts=len(selected_parts),retry_resolved_parts=ready,
+                    retry_remaining_parts=len(selected_parts)-ready,
+                    retry_unmatched=unmatched_targets)
 
     def _assemble_group(group_index: int, handle) -> SynthResult:
         t_assemble = time.perf_counter()
@@ -1644,47 +2140,86 @@ def synthesize_groups_streaming(
         cursor_ms = 0
         cursor_samples = 0
         reusable_parts = []
+        raw_peak = 0.
+        gap_samples=max(0,int(round((MARKUP_PART_PAUSE_MS/1000.0)*sample_rate)))
         for orig_i, unit in units:
             unit_part_pieces: list[np.ndarray] = []
-            for _part in unit.parts:
-                part_id = group_part_ids[group_index].pop(0)
-                meta = part_meta[part_id]
-                part_meta[part_id] = None
-                if meta is not None and handle is not None:
-                    offset, n_samples = meta
-                    handle.seek(offset)
-                    raw = handle.read(int(n_samples) * 2)
-                    piece_audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32767.0
+            part_infos: list[SegmentPartInfo] = []
+            unit_cursor=0
+            text=unit.text
+            pause=segment.pause_after_ms(text,pause_cfg)
+            for part_i, part in enumerate(unit.parts):
+                part_id=group_part_ids[group_index].pop(0)
+                meta=part_meta[part_id]
+                part_meta[part_id]=None
+                pm=pool_meta[part_id]
+                if durable:
+                    if pm is None or type(pm["count"]) is not int or pm["count"]<=0:
+                        raise RuntimeError("共享断点资产缺失或采样数无效，未发布不完整块")
+                    # The encoder already verified the immutable bitstream and
+                    # committed the exact count and raw peak. No PCM decode or
+                    # waveform allocation is needed to build its final recipe.
+                    n_samples=pm["count"]
+                    raw_peak=max(raw_peak,float(pm["raw_peak"]))
+                    pool_meta[part_id]=None
                 else:
-                    piece_audio = np.zeros(0, dtype=np.float32)
-                reusable_parts.append(dict(key=part_keys[part_id], start=cursor_samples, count=len(piece_audio)))
-                cursor_samples += len(piece_audio)
-                if len(unit_part_pieces) + 1 < len(unit.parts):
-                    cursor_samples += len(audio.silence(MARKUP_PART_PAUSE_MS / 1000.0, sample_rate))
-                unit_part_pieces.append(piece_audio)
-            text = unit.text
-            pause = segment.pause_after_ms(text, pause_cfg)
-            piece, part_infos = _assemble_unit_parts(
-                unit, unit_part_pieces, sample_rate, pause
-            )
-            dur_ms = int(round(len(piece) / sample_rate * 1000))
-            infos.append(
-                SegmentInfo(
-                    text=text,
-                    start_ms=cursor_ms,
-                    duration_ms=dur_ms,
-                    pause_after_ms=pause,
-                    index=orig_i,
-                    parts=part_infos,
-                )
-            )
-            chunks.append(piece)
-            cursor_ms += dur_ms
-        data = (
-            audio.normalize_peak(audio.concat(chunks), target_dbfs=-3.0)
-            if chunks
-            else np.zeros(0, dtype=np.float32)
-        )
+                    if meta is not None and handle is not None:
+                        offset,n=meta
+                        handle.seek(offset)
+                        raw=handle.read(int(n)*2)
+                        piece_audio=np.frombuffer(raw,dtype="<i2").astype(np.float32)/32767.0
+                    else:
+                        piece_audio=np.zeros(0,dtype=np.float32)
+                    n_samples=len(piece_audio)
+                    unit_part_pieces.append(piece_audio)
+                reusable_parts.append(dict(key=part_keys[part_id],reuse_key=reuse_keys[part_id],
+                    variant_slot=variant_slots[part_id],start=cursor_samples,count=n_samples,
+                    sentence_md5=hashlib.md5(groups[group_index][orig_i].strip().encode("utf-8")).hexdigest()))
+                if durable:
+                    reusable_parts[-1]["asset_id"]=pm["asset_id"]
+                gap=gap_samples if part_i<len(unit.parts)-1 else 0
+                cursor_samples+=n_samples+gap
+                if durable:
+                    # Match _assemble_unit_parts exactly: part duration includes
+                    # intra-sentence gap; the outer pause is separate metadata.
+                    start_ms=int(round(unit_cursor*1000/sample_rate))
+                    unit_cursor+=n_samples+gap
+                    end_ms=int(round(unit_cursor*1000/sample_rate))
+                    part_infos.append(SegmentPartInfo(text=part.text,start_ms=start_ms,
+                        duration_ms=max(0,end_ms-start_ms),pause_after_ms=pause if part_i==len(unit.parts)-1 else 0,
+                        kind=part.kind))
+            if durable:
+                dur_ms=int(round(unit_cursor/sample_rate*1000))
+            else:
+                piece,part_infos=_assemble_unit_parts(unit,unit_part_pieces,sample_rate,pause)
+                dur_ms=int(round(len(piece)/sample_rate*1000))
+                chunks.append(piece)
+            infos.append(SegmentInfo(text=text,start_ms=cursor_ms,duration_ms=dur_ms,
+                                     pause_after_ms=pause,index=orig_i,parts=part_infos))
+            cursor_ms+=dur_ms
+
+        pool_pcm=None
+        pool_gain=None
+        recipe=None
+        if durable and reusable_parts:
+            pool_gain=1.0 if raw_peak<=1e-9 else (10.0**(-3.0/20.0))/raw_peak
+            recipe=checkpoints[group_index].compose(reusable_parts,gain=pool_gain,count=cursor_samples)
+            # Compose validates immutable checkpoint key first, then can
+            # exclude an occurrence-only finalized soft candidate from reuse.
+            reusable_parts=recipe["parts"]
+            data=None
+        else:
+            raw_pcm=audio.concat(chunks) if chunks else np.zeros(0,dtype=np.float32)
+            data=audio.normalize_peak(raw_pcm,target_dbfs=-3.0) if chunks else raw_pcm
+            if not durable and persistent and os.environ.get("NOVEL_TTS_SHARED_POOL","1")!="0":
+                if cursor_samples==len(raw_pcm) and all(
+                        0<=part["start"]<=part["start"]+part["count"]<=len(raw_pcm)
+                        for part in reusable_parts):
+                    peak=float(np.max(np.abs(raw_pcm))) if raw_pcm.size else 0.0
+                    pool_pcm=raw_pcm
+                    pool_gain=1.0 if peak<=1e-9 else (10.0**(-3.0/20.0))/peak
+                else:
+                    logger.warning("Shared pool PCM offsets do not align; skipping pool publication")
         assemble_ms = int(round((time.perf_counter() - t_assemble) * 1000))
         engine_share = int(round(group_engine_ms[group_index]))
         frontend_share = int(round(frontend_ms * group_chars[group_index] / total_chars))
@@ -1693,7 +2228,7 @@ def synthesize_groups_streaming(
             audio=data,
             sample_rate=sample_rate,
             cache_key="",
-            cached=False,
+            cached=bool(live_mode and reusable_parts and preexisting_counts[group_index]==len(reusable_parts)),
             engine=engine.name,
             elapsed_ms=elapsed,
             segments=infos,
@@ -1708,9 +2243,18 @@ def synthesize_groups_streaming(
         )
         result.reusable_parts = reusable_parts
         result.reused_parts = reused_counts[group_index]
+        result.pool_pcm = pool_pcm
+        result.pool_gain = pool_gain
+        result.available_immediately = bool(live_mode and result.cached)
+        result.pool_recipe = recipe
+        result.audio_sample_count = cursor_samples if recipe is not None else None
+        result.pending_checkpoint = checkpoints[group_index] if recipe is not None else None
         return result
 
     def _emit_group(group_index: int) -> None:
+        if group_index in rejected_groups:
+            # Keep the valid PCM .part records, never claim the incomplete block is complete.
+            return
         path = chunk_paths.pop(group_index, None)
         handle = open(path, "rb") if path is not None else chunk_files.pop(group_index, None)
         with handle if handle is not None else nullcontext():
@@ -1720,43 +2264,53 @@ def synthesize_groups_streaming(
             on_group(group_index, result)
 
     def _commit_part(
-        part_id: int, piece: np.ndarray, engine_share_ms: float
+        part_id: int, piece: np.ndarray | None, engine_share_ms: float, *, pending_meta=None
     ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int] | None]:
         """把一个已通过质检的片段写入中间文件，并更新句/块进度。"""
         nonlocal done_sentences, done_chars, window_audio_ms
-        piece = np.asarray(piece, dtype=np.float32)
         group_index = part_groups[part_id]
-        dur_ms = len(piece) / max(1, sample_rate) * 1000
+        if durable:
+            if pending_meta is None:
+                raise RuntimeError("未持久化共享断点，拒绝更新进度")
+            pool_meta[part_id]=pending_meta
+            sample_count=int(pending_meta["count"])
+        else:
+            piece = np.asarray(piece, dtype=np.float32)
+            sample_count=len(piece)
+        dur_ms = sample_count / max(1, sample_rate) * 1000
         window_audio_ms += dur_ms
         group_engine_ms[group_index] += engine_share_ms
-        if persistent and group_keys is not None:
-            path = chunk_paths.get(group_index)
-            if path is None:
-                chapter, chunk = group_keys[group_index]
-                directory = resolved_partial_dirs[group_index]
-                if directory is None:
-                    raise RuntimeError("缺少块中间文件目录")
-                path = partials.part_path(directory, chapter, chunk)
-                handle, _ = partials.open_for_resume(
-                    path, group_hashes[group_index], config_key, _header(group_index)
-                )
-                chunk_paths[group_index] = path
+        if not durable:
+            if persistent and group_keys is not None:
+                path = chunk_paths.get(group_index)
+                if path is None:
+                    chapter, chunk = group_keys[group_index]
+                    directory = resolved_partial_dirs[group_index]
+                    if directory is None:
+                        raise RuntimeError("缺少块中间文件目录")
+                    path = partials.part_path(directory, chapter, chunk)
+                    handle, _ = partials.open_for_resume(
+                        path, group_hashes[group_index], config_key, _header(group_index)
+                    )
+                    chunk_paths[group_index] = path
+                else:
+                    handle = open(path, "r+b", buffering=0)
             else:
-                handle = open(path, "r+b", buffering=0)
-        else:
-            handle = chunk_files.get(group_index)
-            if handle is None:
-                handle = tempfile.TemporaryFile(
-                    mode="w+b", buffering=0, dir=str(paths.tmp_dir())
-                )
-                chunk_files[group_index] = handle
-        with handle if persistent else nullcontext(handle):
-            part_meta[part_id] = partials.append_part(handle, *part_idents[part_id], piece)
-        if persistent and index_rows is not None:
-            sentence, _ = part_idents[part_id]
-            digest = hashlib.md5(groups[group_index][sentence].encode("utf-8")).hexdigest()
-            index_rows[group_index].setdefault(path, {})[part_keys[part_id]] = (
-                digest, *part_meta[part_id])
+                handle = chunk_files.get(group_index)
+                if handle is None:
+                    handle = tempfile.TemporaryFile(
+                        mode="w+b", buffering=0, dir=str(paths.tmp_dir())
+                    )
+                    chunk_files[group_index] = handle
+            with handle if persistent else nullcontext(handle):
+                part_meta[part_id] = partials.append_part(handle, *part_idents[part_id], piece)
+            if persistent and index_rows is not None:
+                sentence, _ = part_idents[part_id]
+                digest = hashlib.md5(groups[group_index][sentence].encode("utf-8")).hexdigest()
+                record = (digest, *part_meta[part_id])
+                index_rows[group_index].setdefault(path, {})[part_keys[part_id]] = record
+                if variant_limit:
+                    index_rows[group_index][path][reuse_keys[part_id]] = record
         part_ready[part_id] = True
         part_event = (
             group_index,
@@ -1779,13 +2333,78 @@ def synthesize_groups_streaming(
                 int(round(unit_engine_ms.pop(unit_id, 0.0))),
             )
         group_remaining[group_index] -= 1
+        _retry_success(part_id, sample_count)
         if group_remaining[group_index] <= 0:
             _emit_group(group_index)
         return part_event, unit_event
 
+    def _record_checkpoint_commit(meta):
+        encoded=meta.get("encoded")
+        reused_asset=meta.get("reused_asset")
+        inserted=meta.get("inserted_bytes")
+        performance.checkpoint_event(committed=1,
+            encoded=int(encoded) if encoded is not None else None,
+            reused_asset=int(reused_asset) if reused_asset is not None else None,
+            inserted_bytes=inserted)
+        if encoded:
+            performance.record_pipeline("checkpoint_encode",float(meta.get("encode_ms") or 0),
+                                        items=1,bytes=int(inserted or 0))
+        for field,stage in (("verify_ms","checkpoint_verify"),("tx_ms","checkpoint_tx")):
+            if meta.get(field) is not None:
+                performance.record_pipeline(stage,float(meta[field]),items=1)
+        if reused_asset:
+            performance.record_pipeline("checkpoint_reuse",0,items=1)
+        if meta.get("soft_created"):
+            performance.record_pipeline("soft_candidate_commit",0,items=1)
+        # Explicit subsets of encode/verify/transaction totals; distinguish
+        # actual batch process calls from occurrence counts.
+        codec_batch=meta.get("codec_batch")
+        if codec_batch:
+            performance.record_pipeline("checkpoint_codec_batch_encode",codec_batch["encode_ms"],
+                                        items=codec_batch["items"])
+            performance.record_pipeline("checkpoint_codec_batch_verify",codec_batch["verify_ms"],
+                                        items=codec_batch["items"])
+        tx_batch=meta.get("tx_batch")
+        if tx_batch:
+            performance.record_pipeline("checkpoint_tx_batch",tx_batch["elapsed_ms"],items=tx_batch["items"])
+        for field,stage in (("codec_batch_fallback_ms","checkpoint_codec_batch_fallback"),
+                            ("tx_batch_fallback_ms","checkpoint_tx_batch_fallback")):
+            if field in meta:
+                performance.record_pipeline(stage,meta[field],items=1)
+
+
+    def soft_source_key(i,base_seed):
+        ck=checkpoints[part_groups[i]]
+        return (str(ck.pool.db_path),config_key,ck.info["rate"],ck.info["format"],ck.info["bitrate"],
+                reuse_keys[i],variant_slots[i],base_seed)
+
+    def soft_family_key(cp,pm,pool_path):
+        return (str(pool_path),cp["config_key"],cp["rate"],cp["format"],cp["bitrate"],
+                pm["reuse_key"],pm["variant_slot"],pm["asset_id"],pm["soft_base_seed"],
+                pm["soft_attempts"],pm["soft_budget"],pm["soft_best_rate"])
+
+    def register_soft(i,pm,notify=False):
+        soft_rows[i]=pm
+        if retry_failures is not None:
+            identity=soft_time_key(i)
+            retry_failures.soft_pending_ids.add(identity)
+            if defer_soft and variant_limit:
+                ck=checkpoints[part_groups[i]]
+                request=dict(checkpoint=dict(ck.info),ident=part_idents[i],meta=dict(pm))
+                family=soft_family_key(ck.info,pm,ck.pool.db_path)
+                retry_failures.soft_members.setdefault(family,{})[identity]=request
+                if retry_phase=="first_pass":
+                    # This source is known only to this formal batch, not visible
+                    # globally. Its full identity is CAS-checked on link.
+                    retry_failures.soft_source_map.setdefault(soft_source_key(i,pm["soft_base_seed"]),request)
+            if notify and retry_failures.on_change is not None:retry_failures.on_change()
+
     # 续跑：校验 hash/配置后复用上一次任务写到中间文件的片段，跳过已合成部分。
     scan_started = time.perf_counter()
     cached_parts = 0
+    externally_finalized_parts=[]
+    externally_finalized_units=[]
+    external_units={}
     if persistent and group_keys is not None:
         for group_index, part_ids in enumerate(group_part_ids):
             chapter, chunk = group_keys[group_index]
@@ -1793,43 +2412,111 @@ def synthesize_groups_streaming(
             if directory is None:
                 continue
             path = partials.part_path(directory, chapter, chunk)
-            if not path.exists():
-                continue
-            indexed = {} if index_rows is not None else None
-            handle, available = partials.open_for_resume(
-                path, group_hashes[group_index], config_key, _header(group_index), indexed
-            )
-            handle.close()
-            expected_keys = {part_idents[part_id] for part_id in part_ids}
-            if any(key not in expected_keys for key in available):
-                # 片段切分规则调整后，旧 .part 里可能残留原句的旧 part_index
-                # （例如合并了短旁白片段）；只丢弃切分不兼容的这一块，其余块照常续跑。
-                path.unlink(missing_ok=True)
-                continue
-            chunk_paths[group_index] = path
-            if index_rows is not None and indexed:
-                index_rows[group_index][path] = indexed
-            for part_id in part_ids:
-                meta = available.get(part_idents[part_id])
-                if meta is None:
+            available={}
+            legacy_handle=None
+            if durable:
+                if path.exists():
+                    legacy_handle,available=partials.open_legacy_readonly(
+                        path,group_hashes[group_index],config_key)
+            else:
+                if not path.exists():
                     continue
-                part_meta[part_id] = meta
-                part_ready[part_id] = True
-                cached_parts += 1
-                cached_part_events.append((group_index, part_chars[part_id], 0, 0))
-                group_remaining[group_index] -= 1
-                unit_id = part_units[part_id]
-                unit_remaining[unit_id] -= 1
-                if unit_remaining[unit_id] <= 0:
-                    done_sentences += 1
-                    done_chars += unit_chars[unit_id]
-                    cached_unit_events.append(
-                        (group_index, int(unit_chars[unit_id]), 0, 0)
-                    )
+                indexed = {} if index_rows is not None else None
+                handle, available = partials.open_for_resume(
+                    path, group_hashes[group_index], config_key, _header(group_index), indexed)
+                handle.close()
+                expected_keys = {part_idents[part_id] for part_id in part_ids}
+                if any(key not in expected_keys for key in available):
+                    # Legacy backend only; production shared checkpoint never mutates old .part.
+                    path.unlink(missing_ok=True)
+                    continue
+                chunk_paths[group_index]=path
+                if index_rows is not None and indexed:
+                    index_rows[group_index][path]=indexed
+            try:
+                for part_id in part_ids:
+                    meta=available.get(part_idents[part_id])
+                    if durable:
+                        ck=checkpoints[group_index]
+                        if saved_pending[group_index] is not None:
+                            pm=saved_pending[group_index].get(part_idents[part_id])
+                            if pm is not None and (pm["key"]!=part_keys[part_id]
+                                or pm["reuse_key"]!=reuse_keys[part_id]
+                                or int(pm["variant_slot"])!=variant_slots[part_id]):
+                                pm=None
+                        else:
+                            pm=ck.get(part_idents[part_id],part_keys[part_id],reuse_keys[part_id],
+                                      variant_slots[part_id])
+                        if pm is None and meta is not None and legacy_handle is not None:
+                            old_pcm=partials.read_part(legacy_handle,*meta)
+                            if len(old_pcm)==meta[1]:
+                                performance.checkpoint_event(produced=1,history=1,pcm_bytes=old_pcm.nbytes)
+                                pm=ck.put(part_idents[part_id],part_keys[part_id],reuse_keys[part_id],
+                                          variant_slots[part_id],old_pcm,seed=None)
+                                _record_checkpoint_commit(pm)
+                                performance.checkpoint_event(consumed=1)
+                        if pm is None:
+                            continue
+                        if pm.get("soft_pending"):
+                            register_soft(part_id,pm)
+                            # A durable accepted soft candidate supersedes a
+                            # hard failure row even after a restart.
+                            deferred_success(part_id)
+                            continue
+                        pool_meta[part_id]=pm
+                        meta=(0,int(pm["count"]))
+                    elif meta is None:
+                        continue
+                    else:
+                        part_meta[part_id]=meta
+                    part_ready[part_id] = True
+                    unit_id = part_units[part_id]
+                    external=(durable and retry_failures is not None and retry_phase=="retry"
+                              and soft_time_key(part_id) in retry_failures.soft_finalized_unreported)
+                    if external:
+                        # An earlier bounded tail window chose this exact
+                        # compatible alias, but has not counted its occurrence
+                        # in this group's task progress. Report once here.
+                        time_key=soft_time_key(part_id)
+                        retry_failures.soft_finalized_unreported.discard(time_key)
+                        engine_ms=soft_engine_times.pop(time_key,0.)
+                        dur_ms=meta[1]*1000/max(1,sample_rate)
+                        window_audio_ms+=dur_ms
+                        group_engine_ms[group_index]+=engine_ms
+                        externally_finalized_parts.append((group_index,part_chars[part_id],int(round(dur_ms)),int(round(engine_ms))))
+                        prev=external_units.get(unit_id,(0.,0.))
+                        external_units[unit_id]=(prev[0]+dur_ms,prev[1]+engine_ms)
+                    else:
+                        cached_parts += 1
+                        preexisting_counts[group_index]+=1
+                        cached_part_events.append((group_index, part_chars[part_id], 0, 0))
+                    group_remaining[group_index] -= 1
+                    unit_remaining[unit_id] -= 1
+                    if unit_remaining[unit_id] <= 0:
+                        done_sentences += 1
+                        done_chars += unit_chars[unit_id]
+                        if unit_id in external_units:
+                            audio_ms,engine_ms=external_units.pop(unit_id)
+                            externally_finalized_units.append((group_index,int(unit_chars[unit_id]),int(round(audio_ms)),int(round(engine_ms))))
+                        else:
+                            cached_unit_events.append((group_index,int(unit_chars[unit_id]),0,0))
+                    _retry_success(part_id, meta[1], from_checkpoint=True)
+            finally:
+                if legacy_handle is not None:
+                    legacy_handle.close()
 
-    performance.count(reused=cached_parts, scan_sec=time.perf_counter() - scan_started)
-    _report_parts(cached_part_events)
-    _report_units(cached_unit_events)
+    performance.count(reused=cached_parts, reused_checkpoint=cached_parts,
+                      scan_sec=time.perf_counter() - scan_started)
+    # Tail revisits the same chunks; those durable parts were accounted for
+    # during the first pass, not synthesized again.
+    if retry_failures is None or retry_phase != "retry":
+        _report_parts(cached_part_events)
+        _report_units(cached_unit_events)
+    for unit_id,(audio_ms,engine_ms) in external_units.items():
+        unit_audio_ms[unit_id]=unit_audio_ms.get(unit_id,0.)+audio_ms
+        unit_engine_ms[unit_id]=unit_engine_ms.get(unit_id,0.)+engine_ms
+    _report_parts(externally_finalized_parts)
+    _report_units(externally_finalized_units)
 
     # 空块（没有可合成片段）和复用后已经齐全的块直接产出，避免永远等不到。
     for group_index, remaining in enumerate(group_remaining):
@@ -1843,24 +2530,35 @@ def synthesize_groups_streaming(
 
     batch_size = max(1, settings.batch_size)
     # 先过滤断点，再按同一顺序查历史音频。复用后重新凑批，不留空槽。
-    missing_ids = [i for i, ready in enumerate(part_ready) if not ready]
+    missing_ids = [i for i, ready in enumerate(part_ready) if not ready and i in selected_parts and i not in soft_rows]
+    if measure_pipeline and retry_phase!="retry" and soft_rows:
+        performance.record_pipeline("soft_resume_pending",0,items=len(soft_rows))
+    if retry_failures is not None and soft_rows and retry_failures.on_change is not None:
+        retry_failures.on_change()
     missing_ids = [missing_ids[j] for j in _batch_order([part_texts[i] for i in missing_ids])]
-    if previous_parts and persistent:
-        for offset in range(0, len(missing_ids), batch_size):
-            if should_stop and should_stop():
-                return {"stopped": True, "parts": sum(part_ready), "groups": len(groups)}
-            candidates = missing_ids[offset:offset + batch_size]
-            hits = previous_parts([(i, part_groups[i], part_keys[i]) for i in candidates], sample_rate)
-            if not hits:
-                continue
-            performance.count(reused=len(hits))
-            for i, pcm in hits.items():
-                reused_counts[part_groups[i]] += 1
-                event, unit_event = _commit_part(i, pcm, 0)
-                _report_parts([(event[0], event[1], 0, 0)])
-                if unit_event:
-                    _report_units([unit_event])
-        missing_ids = [i for i in missing_ids if not part_ready[i]]
+    if retry_failures is not None:
+        if retry_phase == "retry":
+            missing_ids = [i for i in missing_ids if i in deferred_rows]
+        else:
+            missing_ids = [i for i in missing_ids if i not in deferred_rows]
+    aliases: dict[int, list[int]] = {}
+    if variant_limit:
+        leaders = {}
+        representative_ids = []
+        for i in missing_ids:
+            alias_key = reuse_keys[i]
+            if retry_phase == "retry" and retry_failures is not None:
+                # Never combine different remaining seed/budget schedules.
+                row = deferred_rows[i]
+                alias_key = (alias_key,tuple(row["seeds"]),row["budget"],
+                    bool(row.get("full_budget_recovery_pending")),int(row.get("full_budget_recovery_attempts",0)),
+                    bool(row.get("full_budget_retry_text")))
+            first = leaders.setdefault(alias_key, i)
+            if first == i:
+                representative_ids.append(i)
+            else:
+                aliases.setdefault(first, []).append(i)
+        missing_ids = representative_ids
 
     ledger = partials.RetryLedger(resolved_partial_dirs if persistent else [])
 
@@ -1870,7 +2568,244 @@ def synthesize_groups_streaming(
 
     def remember(indices, seed):
         if persistent:
-            ledger.update([retry_key(i) for i in indices], seed)
+            actual=set(indices)
+            if seed is not None:
+                for i in tuple(actual):
+                    actual.update(aliases.get(i,[]))
+            ledger.update([retry_key(i) for i in actual], seed)
+
+    def _consume_pending(values):
+        part_events, unit_events = [], []
+        found_soft=False
+        for j,meta,engine_ms,reused,cached,leader in values:
+            if part_ready[j]:
+                continue
+            if meta.get("soft_pending"):
+                register_soft(j,meta)
+                found_soft=True
+                time_key=soft_time_key(j)
+                soft_engine_times[time_key]=soft_engine_times.get(time_key,0.)+float(engine_ms)
+                deferred_success(j)
+                # Durable but not yet finalized: don't publish the block.
+                if reused:
+                    reused_counts[part_groups[j]]+=1
+                    performance.count(reused=1,reused_history=int(cached and j==leader),
+                                      reused_inflight=int(j!=leader))
+                continue
+            if reused:
+                reused_counts[part_groups[j]] += 1
+                performance.count(reused=1,reused_history=int(cached and j==leader),
+                                  reused_inflight=int(j!=leader))
+            if cached:
+                preexisting_counts[part_groups[j]]+=1
+            event, unit_event=_commit_part(j,None,engine_ms,pending_meta=meta)
+            part_events.append(event)
+            if unit_event:
+                unit_events.append(unit_event)
+            remember([j],None)
+        _report_parts(part_events)
+        _report_units(unit_events)
+        if found_soft and retry_failures is not None and retry_failures.on_change is not None:
+            retry_failures.on_change()
+
+    def _drain_pending(all=False):
+        if not durable:
+            return
+        started=_checkpoint_encoder.wait_ms
+        _checkpoint_encoder.drain(_consume_pending,all=all)
+        waited=_checkpoint_encoder.wait_ms-started
+        if waited>0:
+            performance.record_pipeline("checkpoint_drain_wait" if all else "checkpoint_enqueue_wait",waited)
+
+    def persist_checkpoint_batch(payloads):
+        # Only the formal full-book batch opts in. Each package contains
+        # independent lead PCM; aliases are committed only after their lead
+        # asset is checksum-verified and durable, never by concatenation.
+        tick=time.perf_counter()
+        records=[]; errors=[]; alias_requests=[]; alias_records=[]
+        def request(j,payload,asset_id=None):
+            ck=checkpoints[part_groups[j]]
+            return dict(checkpoint=ck.info,ident=part_idents[j],key=part_keys[j],
+                        reuse_key=reuse_keys[j],slot=variant_slots[j],pcm=payload["data"],
+                        seed=payload["seed"],raw_peak=payload["peak"],asset_id=asset_id,
+                        **({"soft":payload["soft"]} if payload.get("soft") is not None else {}))
+        def record(j,m,payload):
+            _record_checkpoint_commit(m)
+            i=payload["leader"];cached=payload["cached"]
+            reused=cached or j!=i
+            records.append((j,m,0 if reused else payload["engine_ms"],reused,cached,i))
+        pool=checkpoints[part_groups[payloads[0]["selected"][0]]].pool
+        if any(checkpoints[part_groups[j]].pool is not pool for p in payloads for j in p["selected"]):
+            raise RuntimeError("checkpoint batch must not cross independent asset pools")
+        lead_requests=[request(p["selected"][0],p,p["shared_asset"][0]) for p in payloads]
+        lead_results=pool.checkpoint_put_many(lead_requests)
+        for payload,result in zip(payloads,lead_results):
+            if isinstance(result,Exception):
+                errors.append(result)
+                continue
+            if not isinstance(result,dict):
+                raise RuntimeError("checkpoint batch returned invalid metadata")
+            lead=payload["selected"][0]
+            asset=result["asset_id"]
+            payload["shared_asset"][0]=asset
+            record(lead,result,payload)
+            for j in payload["selected"][1:]:
+                alias_requests.append(request(j,payload,asset));alias_records.append((j,payload))
+        # No re-encode for an alias. Reference transactions are bounded and
+        # revalidate the same independently verified immutable blob.
+        for offset in range(0,len(alias_requests),8):
+            metas=pool.checkpoint_put_many(alias_requests[offset:offset+8],batch_codec=False)
+            for (j,payload),result in zip(alias_records[offset:offset+8],metas):
+                if isinstance(result,Exception):
+                    errors.append(result)
+                else:
+                    record(j,result,payload)
+        performance.record_pipeline("checkpoint_persist",(time.perf_counter()-tick)*1000,
+                                    items=len(records),bytes=sum(p["data"].nbytes for p in payloads))
+        if errors:
+            # Good occurrences have already committed and stay resumable.
+            # The first actual error still stops this task rather than falsely
+            # publishing an incomplete chunk or silently losing diagnostics.
+            raise errors[0]
+        return records
+
+    def commit_shared(i, pcm, engine_ms, part_events, unit_events, cached=False, seed=None,soft=None):
+        todo=[j for j in [i,*aliases.get(i,[])] if not part_ready[j]]
+        if durable and todo:
+            source=np.asarray(pcm,dtype=np.float32)
+            peak=float(np.max(np.abs(source))) if source.size else 0.
+            shared_asset=[None]
+            # Very large alias fanout must not sidestep the occurrence limit.
+            # A full partition drains before the next one uses its known id.
+            for offset in range(0,len(todo),_checkpoint_encoder.max_items):
+                selected=todo[offset:offset+_checkpoint_encoder.max_items]
+                started=_checkpoint_encoder.wait_ms
+                _checkpoint_encoder.wait_capacity(source.nbytes,len(selected),_consume_pending)
+                data=source.copy()  # allocate only after bounded capacity is available
+
+                def persist(selected=selected,data=data):
+                    tick=time.perf_counter()
+                    records=[]
+                    asset_id=shared_asset[0]
+                    for j in selected:
+                        ck=checkpoints[part_groups[j]]
+                        meta=ck.put(part_idents[j],part_keys[j],reuse_keys[j],variant_slots[j],
+                                    data,seed=seed,raw_peak=peak,asset_id=asset_id,
+                                    **({"soft":soft} if soft is not None else {}))
+                        asset_id=meta["asset_id"]
+                        shared_asset[0]=asset_id
+                        _record_checkpoint_commit(meta)
+                        reused=cached or j!=i
+                        records.append((j,meta,0 if reused else engine_ms,reused,cached,i))
+                    performance.record_pipeline("checkpoint_persist",(time.perf_counter()-tick)*1000,
+                                                items=len(records),bytes=data.nbytes)
+                    return records
+
+                counters=dict(parts=len(selected),qc_generated=int(not cached and i in selected),
+                              history=int(cached and i in selected),aliases=sum(j!=i for j in selected))
+                ck0=checkpoints[part_groups[selected[0]]]
+                can_batch=(retry_failures is not None and not live_mode and retry_targets is None
+                           and _checkpoint_encoder.batch_size>1 and hasattr(ck0,"info")
+                           and callable(getattr(getattr(ck0,"pool",None),"checkpoint_put_many",None))
+                           and all(hasattr(checkpoints[part_groups[j]],"info")
+                                   and checkpoints[part_groups[j]].pool is ck0.pool for j in selected))
+                if can_batch:
+                    payload=dict(selected=selected,data=data,leader=i,seed=seed,peak=peak,
+                                 cached=cached,engine_ms=engine_ms,shared_asset=shared_asset,soft=soft)
+                    _checkpoint_encoder.submit_batched(payload,persist_checkpoint_batch,data.nbytes,
+                                                       _consume_pending,**counters)
+                else:
+                    _checkpoint_encoder.submit(persist,data.nbytes,_consume_pending,**counters)
+                waited=_checkpoint_encoder.wait_ms-started
+                if waited>0:
+                    performance.record_pipeline("checkpoint_enqueue_wait",waited)
+            return
+        for j in todo:
+            reused = cached or j != i
+            if reused:
+                reused_counts[part_groups[j]] += 1
+                performance.count(reused=1, reused_history=int(cached and j == i),
+                                  reused_inflight=int(j != i))
+            if cached:
+                preexisting_counts[part_groups[j]]+=1
+            event, unit_event = _commit_part(j, pcm, 0 if reused else engine_ms)
+            part_events.append(event)
+            if unit_event:
+                unit_events.append(unit_event)
+
+    if defer_soft and retry_phase=="first_pass" and variant_limit and not cache_only:
+        # Reuse a compatible provisional sentence across outer windows of this
+        # task without exposing it as a final historical candidate. Never
+        # borrow another seed schedule, voice/config, profile, or pool.
+        for i in missing_ids:
+            if should_stop and should_stop():break
+            if ledger.get(retry_key(i)) is not None:continue
+            base=(int(params.seed)+variant_slots[i])%(2**32) if params.seed is not None else None
+            source=retry_failures.soft_source_map.get(soft_source_key(i,base))
+            if source is None:continue
+            todo=[j for j in [i,*aliases.get(i,[])] if not part_ready[j] and j not in soft_rows]
+            if not todo or any(ledger.get(retry_key(j)) is not None for j in todo):continue
+            ck=checkpoints[part_groups[i]]
+            if any(checkpoints[part_groups[j]].pool is not ck.pool for j in todo):continue
+            targets=[dict(checkpoint=checkpoints[part_groups[j]].info,ident=part_idents[j],
+                         key=part_keys[j],reuse_key=reuse_keys[j],slot=variant_slots[j],base_seed=base)
+                     for j in todo]
+            tick=time.perf_counter()
+            metas=ck.pool.link_slow_candidate(source,targets)
+            performance.checkpoint_event(produced=len(metas),aliases=len(metas))
+            for meta in metas:_record_checkpoint_commit(meta)
+            _consume_pending([(j,meta,0.,True,False,-1) for j,meta in zip(todo,metas)])
+            performance.checkpoint_event(consumed=len(metas))
+            if measure_pipeline:performance.record_pipeline("checkpoint_persist",(time.perf_counter()-tick)*1000,items=len(metas))
+        missing_ids=[i for i in missing_ids if i not in soft_rows]
+
+    if previous_parts and persistent:
+        for offset in range(0, len(missing_ids), batch_size):
+            if should_stop and should_stop():
+                _drain_pending(all=True)
+                return {"stopped": True, "parts": sum(part_ready), "groups": len(groups), **_retry_result()}
+            candidates = missing_ids[offset:offset + batch_size]
+            hits = previous_parts([(i, part_groups[i], part_keys[i]) for i in candidates], sample_rate)
+            semantic_lookup = getattr(previous_parts, "semantic", None)
+            if variant_limit and semantic_lookup:
+                hits.update(semantic_lookup([(i, part_groups[i], reuse_keys[i])
+                                            for i in candidates if i not in hits], sample_rate))
+            alternate = getattr(previous_parts,"alternate",None)
+            if live_mode and variant_limit and alternate:
+                requests=[(i,part_groups[i],base_legacy_keys[i],spoken_hashes[i],variant_slots[i])
+                          for i in candidates if i not in hits]
+                for i,(pcm,slot) in alternate(requests,sample_rate).items():
+                    slot=int(slot)
+                    if i not in candidates or i in hits or not 0<=slot<variant_limit:
+                        continue
+                    # An existing valid different variant is still that variant:
+                    # persist its true keys/slot, never relabel it as the requested seed.
+                    for j in [i,*aliases.get(i,[])]:
+                        variant_slots[j]=slot
+                        part_keys[j]=variation_key(base_legacy_keys[j],slot)
+                        reuse_keys[j]=hashlib.sha256(f"spoken-v1:{spoken_hashes[j]}:{slot}".encode()).hexdigest()
+                    hits[i]=pcm
+            legacy_variants = getattr(previous_parts, "legacy_variants", None)
+            if variant_limit and legacy_variants:
+                # Only unassigned variant slots. Reuse exact historical identity
+                # before generating fresh audio; the callback selects distinct PCM.
+                requests = [(i, part_groups[i], base_legacy_keys[i], variant_slots[i])
+                            for i in candidates if i not in hits and variant_slots[i] > 0]
+                if requests:
+                    hits.update(legacy_variants(requests, sample_rate))
+            for i, pcm in hits.items():
+                part_events, unit_events = [], []
+                commit_shared(i, pcm, 0, part_events, unit_events, cached=True)
+                _report_parts(part_events)
+                _report_units(unit_events)
+        _drain_pending(all=True)
+        missing_ids = [i for i in missing_ids if not part_ready[i]]
+
+    if cache_only:
+        if rejected and on_failed_group is not None:
+            _report_rejected()
+        return {"stopped":False,"parts":sum(part_ready),"groups":len(groups),
+                "failed":len(selected_rejections()),"cache_miss_parts":len(missing_ids)+sum(i in selected_parts for i in soft_rows),**_retry_result()}
 
     previous = {}
     if persistent and ledger:
@@ -1879,11 +2814,41 @@ def synthesize_groups_streaming(
             if last is not None:
                 previous[i] = last
     order = missing_ids
-    # 已失败项排到最后，恢复时从上次实际尝试的种子之后开始。
-    if previous:
-        order.sort(key=previous.__contains__)
-    reused = total_parts - len(order)
-    total_batches = (len(order) + batch_size - 1) // batch_size
+    # Preserve per-variant seeds and independently resume each failed item's
+    # actual last seed. The original duration sort is stable within each group.
+    def same_seed_recovery(i):
+        return bool(retry_failures is not None and retry_phase=="retry" and
+                    deferred_rows[i].get("full_budget_recovery_pending"))
+
+    def charged_attempts(row):
+        # Full official budget at the same seed is one real physical trial,
+        # but not a consumed *new seed* retry slot.
+        return len(row["seeds"])-int(row.get("full_budget_recovery_attempts",0))
+
+    def exhausted_retry(row):
+        return not row.get("full_budget_recovery_pending") and charged_attempts(row)>row["budget"]
+
+    def batch_seed(i):
+        if retry_failures is not None and retry_phase == "retry":
+            base = deferred_rows[i]["seeds"][-1]
+            return base if same_seed_recovery(i) or base is None else (int(base)+1) % (2**32)
+        if i in previous:
+            return (int(previous[i]) + 1) % (2**32)
+        return (int(params.seed) + variant_slots[i]) % (2**32) if params.seed is not None else None
+
+    def queue_key(i):
+        return (variant_slots[i],i in previous,-1 if batch_seed(i) is None else batch_seed(i),same_seed_recovery(i))
+
+    order.sort(key=queue_key)
+    slot_ends = {}
+    for j, i in enumerate(order):
+        slot_ends[queue_key(i)] = j + 1
+    reused = sum(part_ready)
+    total_batches = 0
+    first = 0
+    for end in slot_ends.values():
+        total_batches += sum(1 for _ in _safe_slots(order[first:end], part_texts, batch_size, engine.name))
+        first = end
     stopped = False
     done_parts = reused
     done_batches = 0
@@ -1898,12 +2863,124 @@ def synthesize_groups_streaming(
             logger.debug("synth batch callback failed", exc_info=True)
 
     terminal = []
+    terminal_count = 0
+    logged_groups = set()
 
-    def flush_failures(limit=None):
-        nonlocal stopped
-        pending = failures[:limit]
-        seed = max((r["seed"] for r in pending if r["seed"] is not None), default=None)
-        retry_params = replace(params, seed=seed)
+    def _report_terminal(rec):
+        part_id = rec["index"]
+        g = part_groups[part_id]
+        sentence, piece = part_idents[part_id]
+        issues = list(rec["last_report"].issues)
+        reason = ", ".join(issues) or "quality_error"
+        detail = dict(sentence_index=sentence, part_index=piece, reason=reason,
+                      attempts=len(rec["seeds"]), retry_count=max(0,len(rec["seeds"])-1),
+                      seeds=list(rec["seeds"]), engine_error=rec.get("engine_error"),
+                      failed_path=rec.get("failed_path", ""),
+                      text=str(rec["text"])[:100], raw_text=str(groups[g][sentence])[:100],
+                      metrics=dict(rec["last_report"].metrics),
+                      message=f"合成质检失败（{reason}）：{rec['text'][:100]}")
+        # Log diagnostic WAVs for the first failure in each block, bounded per window.
+        if g not in logged_groups and len(logged_groups) < 20 and rec["first_piece"] is not None and rec["last_piece"] is not None:
+            logged_groups.add(g)
+            try:
+                _raise_quality_failure(rec["text"], rec["voice"], engine, speed, sample_rate, params,
+                    reports=rec["reports"], seeds=rec["seeds"], first_piece=rec["first_piece"],
+                    last_piece=rec["last_piece"], last_report=rec["last_report"])
+            except quality.QualityError as exc:
+                detail.update(message=str(exc), failed_path=exc.failed_path)
+        if rec.get("retry_identity") is not None:
+            detail["retry_identity"] = rec["retry_identity"]
+        on_failed_group(g, detail)
+
+    def report_exhausted(i, row):
+        nonlocal terminal_count
+        for j in [i,*aliases.get(i,[])]:
+            detail_row = deferred_rows.get(j,row)
+            report = quality.QualityReport(False,detail_row["issues"],detail_row["metrics"])
+            rec = dict(index=j,text=part_texts[j],voice=part_voices[j],
+                       last_report=report,reports=[report],seeds=detail_row["seeds"],
+                       engine_error=detail_row.get("engine_error"),
+                       failed_path=detail_row.get("failed_path",""),
+                       first_piece=None,last_piece=None,retry_identity=deferred_keys[j])
+            if on_failed_group is None:
+                raise quality.QualityError("Deferred retry failed",report,text=part_texts[j])
+            _report_terminal(rec)
+            retry_failures.remove(deferred_keys[j])
+            terminal_count += 1
+        performance.count(abnormal=1)
+
+    def defer_hard(i, record):
+        # A row exists only after an actual engine/QC failure, never for
+        # unattempted work. Keep each alias's occurrence and exact seed history.
+        records = {};diagnostic_links=[]
+        try:
+            diagnostic,capture_status=retry_failures.prepare_audio(record.get("piece"),sample_rate,
+                record["text"],",".join(record["report"].issues),1+len(aliases.get(i,[])))
+        except Exception:
+            logger.warning("failed-audio diagnostic admission unavailable",exc_info=True)
+            diagnostic,capture_status=None,"write_failed"
+        for j in [i,*aliases.get(i,[])]:
+            old = deferred_rows.get(j)
+            seeds = list(old["seeds"]) if old is not None else []
+            seeds.append(record["seed"])
+            row = dict(seeds=seeds,budget=old["budget"] if old else quality.seed_retries(),
+                       issues=list(record["report"].issues),metrics=dict(record["report"].metrics),
+                       engine_error=record.get("engine_error"),failed_path=record.get("failed_path") or (old or {}).get("failed_path",""),
+                       audio_capture_status=capture_status,
+                       approval_context=dict(checkpoint=dict(checkpoints[part_groups[j]].info),
+                         key=part_keys[j],reuse_key=reuse_keys[j],slot=variant_slots[j],text=part_texts[j]))
+            chain=(old or {}).get("diagnostic_chain")
+            if diagnostic is not None:
+                # Each occurrence owns an independent diagnostic chain; the
+                # worker links them to one physical PCM file. If later tails
+                # separate the aliases, one cannot overwrite another's audio.
+                chain=chain or uuid.uuid4().hex
+                diagnostic_links.append((chain,len(seeds),record["seed"]))
+            if chain:row["diagnostic_chain"]=chain
+            if old is None and retry_phase=="first_pass" and record.get("full_budget_recovery"):
+                # An actual rolling Graph capacity cap, not the sentence's
+                # true generation limit. Defer one earlier engine-rescue
+                # behavior to the whole-task tail without spending a new seed.
+                row.update(full_budget_recovery_pending=True,full_budget_recovery_attempts=0,
+                           full_budget_retry_text=bool(record.get("input_retry_text")))
+            elif old is not None and "full_budget_recovery_pending" in old:
+                row.update(full_budget_recovery_pending=False,
+                           full_budget_recovery_attempts=int(old.get("full_budget_recovery_attempts",0))+
+                              int(bool(old.get("full_budget_recovery_pending"))),
+                           full_budget_retry_text=bool(old.get("full_budget_retry_text")))
+            records[deferred_keys[j]] = row
+            deferred_rows[j] = row
+        try:retry_failures.put_many(records)
+        except BaseException:
+            if diagnostic is not None:retry_failures.audio_capture.cancel(diagnostic)
+            raise
+        if diagnostic is not None:retry_failures.audio_capture.submit(diagnostic,diagnostic_links)
+        # First pass never blocks new text on retry; final report starts at tail.
+        if retry_phase == "retry" and exhausted_retry(deferred_rows[i]):
+            report_exhausted(i,deferred_rows[i])
+
+    if retry_failures is not None and retry_phase == "retry":
+        exhausted = [i for i in order if exhausted_retry(deferred_rows[i])]
+        for i in exhausted:
+            report_exhausted(i,deferred_rows[i])
+        if exhausted:
+            exhausted_set = set(exhausted)
+            order = [i for i in order if i not in exhausted_set]
+            slot_ends = {}
+            for j,i in enumerate(order):
+                slot_ends[queue_key(i)] = j+1
+            total_batches = 0
+            first = 0
+            for end in slot_ends.values():
+                total_batches += sum(1 for _ in _safe_slots(order[first:end],part_texts,batch_size,engine.name))
+                first = end
+
+    def flush_failures(selected=None,reason="tail",preserve_only=False):
+        nonlocal stopped, terminal_count
+        pending = list(failures) if selected is None else list(selected)
+        if not pending:return
+        selection_started=time.perf_counter()
+        retry_params = params
         failure_by_index = {int(rec["index"]): rec for rec in pending}
 
         def record_attempt(indices, seed, elapsed_ms):
@@ -1912,32 +2989,61 @@ def synthesize_groups_streaming(
             for i in indices:
                 failure_by_index[i]["engine_share_ms"] += elapsed_ms / len(indices)
             remember(indices, seed)
+            if retry_failures is not None and retry_phase == "retry":
+                retry_failures.attempted += sum(1+len(aliases.get(i,[])) for i in indices)
 
-        resolved, _retry_attempts, retry_stopped = _retry_failed_pieces(
-            pending,
-            engine,
-            speed=speed,
-            sample_rate=sample_rate,
-            params=retry_params,
-            on_attempt=record_attempt,
-            deferred=terminal,
-            batch_size=batch_size,
-            wait_interactive=True,
-            should_stop=should_stop,
-            on_qc_failure=_report_qc_failure,
-        )
+        failed_now = []
+        resolved_seeds={}
+        if preserve_only:
+            # Under genuine system-RAM pressure, the original candidate is
+            # already hard-QC-approved. Keep its recorded seed and do not
+            # allocate another GPU output to choose a faster reading.
+            resolved={rec["index"]:rec["piece"] for rec in pending if rec["mode"]=="slow"}
+            resolved_seeds={rec["index"]:rec["seed"] for rec in pending if rec["mode"]=="slow"}
+            retry_stopped=False
+        else:
+            resolved, _retry_attempts, retry_stopped = _retry_failed_pieces(
+                pending,
+                engine,
+                speed=speed,
+                sample_rate=sample_rate,
+                params=retry_params,
+                on_attempt=record_attempt,
+                deferred=failed_now,
+                resolved_seeds=resolved_seeds,
+                batch_size=batch_size,
+                wait_interactive=not interactive_priority,
+                should_stop=should_stop,
+                on_qc_failure=_report_qc_failure,
+                keep_valid_on_stop=retry_failures is not None,
+                measure_pipeline=measure_pipeline,
+            )
+        retry_delivery_started=time.perf_counter()
+        if measure_pipeline:
+            performance.set_pipeline_phase("producer","quality_delivery")
+        terminal_count += sum(1 + len(aliases.get(r["index"], [])) for r in failed_now)
+        if on_failed_group is not None:
+            for rec in failed_now:
+                _report_terminal(rec)
+                for alias in aliases.get(rec["index"], []):
+                    _report_terminal(dict(rec, index=alias))
+        elif failed_now and not terminal:
+            terminal.append(failed_now[0])
         retry_part_events: list[tuple[int, int, int, int]] = []
         retry_unit_events: list[tuple[int, int, int, int]] = []
+        if retry_stopped and retry_failures is not None:
+            for rec in pending:
+                if rec.get("mode") == "slow" and rec["index"] not in resolved:
+                    resolved[rec["index"]] = rec["piece"]
+                    resolved_seeds[rec["index"]] = rec["seed"]
         for part_id, piece in resolved.items():
             rec = failure_by_index[part_id]
-            part_event, unit_event = _commit_part(
-                part_id, piece, float(rec.get("engine_share_ms") or 0.0)
-            )
-            retry_part_events.append(part_event)
-            if unit_event is not None:
-                retry_unit_events.append(unit_event)
-        remember(resolved, None)
-        del failures[:len(pending)]
+            commit_shared(part_id, piece, float(rec.get("engine_share_ms") or 0.0),
+                          retry_part_events, retry_unit_events,seed=resolved_seeds.get(part_id))
+        if not durable:
+            remember(resolved, None)
+        selected_indices=set(failure_by_index)
+        failures[:]=[rec for rec in failures if rec["index"] not in selected_indices]
         performance.pending(len(failures))
         _report_parts(retry_part_events)
         _report_units(retry_unit_events)
@@ -1953,20 +3059,45 @@ def synthesize_groups_streaming(
                 )
             except Exception:  # noqa: BLE001
                 logger.debug("synth stats callback failed", exc_info=True)
+        if measure_pipeline:
+            performance.record_pipeline("retry_result_delivery",
+                                        (time.perf_counter()-retry_delivery_started)*1000,
+                                        items=len(resolved))
+            # These are reason subsets, not additional serial wall time.
+            slow_count=sum(rec.get("mode")=="slow" for rec in pending)
+            if slow_count:
+                performance.record_pipeline("slow_preserve_ram" if preserve_only else "slow_select_"+reason,
+                                            (time.perf_counter()-selection_started)*1000,items=slow_count)
 
     _report_batches()
-    start = 0
-    while start < len(order):
-        if should_stop is not None and should_stop():
-            stopped = True
-            break
-        slot = order[start : start + batch_size]
-        if (engine.name == "qwen3tts" and batch_size > 1 and performance.enabled("continuous")
-                and performance.enabled("incremental_penalty") and start + 2 * batch_size <= len(order)):
-            pair = order[start:start + 2 * batch_size]
-            if all(not part_ready[i] and len(part_texts[i]) <= 24
-                   and (part_voices[i].design or {}).get("speaker") for i in pair):
-                slot = pair
+    qc_queue = quality_pipeline.OrderedQualityQueue() if measure_pipeline and quality_pipeline.enabled() else None
+    # All history/dedup/variant decisions were made before either lane starts.
+    # GPU scheduling reads only this immutable set/key/seed plan, never the
+    # mutable checkpoint, failure, ledger or progress state owned by delivery.
+    planned_ready=frozenset(i for i,ready in enumerate(part_ready) if ready)
+    planned_queue_keys={i:queue_key(i) for i in order}
+    planned_seeds={i:batch_seed(i) for i in order}
+    planned_recovery={i:same_seed_recovery(i) for i in order}
+    stream_enabled=bool(defer_soft and retry_phase=="first_pass" and qc_queue is not None
+        and engine.name=="qwen3tts" and batch_size>1 and performance.enabled("continuous")
+        and performance.enabled("incremental_penalty")
+        and refill_windows.cross_window_enabled()
+        and callable(getattr(engine,"synthesize_batch_stream",None)))
+    # These are original safe planned-batch equivalents, not a count of
+    # physical stream/decoder calls. A small completion packet must not
+    # round up into an extra batch or inflate the planned total.
+    stream_plan_ids={}
+    stream_plan_left=[]
+    if stream_enabled:
+        first=0
+        for end in slot_ends.values():
+            for planned in _safe_slots(order[first:end],part_texts,batch_size,engine.name):
+                index=len(stream_plan_left)
+                stream_plan_left.append(len(planned))
+                stream_plan_ids.update((i,index) for i in planned)
+            first=end
+
+    def report_batch_groups(slot):
         if on_batch_groups is not None:
             try:
                 batch_groups: list[int] = []
@@ -1979,80 +3110,90 @@ def synthesize_groups_streaming(
                 on_batch_groups(batch_groups)
             except Exception:  # noqa: BLE001
                 logger.debug("synth batch groups callback failed", exc_info=True)
-        missing = [i for i in slot if not part_ready[i]]
+
+    def slow_candidate_state():
+        return len(failures),sum(int(np.asarray(r["piece"]).nbytes) for r in failures if r.get("piece") is not None)
+
+    def deliver_window(slot,missing,outcomes,seed,batch_engine_ms,window_stopped):
+        # This is the ONLY owner of mutable sentence/alias/manifest/ledger
+        # state while the async lane is active. GPU work is never called here.
+        nonlocal done_batches,done_parts,window_synth_ms
+        completed_in_slot=len(outcomes)
+        delivery_started=time.perf_counter() if measure_pipeline and missing else None
+        quality_ms=0.
+        quality_items=0
+        if qc_queue:
+            report_batch_groups(slot)
         if missing:
-            while interactive_pending():
-                time.sleep(0.02)
-            group_jobs = [
-                (_retry_text(part_texts[i]) if i in previous else part_texts[i], part_voices[i])
-                for i in missing
-            ]
-            batch_params = params
-            if params.seed is not None and previous:
-                last = max((previous[i] for i in missing if i in previous), default=None)
-                if last is not None:
-                    batch_params = replace(params, seed=last + 1)
-            t0 = time.perf_counter()
-            try:
-                batch_pieces = engine.synthesize_batch(
-                    group_jobs,
-                    speed=speed,
-                    sample_rate=sample_rate,
-                    sampling=batch_params,
-                )
-            except MemoryError:
-                raise
-            except Exception:
-                batch_pieces = [
-                    engine.synthesize(
-                        text,
-                        part_voice,
-                        speed=speed,
-                        sample_rate=sample_rate,
-                        sampling=batch_params,
-                    )
-                    for text, part_voice in group_jobs
-                ]
-            batch_engine_ms = (time.perf_counter() - t0) * 1000
-            initial_durations_ms = [
-                len(piece) / max(1, sample_rate) * 1000 for piece in batch_pieces
-            ]
-            total_batch_audio_ms = sum(initial_durations_ms) or 1.0
+            initial_durations_ms = [len(piece)/max(1,sample_rate)*1000 if piece is not None else 0.
+                                    for _,piece,_ in outcomes]
+            # Failed generation has no audio duration. Allocate a fallback
+            # share of measured time so diagnostics don't report zero cost.
+            average_ms = (sum(initial_durations_ms)/max(1,sum(d>0 for d in initial_durations_ms))) or 1.
+            weights = [d if d>0 else average_ms for d in initial_durations_ms]
+            total_batch_audio_ms = sum(weights) or 1.
             window_synth_ms += batch_engine_ms
             batch_unit_events: list[tuple[int, int, int, int]] = []
             batch_part_events: list[tuple[int, int, int, int]] = []
             failed_before = len(failures)
-            for i, piece, dur_ms in zip(missing, batch_pieces, initial_durations_ms):
+            for (j, piece, error), dur_ms in zip(outcomes, weights):
+                i = missing[j]
+                if retry_failures is not None and retry_phase == "retry":
+                    retry_failures.attempted += 1 + len(aliases.get(i,[]))
+                    performance.count(retried=1)
                 engine_share_ms = batch_engine_ms * dur_ms / total_batch_audio_ms
                 performance.count(parts=1)
-                report = quality.check_audio(piece, sample_rate, part_texts[i])
+                t_qc=time.perf_counter()
+                report = (_generation_failure_report(error) if error is not None else
+                          quality.check_audio(piece, sample_rate, part_texts[i]))
                 slow_rate = None
                 if report.ok:
                     slow_rate = _slow_rate(piece, part_texts[i], sample_rate)
+                if error is None:
+                    quality_ms+=(time.perf_counter()-t_qc)*1000
+                    quality_items+=1
                 if report.ok and slow_rate is None:
-                    part_event, unit_event = _commit_part(
-                        i, piece, engine_share_ms
-                    )
-                    batch_part_events.append(part_event)
-                    if unit_event is not None:
-                        batch_unit_events.append(unit_event)
+                    commit_shared(i, piece, engine_share_ms, batch_part_events, batch_unit_events,seed=seed)
                 else:
                     performance.count(failed_sec=engine_share_ms / 1000)
                     _report_qc_failure()
-                    failures.append(
-                        {
+                    record = {
                             "index": i,
-                            "seed": batch_params.seed,
+                            "seed": seed,
                             "text": part_texts[i],
                             "voice": part_voices[i],
                             "piece": piece,
                             "report": report,
+                            "engine_error": str(error) if error is not None else None,
+                            "failed_path": getattr(error,"failed_path","") if error is not None else "",
                             "engine_share_ms": engine_share_ms,
                             "mode": "slow" if report.ok else "hard",
                             "rate": slow_rate,
+                            "full_budget_recovery":_capacity_recovery_required(error),
+                            "input_retry_text":i in previous,
                         }
-                    )
-            remember([r["index"] for r in failures[failed_before:]], batch_params.seed)
+                    if retry_failures is not None and not report.ok:
+                        defer_hard(i,record)
+                    else:
+                        if retry_failures is not None and retry_phase == "retry":
+                            # A hard failure may now yield a valid but slow
+                            # candidate. Keep the old best-candidate policy and
+                            # only spend the remaining original hard budget.
+                            old = deferred_rows[i]
+                            record["seed_history"] = list(old["seeds"])+[seed]
+                            record["budget"] = max(0,old["budget"]-charged_attempts(old)+
+                                                   int(bool(old.get("full_budget_recovery_pending"))))
+                        # A slow candidate with zero remaining retry budget
+                        # already passed hard QC; commit it immediately.
+                        budget=int(record.get("budget",quality.slow_retries())) if report.ok else 0
+                        if report.ok and budget<=0:
+                            commit_shared(i,piece,engine_share_ms,batch_part_events,batch_unit_events,seed=seed)
+                        elif report.ok and defer_soft:
+                            commit_shared(i,piece,engine_share_ms,batch_part_events,batch_unit_events,seed=seed,
+                                          soft={"budget":budget,"rate":slow_rate,"assessment":_slow_assessment(slow_rate,report)})
+                        else:
+                            failures.append(record)
+            remember([r["index"] for r in failures[failed_before:]], seed)
             remember([i for i in missing if i in previous and part_ready[i]], None)
             performance.pending(len(failures))
             _report_parts(batch_part_events)
@@ -2067,23 +3208,585 @@ def synthesize_groups_streaming(
                     )
                 except Exception:  # noqa: BLE001
                     logger.debug("synth stats callback failed", exc_info=True)
-        start += len(slot)
-        done_parts = reused + start
-        done_batches += (len(slot) + batch_size - 1) // batch_size
+        _drain_pending()
+        done_parts = sum(part_ready)
+        if stream_enabled:
+            for j,_,_ in outcomes:
+                planned=stream_plan_ids.pop(missing[j],None)
+                if planned is not None:
+                    stream_plan_left[planned]-=1
+                    done_batches+=int(stream_plan_left[planned]==0)
+        else:
+            done_batches += ((completed_in_slot if window_stopped else len(slot)) + batch_size - 1) // batch_size
         _report_batches()
         if progress is not None:
             try:
                 progress(done_parts, total_parts)
             except Exception:  # noqa: BLE001
                 logger.debug("synth progress callback failed", exc_info=True)
-        while len(failures) >= batch_size and not stopped:
-            flush_failures(batch_size)
-        if failures and not stopped and done_batches % 16 == 0:
-            flush_failures()
-        if stopped:
-            break
+        if delivery_started is not None:
+            if quality_items:
+                performance.record_pipeline("quality_check",quality_ms,items=quality_items)
+            performance.record_pipeline("quality_delivery",(time.perf_counter()-delivery_started)*1000,
+                                        items=completed_in_slot)
+
+        slow_parts,slow_bytes=slow_candidate_state()
+        # No periodic 16-batch barrier: only a genuinely full compatible
+        # retry slot or the retained-PCM memory limit can interrupt normal
+        # inference. The final scoped remainder is selected after the tail.
+        request=(int(bool(_retry_selection_slot(failures,batch_size,engine.name,params.seed,full_only=True))) |
+                 (4 if qc_queue and slow_bytes>=qc_queue.slow_limit else 0))
+        return request,slow_parts,slow_bytes
+
+    def flush_slow_candidates(request=0):
+        # Only on the GPU producer, after the CPU owner is joined/drained.
+        nonlocal stopped
+        if should_stop is not None and should_stop():
+            stopped=True
+        while failures and not stopped:
+            slot=_retry_selection_slot(failures,batch_size,engine.name,params.seed,full_only=True)
+            if not slot:break
+            flush_failures(slot,reason="full")
+        limit=qc_queue.slow_limit if qc_queue else quality_pipeline.slow_limit_for_available_ram()
+        slow_bytes=slow_candidate_state()[1] if failures else 0
+        if failures and not stopped and slow_bytes>=limit:
+            # Genuine retained-memory pressure only. Select the fullest
+            # compatible seed group(s) to a lower water mark so a few newly
+            # slow rows cannot trigger a succession of tiny memory flushes.
+            low_water=int(limit*.75)
+            while failures and not stopped and slow_candidate_state()[1]>low_water:
+                slot=_retry_selection_slot(failures,batch_size,engine.name,params.seed,full_only=False)
+                if not slot:break
+                jobs=[(rec["text"],rec["voice"]) for rec in slot]
+                safe=quality_pipeline.slow_retry_has_ram(jobs,sample_rate,speed,engine.name)
+                if not safe:
+                    approved=[rec for rec in slot if rec.get("mode")=="slow" and rec["piece"] is not None]
+                    if not approved:break
+                    flush_failures(approved,reason="memory",preserve_only=True)
+                else:
+                    flush_failures(slot,reason="memory")
+        if qc_queue:
+            qc_queue.candidates(*slow_candidate_state())
+
+    def maybe_select_slow():
+        if qc_queue:
+            qc_queue.reap()
+            request=qc_queue.take_slow_request()
+            if qc_queue.slow_pressure():request|=4
+            if request:
+                qc_queue.clear_reservation()
+                qc_queue.drain("slow")
+                request|=qc_queue.take_slow_request()
+                flush_slow_candidates(request)
+                return True
+        return False
+
+    def stream_text(i):
+        return _retry_text(part_texts[i]) if i in previous else part_texts[i]
+
+    def compatible_stream_cohorts(bucket):
+        # Leave the proven old adaptive final partial-pack merge untouched.
+        # Only longer cohorts justify a new persistent engine session, and
+        # only exact resolved voice/style, known seed and safe padded width
+        # may share one session. Other rows retain the old path/order.
+        minimum=batch_size*(refill_windows.configured_packs()+1)
+        budget=_padded_budget(engine.name)
+        cohorts={}
+        for i in bucket:
+            d=part_voices[i].design or {}
+            speaker=d.get("speaker")
+            if (i in planned_ready or planned_seeds[i] is None or not speaker or
+                    budget is not None and len(stream_text(i))*batch_size>budget):
+                continue
+            v=part_voices[i]
+            key=(v.voice_id,v.content_hash,speaker,d.get("instruct") or "",planned_seeds[i],planned_queue_keys[i])
+            cohorts.setdefault(key,[]).append(i)
+        score=_duration_score if performance.enabled("duration_sort") else len
+        return [sorted(ids,key=lambda i:score(stream_text(i)),reverse=True)
+                for ids in cohorts.values() if len(ids)>=minimum]
+
+    class StreamJobs(Sequence):
+        # The existing planner owns text/voice metadata; no duplicate
+        # whole-book prepared token or audio list is given to the engine.
+        def __init__(self,ids):self.ids=ids
+        def __len__(self):return len(self.ids)
+        def __getitem__(self,index):
+            if isinstance(index,slice):return [self[k] for k in range(*index.indices(len(self)))]
+            i=self.ids[index]
+            return stream_text(i),part_voices[i]
+
+    def run_stream_cohort(ids):
+        """Deliver immutable result packets from one stable seed/style cohort.
+
+        A model-lock yield for a live request resumes only the unadmitted
+        suffix. The old bounded path may take over only that suffix (or an
+        explicit pre-admission refusal), never already observed rows.
+        """
+        nonlocal stopped
+        remaining=list(ids)
+        consumed=[]
+        seed=planned_seeds[ids[0]]
+        batch_params=replace(params,seed=seed)
+        while remaining:
+            if should_stop is not None and should_stop():
+                stopped=True;break
+            if not interactive_priority and not _wait_for_interactive(should_stop):
+                stopped=True;break
+            jobs=StreamJobs(remaining)
+            _check_engine_texts(text for text,_ in jobs)
+            seen={}
+            before_any_decode=False
+            decode_reservation=None
+            requested_interactive=False
+            requested_stop=False
+            requested_fault=False
+
+            def stop_admission():
+                # Fast checks only; never acquire a worker/progress lock in
+                # an EOS/refill hot path. The consumer reports its first fault
+                # as soon as another decode is preflighted or the queue joins.
+                nonlocal requested_interactive,requested_stop,requested_fault
+                if should_stop is not None and should_stop():requested_stop=True
+                if not interactive_priority and interactive_pending():requested_interactive=True
+                if qc_queue.failed is not None:requested_fault=True
+                return requested_stop or requested_interactive or requested_fault
+
+            def valid_indices(indices):
+                if (not indices or len(indices)>batch_size or len(set(indices))!=len(indices) or
+                        any(type(i) is not int or not 0<=i<len(jobs) for i in indices)):
+                    raise RuntimeError("invalid cross-window refill result packet indices")
+
+            def before_decode(indices):
+                nonlocal before_any_decode,decode_reservation
+                indices=tuple(indices)
+                valid_indices(indices)
+                if decode_reservation is not None:raise RuntimeError("overlapping cross-window PCM reservations")
+                before_any_decode=True
+                reserve=quality_pipeline.raw_window_reservation([jobs[i] for i in indices],sample_rate,speed,engine.name)
+                try:
+                    qc_queue.preflight(reserve)
+                except BaseException:
+                    qc_queue.clear_reservation()
+                    raise
+                token=object()
+                decode_reservation=(token,frozenset(indices))
+                performance.set_pipeline_phase("producer","engine_infer")
+                def cancel_reservation():
+                    nonlocal decode_reservation
+                    if decode_reservation is not None and decode_reservation[0] is token:
+                        decode_reservation=None
+                        qc_queue.clear_reservation()
+                return cancel_reservation
+
+            def on_results(rows,elapsed_ms):
+                nonlocal decode_reservation
+                # Validate and freeze stable occurrence identities *before*
+                # passing them to the asynchronous sole QC/ledger owner.
+                # First result for an ordinal wins; duplicate delivery is
+                # idempotent and a conflicting repeat fails explicitly.
+                raw_rows=list(rows)
+                if len(raw_rows)>batch_size:
+                    raise RuntimeError("cross-window refill result packet exceeds physical batch bound")
+                fresh=[];part_ids=[]
+                for row in raw_rows:
+                    j,piece,error=row
+                    if type(j) is not int or not 0<=j<len(jobs):raise RuntimeError("cross-window refill result outside cohort")
+                    if (piece is None)==(error is None):raise RuntimeError("cross-window refill result must be PCM or attributable error")
+                    signature=(type(error).__name__,str(error)) if error is not None else (None,int(np.asarray(piece).size))
+                    if j in seen:
+                        if seen[j]!=signature:raise RuntimeError("conflicting duplicate cross-window refill result")
+                        continue
+                    seen[j]=signature
+                    fresh.append((len(fresh),piece,error))
+                    part_ids.append(remaining[j])
+                pcm_ids={j for j,piece,error in raw_rows if piece is not None}
+                packet_ids={j for j,_,_ in raw_rows}
+                reserved_ids=decode_reservation[1] if decode_reservation is not None else frozenset()
+                # PCM must be reserved *before* decoder allocation, not merely
+                # when memory is already consumed. Error-only packets can be
+                # sent without a decode; extra attributable errors are allowed.
+                if not pcm_ids.issubset(reserved_ids) or not reserved_ids.issubset(packet_ids):
+                    raise RuntimeError("cross-window PCM packet does not match its decode reservation")
+                if not fresh:
+                    decode_reservation=None
+                    qc_queue.clear_reservation()
+                    qc_queue.released_returned()
+                    return
+                elapsed=float(elapsed_ms)
+                if not np.isfinite(elapsed) or elapsed<0:raise RuntimeError("invalid cross-window refill elapsed time")
+                performance.record_pipeline("engine_infer",elapsed,items=len(fresh))
+                performance.set_pipeline_phase("producer","qc_dispatch")
+                frozen_ids=tuple(part_ids)
+                def deliver(packet,slot=frozen_ids,elapsed=elapsed):
+                    return deliver_window(slot,slot,packet,seed,elapsed,False)
+                try:
+                    qc_queue.submit(fresh,deliver)
+                finally:
+                    # The engine owns this packet only until this callback
+                    # returns; the worker owns its independent read-only copy.
+                    decode_reservation=None
+                    qc_queue.clear_reservation()
+                    qc_queue.released_returned()
+                performance.set_pipeline_phase("producer","engine_infer")
+
+            performance.set_pipeline_phase("producer","engine_infer")
+            try:
+                result=engine.synthesize_batch_stream(jobs,speed=speed,sample_rate=sample_rate,
+                    sampling=batch_params,batch_size=batch_size,
+                    should_stop_admission=stop_admission,before_decode=before_decode,on_results=on_results)
+            except refill_windows.StreamUnavailable:
+                if seen or before_any_decode:
+                    raise RuntimeError("late cross-window refill refusal must not replay observed work")
+                # Contract permits this only before admitting the first row.
+                break
+            finally:
+                decode_reservation=None
+                qc_queue.clear_reservation()
+                qc_queue.released_returned()
+                performance.set_pipeline_phase("producer","qc_dispatch")
+            admitted=getattr(result,"admitted",None);emitted=getattr(result,"emitted",None)
+            interrupted=getattr(result,"interrupted",None)
+            if (type(admitted) is not int or type(emitted) is not int or type(interrupted) is not bool or
+                    not 0<=admitted<=len(remaining) or emitted!=admitted or
+                    len(seen)!=admitted or any(j<0 or j>=admitted for j in seen) or
+                    not interrupted and admitted!=len(remaining)):
+                raise RuntimeError("cross-window refill did not return the exact admitted ordinal prefix")
+            consumed.extend(remaining[:admitted])
+            remaining=remaining[admitted:]
+            if requested_fault or qc_queue.failed is not None:
+                qc_queue.drain("capacity")
+                raise RuntimeError("cross-window refill delivery failed; resume durable checkpoints")
+            if requested_stop or should_stop is not None and should_stop():
+                stopped=True;break
+            if interrupted and requested_interactive:
+                # The engine lock is now free. Do not capture/load another
+                # cohort or admit another slot until live playback yields.
+                continue
+            if interrupted:
+                # A later real prompt/VRAM admission limit is not permission
+                # to replay the admitted prefix. Old path gets the remainder.
+                break
+        return consumed
+
+    start=0
+    attempted_stream_buckets=set()
+    rejected_tail_starts=set()
+    with qc_queue if qc_queue else nullcontext():
+        while start<len(order):
+            if should_stop is not None and should_stop():
+                stopped=True
+                break
+            maybe_select_slow()
+            if stopped:
+                break
+            bucket_key=planned_queue_keys[order[start]] if qc_queue else queue_key(order[start])
+            end = slot_ends[bucket_key]
+            if stream_enabled and bucket_key not in attempted_stream_buckets:
+                attempted_stream_buckets.add(bucket_key)
+                bucket=order[start:end]
+                consumed=set()
+                for cohort in compatible_stream_cohorts(bucket):
+                    consumed.update(run_stream_cohort(cohort))
+                    if stopped:break
+                if stopped:break
+                if consumed:
+                    # Keep the same length/seed-bucket end so the bounded old
+                    # scheduler receives exactly those leaders not admitted
+                    # by any streamed cohort, in their prior relative order.
+                    order[start:end]=[i for i in bucket if i in consumed]+[i for i in bucket if i not in consumed]
+                    start+=len(consumed)
+                    if start==end:continue
+            slot = _safe_slot(order, start, part_texts, batch_size, engine.name)
+            slot = slot[:end-start]
+            adaptive_tail = None
+            if (len(slot) == batch_size and engine.name == "qwen3tts" and batch_size > 1
+                    and not planned_recovery.get(slot[0],False)
+                    and performance.enabled("continuous") and performance.enabled("incremental_penalty")):
+                max_packs = refill_windows.configured_packs()
+                remaining = end - start
+                budget = _padded_budget(engine.name)
+                def eligible(queued):
+                    return (len(queued)>batch_size
+                        and (budget is None or max(len(part_texts[i]) for i in queued)*batch_size <= budget)
+                        and all((i not in planned_ready if qc_queue else not part_ready[i]) and
+                                (part_voices[i].design or {}).get("speaker") for i in queued))
+                # Only the last underfilled remainder of the existing compatible
+                # seed/config bucket, never earlier windows or unknown RAM.
+                plan = refill_windows.candidate(remaining,batch_size,max_packs)
+                if (plan is not None and qc_queue and start not in rejected_tail_starts
+                        and planned_seeds[order[start]] is not None):
+                    queued=order[start:end]
+                    if eligible(queued) and refill_windows.compatible_voices(part_voices[i] for i in queued):
+                        proposed=[(_retry_text(part_texts[i]) if i in previous or
+                                   retry_failures is not None and retry_phase=="retry" else part_texts[i],
+                                   part_voices[i]) for i in queued]
+                        estimate=quality_pipeline.raw_window_reservation(proposed,sample_rate,speed,engine.name)
+                        if quality_pipeline.adaptive_tail_ram_ok(estimate):
+                            slot=queued
+                            adaptive_tail=plan
+                            performance.count(refill_tail_merge_requested=1)
+                        else:
+                            performance.count(refill_tail_merge_ram_rejected=1)
+                if adaptive_tail is None:
+                    # Preserve the original configured window when no merge is safe.
+                    for packs in range(min(max_packs, (remaining + batch_size - 1)//batch_size), 1, -1):
+                        queued = order[start:min(end, start + packs * batch_size)]
+                        if eligible(queued):
+                            slot = queued
+                            break
+            if not qc_queue:
+                report_batch_groups(slot)
+            missing=[i for i in slot if (i not in planned_ready if qc_queue else not part_ready[i])]
+            if missing:
+                if not interactive_priority and not _wait_for_interactive(should_stop):
+                    stopped=True
+                    break
+                recovery_mode=planned_recovery.get(missing[0],False)
+                # Same-seed official recovery preserves the exact original
+                # engine input rather than applying the normal retry text
+                # transformation a second time.
+                def engine_text(i):
+                    use_retry=(bool(deferred_rows[i].get("full_budget_retry_text")) if recovery_mode else
+                               i in previous or retry_failures is not None and retry_phase=="retry")
+                    return _retry_text(part_texts[i]) if use_retry else part_texts[i]
+                group_jobs=[(engine_text(i),part_voices[i]) for i in missing]
+                _check_engine_texts([text for text,_ in group_jobs])
+                batch_params=replace(params,seed=planned_seeds[missing[0]] if qc_queue else batch_seed(missing[0]))
+                if qc_queue:
+                    reserved=quality_pipeline.raw_window_reservation(group_jobs,sample_rate,speed,engine.name)
+                    try:
+                        if adaptive_tail is not None and not quality_pipeline.adaptive_tail_ram_ok(reserved):
+                            raise quality_pipeline.InsufficientWindowRAM("adaptive tail RAM headroom unavailable")
+                        qc_queue.preflight(reserved)
+                        if maybe_select_slow():
+                            qc_queue.preflight(reserved)
+                        if adaptive_tail is not None and not quality_pipeline.adaptive_tail_ram_ok(reserved):
+                            raise quality_pipeline.InsufficientWindowRAM("adaptive tail RAM headroom unavailable")
+                    except quality_pipeline.InsufficientWindowRAM:
+                        if adaptive_tail is None:
+                            raise
+                        qc_queue.clear_reservation()
+                        rejected_tail_starts.add(start)
+                        performance.count(refill_tail_merge_ram_rejected=1)
+                        continue
+                    if stopped or (should_stop is not None and should_stop()):
+                        stopped=True
+                        break
+                t0=time.perf_counter()
+                performance.set_pipeline_phase("producer","engine_infer" if measure_pipeline else "engine_qc")
+                try:
+                    admission=(refill_windows.force_full_budget() if recovery_mode else
+                               refill_windows.approve(adaptive_tail) if adaptive_tail is not None else nullcontext())
+                    with admission:
+                        outcomes,isolated_stop=_generate_isolated(engine,group_jobs,speed=speed,sample_rate=sample_rate,
+                            sampling=batch_params,batch_size=batch_size,should_stop=should_stop)
+                except refill_windows.AdaptiveTailBudgetExceeded:
+                    if adaptive_tail is None:
+                        raise
+                    # A pre-generation admission refusal, never a quality retry.
+                    # No outcomes/PCM from this attempt; preserve the old seed and
+                    # restart at the same original start index and stop boundary.
+                    qc_queue.clear_reservation()
+                    rejected_tail_starts.add(start)
+                    performance.count(refill_tail_merge_graph_rejected=1)
+                    if measure_pipeline:
+                        performance.record_pipeline("tail_merge_reject_wall",(time.perf_counter()-t0)*1000,
+                                                   items=len(group_jobs))
+                    performance.set_pipeline_phase("producer","qc_dispatch")
+                    continue
+                except BaseException:
+                    if qc_queue:
+                        qc_queue.clear_reservation()
+                        performance.set_pipeline_phase("producer","qc_dispatch")
+                    raise
+                batch_engine_ms=(time.perf_counter()-t0)*1000
+                stopped=stopped or isolated_stop
+                if measure_pipeline:
+                    performance.record_pipeline("engine_infer",batch_engine_ms,items=len(outcomes))
+                    performance.set_pipeline_phase("producer","qc_dispatch" if qc_queue else "quality_delivery")
+                if qc_queue:
+                    # Freeze per-window identities here; no closure reads the
+                    # next loop's seed, slot or stop flag.
+                    def deliver(rows,slot=tuple(slot),missing=tuple(missing),seed=batch_params.seed,
+                                elapsed=batch_engine_ms,window_stopped=isolated_stop):
+                        return deliver_window(slot,missing,rows,seed,elapsed,window_stopped)
+                    try:
+                        if outcomes:qc_queue.submit(outcomes,deliver)
+                        else:qc_queue.clear_reservation()
+                    finally:
+                        # No GPU view remains available for reuse by the engine.
+                        del outcomes
+                        qc_queue.released_returned()
+                else:
+                    deliver_window(slot,missing,outcomes,batch_params.seed,batch_engine_ms,isolated_stop)
+                    flush_slow_candidates()
+            else:
+                # In async mode leaders were fixed after cache lookup; a
+                # missing-free slot is impossible. Legacy callers may skip.
+                if qc_queue:
+                    raise RuntimeError("unexpected empty asynchronous inference slot")
+                deliver_window(slot,missing,[],None,0.,False)
+                flush_slow_candidates()
+            start+=len(slot)
+            if stopped:
+                break
+    def select_durable_soft_tail():
+        """The whole-book first phase never calls this. Retry only actual
+        accepted candidates in the scoped tail, grouping exact compatible
+        occurrences by next seed and keeping the best encoded reference.
+        """
+        nonlocal stopped,window_synth_ms
+        while not stopped:
+            if should_stop is not None and should_stop():
+                stopped=True
+                break
+            by_alias={}
+            for i,pm in soft_rows.items():
+                if i not in selected_parts:continue
+                alias_key=(reuse_keys[i],variant_slots[i],pm["asset_id"],pm["soft_base_seed"],
+                           pm["soft_attempts"],pm["soft_budget"],pm["soft_best_rate"])
+                if not variant_limit:alias_key=(i,*alias_key)
+                by_alias.setdefault(alias_key,[]).append(i)
+            if not by_alias:break
+            by_seed={}
+            for members in by_alias.values():
+                i=members[0];pm=soft_rows[i];base=pm["soft_base_seed"]
+                seed=None if base is None else (int(base)+pm["soft_attempts"]+1)%(2**32)
+                by_seed.setdefault(seed,[]).append(members)
+            for seed,member_groups in by_seed.items():
+                texts=[part_texts[members[0]] for members in member_groups]
+                for slot in _safe_slots(list(range(len(member_groups))),texts,batch_size,engine.name):
+                    if should_stop is not None and should_stop():
+                        stopped=True;break
+                    if not interactive_priority and not _wait_for_interactive(should_stop):
+                        stopped=True;break
+                    chosen=[member_groups[k] for k in slot]
+                    jobs=[(_retry_text(part_texts[m[0]]),part_voices[m[0]]) for m in chosen]
+                    _check_engine_texts([text for text,_ in jobs])
+                    if not quality_pipeline.slow_retry_has_ram(jobs,sample_rate,speed,engine.name):
+                        # Retain every accepted encoded candidate and marker
+                        # rather than risk another GPU output in low CPU RAM.
+                        raise MemoryError("CPU RAM insufficient for durable slow-quality tail selection; accepted candidates preserved")
+                    tick=time.perf_counter()
+                    if measure_pipeline:performance.set_pipeline_phase("producer","engine_infer")
+                    outcomes,isolated_stop=_generate_isolated(engine,jobs,speed=speed,sample_rate=sample_rate,
+                        sampling=replace(params,seed=seed),batch_size=batch_size,should_stop=should_stop)
+                    elapsed=(time.perf_counter()-tick)*1000
+                    window_synth_ms+=elapsed
+                    if measure_pipeline:
+                        performance.record_pipeline("engine_infer",elapsed,items=len(outcomes))
+                        performance.record_pipeline("soft_tail_attempt",elapsed,items=len(outcomes))
+                        performance.set_pipeline_phase("producer","quality_delivery")
+                    delivery_tick=time.perf_counter();qc_ms=0.;qc_items=0
+                    # Prefer actual returned duration, or the last accepted
+                    # duration when a terminal engine error returned no audio.
+                    durations=[len(piece) if piece is not None else soft_rows[chosen[j][0]]["count"]
+                               for j,piece,_ in outcomes]
+                    total=max(1,sum(durations))
+                    part_events=[];unit_events=[];finalized=0;replaced=0
+                    for (j,piece,error),dur in zip(outcomes,durations):
+                        members=chosen[j];leader=members[0];meta=soft_rows[leader]
+                        if meta["soft_attempts"]==0:performance.count(retried=1)
+                        rate=None;fast=False;assessment=None
+                        if error is None:
+                            t_qc=time.perf_counter()
+                            report=quality.check_audio(piece,sample_rate,part_texts[leader])
+                            if report.ok:
+                                rate=quality.speech_rate_sec_per_char(piece,sample_rate,part_texts[leader])
+                                slow_check=_slow_rate(piece,part_texts[leader],sample_rate)
+                                fast=slow_check is None
+                                if slow_check is not None:assessment=_slow_assessment(slow_check,report)
+                            qc_ms+=(time.perf_counter()-t_qc)*1000;qc_items+=1
+                        else:
+                            report=_generation_failure_report(error)
+                        if not report.ok or not fast:_report_qc_failure()
+                        pool=checkpoints[part_groups[leader]].pool
+                        if any(checkpoints[part_groups[i]].pool is not pool for i in members):
+                            raise RuntimeError("slow retry alias crosses independent asset pool")
+                        local={soft_time_key(i):i for i in members}
+                        requests={identity:dict(checkpoint=checkpoints[part_groups[i]].info,
+                            ident=part_idents[i],meta=soft_rows[i]) for identity,i in local.items()}
+                        family=None
+                        if defer_soft and variant_limit:
+                            family=soft_family_key(checkpoints[part_groups[leader]].info,meta,pool.db_path)
+                            # Tail text windows remain bounded. Only metadata of
+                            # exact aliases already admitted to this same task
+                            # crosses windows; one actual physical trial can
+                            # atomically settle all of their pending refs.
+                            for identity,req in retry_failures.soft_members.get(family,{}).items():
+                                requests.setdefault(identity,req)
+                        updated,improved=pool.advance_slow(list(requests.values()),seed,
+                            pcm=piece if report.ok and rate is not None else None,rate=rate,fast=fast,assessment=assessment)
+                        if family is not None:retry_failures.soft_members.pop(family,None)
+                        if retry_failures is not None:
+                            retry_failures.soft_attempted+=len(requests)
+                        if improved:replaced+=len(requests)
+                        for (time_key,req),saved in zip(requests.items(),updated):
+                            i=local.get(time_key)
+                            if i==leader:
+                                soft_engine_times[time_key]=soft_engine_times.get(time_key,0.)+elapsed*dur/total
+                            if saved["soft_pending"]:
+                                if i is not None:soft_rows[i]=saved
+                                if family is not None:
+                                    next_family=soft_family_key(req["checkpoint"],saved,pool.db_path)
+                                    retry_failures.soft_members.setdefault(next_family,{})[time_key]=dict(req,meta=saved)
+                                continue
+                            if retry_failures is not None:
+                                retry_failures.soft_pending_ids.discard(time_key)
+                                retry_failures.soft_finalized+=1
+                            finalized+=1
+                            if i is None:
+                                retry_failures.soft_finalized_unreported.add(time_key)
+                                continue
+                            soft_rows.pop(i)
+                            event,unit_event=_commit_part(i,None,soft_engine_times.pop(time_key,0.),pending_meta=saved)
+                            part_events.append(event)
+                            if unit_event:unit_events.append(unit_event)
+                    _report_parts(part_events);_report_units(unit_events)
+                    if retry_failures is not None and outcomes and retry_failures.on_change is not None:
+                        retry_failures.on_change()
+                    if measure_pipeline:
+                        if qc_items:performance.record_pipeline("quality_check",qc_ms,items=qc_items)
+                        performance.record_pipeline("quality_delivery",(time.perf_counter()-delivery_tick)*1000,items=len(outcomes))
+                        if finalized:performance.record_pipeline("soft_tail_finalized",0,items=finalized)
+                        if replaced:performance.record_pipeline("soft_tail_replaced",0,items=replaced)
+                    stopped=stopped or isolated_stop
+                    if stopped:break
+                if stopped:break
+
+    # Context exit joins all already-produced QC windows before selecting
+    # retries, reporting stop, or closing the durable checkpoint encoder.
+    if should_stop is not None and should_stop():
+        stopped=True
     if failures and not stopped:
         flush_failures()
+    elif failures and retry_failures is not None:
+        # Generation isolation may stop midway through the physical window.
+        # Retain every already completed and hard-QC-approved slow candidate
+        # rather than making a later resume regenerate it.
+        part_events,unit_events=[],[]
+        for rec in failures:
+            if rec["mode"] == "slow":
+                commit_shared(rec["index"],rec["piece"],rec["engine_share_ms"],
+                              part_events,unit_events,seed=rec["seed"])
+        _report_parts(part_events)
+        _report_units(unit_events)
+        failures.clear()
+    if qc_queue:
+        qc_queue.candidates(*slow_candidate_state())
+    _drain_pending(all=True)
+    if soft_rows and not stopped and (retry_phase=="retry" or retry_failures is None) and not cache_only:
+        select_durable_soft_tail()
+    if durable and on_stats is not None:
+        try:
+            on_stats(done_sentences,done_chars,int(round(window_synth_ms)),int(round(window_audio_ms)))
+        except Exception:
+            logger.debug("synth final durable stats failed",exc_info=True)
+    if durable and progress is not None:
+        try:
+            progress(sum(part_ready),total_parts)
+        except Exception:
+            logger.debug("synth final durable progress failed",exc_info=True)
     performance.pending(0)
     for handle in chunk_files.values():
         try:
@@ -2091,11 +3794,25 @@ def synthesize_groups_streaming(
         except OSError:
             pass
     chunk_files.clear()
+    if rejected and on_failed_group is not None:
+        if retry_failures is None or retry_phase != "retry":
+            _report_rejected()
+    elif rejected and not stopped:
+        raise ValueError(_rejection_message())
     if terminal and not stopped:
         rec = terminal[0]
+        if rec["first_piece"] is None or rec["last_piece"] is None:
+            raise quality.QualityError(f"合成失败：{rec.get('engine_error') or rec['last_report'].issues}",
+                                       rec["last_report"],text=rec["text"],failed_path=rec.get("failed_path",""))
         _raise_quality_failure(
             rec["text"], rec["voice"], engine, speed, sample_rate, params,
             reports=rec["reports"], seeds=rec["seeds"], first_piece=rec["first_piece"],
             last_piece=rec["last_piece"], last_report=rec["last_report"],
         )
-    return {"stopped": stopped, "parts": done_parts, "groups": len(groups)}
+    pending_groups = sorted(({part_groups[i] for i,key in deferred_keys.items()
+                              if key in retry_failures.rows} |
+                             {part_groups[i] for i in soft_rows if i in selected_parts})
+                            if retry_failures is not None else set())
+    return {"stopped": stopped, "parts": sum(part_ready), "groups": len(groups),
+            "failed": terminal_count + len(selected_rejections()),
+            "retry_pending_groups":pending_groups, **_retry_result()}

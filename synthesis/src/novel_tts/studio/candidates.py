@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..engines import lifecycle as _gpu_lifecycle
+
 import json
 import re
 import secrets
@@ -25,6 +27,7 @@ def valid_id(cid: str) -> bool:
     return bool(_ID_RE.match(cid or ""))
 
 
+@_gpu_lifecycle.scoped
 def create_many(
     items: list[dict],
     sample_text: str = PREVIEW_TEXT,

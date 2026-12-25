@@ -172,7 +172,7 @@ class TextToolsTests(unittest.TestCase):
     def test_shared_local_catalog(self):
         import json
         from ebook_crawler.server import create_server
-        from ebook_crawler.local_books import catalog, local_origins, open_book, source
+        from ebook_crawler.local_books import catalog, catalog_rows, local_origins, open_book, source
         server = create_server(self.service, host="127.0.0.1", port=0)
         self.addCleanup(server.server_close)
         root = self.root / "synthesis"
@@ -188,8 +188,13 @@ class TextToolsTests(unittest.TestCase):
         original = source(server, "clean:" + self.ids[0])[1]
         digest = bookid.parse_book_identity(original)["summary"]["book_md5"]
         self.assertEqual(local_origins(server)[digest], ["本机清洗书库"])
-        server.library.publish("same", "另一个名字", original, "测试")
+        rows = {row["id"]:row for row in catalog_rows(server)["books"]}
+        self.assertEqual(rows["clean:" + self.ids[0]]["book_md5"], digest)
+        self.assertEqual(rows["tts:demo"]["book_md5"], bookid.md5_text("天亮了。"))
+        ref=server.library.link_canonical(self.ids[0])["book"]["id"]
         self.assertCountEqual(local_origins(server)[digest], ["本机清洗书库", "本机阅读库"])
+        rows = catalog_rows(server)["books"]
+        self.assertTrue(any(r["id"].startswith("reader:") and r["book_md5"] == digest for r in rows))
         from unittest.mock import patch
         restarted = create_server(self.service, host="127.0.0.1", port=0)
         self.addCleanup(restarted.server_close)
@@ -200,10 +205,20 @@ class TextToolsTests(unittest.TestCase):
             chapter = next(c for c in self.service.db.get_all_chapters(self.ids[0]) if c.get("content"))
             self.service.db.save_chapter(self.ids[0], chapter["idx"], title=chapter["title"],
                                          content="新正文。", word_count=4)
-            self.assertEqual(local_origins(restarted)[digest], ["本机阅读库"])
-            self.assertEqual(parse.call_count, 1)
-        self.assertIn("天亮了", source(server, "tts:demo")[1])
-        item = open_book(server, dict(id="tts:demo", target="reader"))
-        self.assertIn("天亮了", open_book(server, dict(id="reader:" + item["id"], target="tts"))["text"])
+            updated=local_origins(restarted)
+            self.assertNotIn(digest,updated)
+            changed=next(r for r in self.service.canonical_list() if r["work_id"]==self.ids[0])
+            self.assertCountEqual(updated[changed["book_md5"]], ["本机清洗书库", "本机阅读库"])
+            self.assertEqual(parse.call_count,1)
+            local_origins(restarted)
+            self.assertEqual(parse.call_count,1)
+        self.assertEqual(source(server,"reader:"+ref)[1],source(server,"clean:"+self.ids[0])[1])
+        # An unattached legacy TTS snapshot stays historical; its sentence
+        # metadata is not sufficient to silently author a new canonical book.
+        self.assertTrue(next(r for r in catalog_rows(server)["books"] if r["id"]=="tts:demo")["historical"])
+        with self.assertRaises(ApiError):
+            source(server,"tts:demo")
+        with self.assertRaises(ApiError):
+            open_book(server,dict(id="tts:demo",target="reader"))
         with self.assertRaises(ApiError):
             source(server, "../unregistered")

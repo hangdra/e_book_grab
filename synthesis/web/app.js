@@ -352,12 +352,10 @@
   /* ---------------- reader ---------------- */
 
   function splitSentences(text) {
-    // 分句规则统一由 web/sentence-splitter.js 提供（阅读器与后端共用同一套 R1–R7）。
-    if (window.SentenceSplitter) {
-      return window.SentenceSplitter.splitTextToStrings(text);
+    if (!window.SentenceSplitter || window.SentenceSplitter.SPLITTER_VERSION !== 5) {
+      throw new Error('分句模块未加载或版本不一致，请刷新页面。');
     }
-    // 只会在旧缓存导致脚本未加载时走到这里；退化为按换行切分，绝不拆引号内部。
-    return String(text || "").split(/\r\n|\r|\n/).map((s) => s.trim()).filter(Boolean);
+    return window.SentenceSplitter.splitTextToStrings(text).filter(s => s.trim());
   }
 
   function readerStatus(text, isError = false) {
@@ -579,15 +577,16 @@
       await speakFormats(text, specs);
       return;
     }
-    let markedText = text;
+    let sentences;
     try {
       const result = await prepareReaderMarkup(text);
-      markedText = result.annotated_text || text;
+      sentences = Array.isArray(result.sentences)
+        ? result.sentences.map(row => row.marked_text).filter(s => typeof s === "string" && s.trim())
+        : splitSentences(result.annotated_text || text);
     } catch (err) {
       readerStatus(`分析失败：${err.message}`, true);
       return;
     }
-    const sentences = splitSentences(markedText);
     reader.active = true;
     reader.stopFlag = false;
     reader.sentences = sentences;

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import logging
+import re
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,14 @@ def _read_request_body(handler):
 
 def proxy_tts_request(handler) -> None:
     """把当前请求原样转发给内部回环端口上的 novel-tts。"""
+    path=urlsplit(handler.path).path.rstrip("/")
+    if handler.command not in ("GET","HEAD","OPTIONS") and re.fullmatch(
+            r"/api/v1/reader/books/[^/]+/pool-migration(?:/stop)?",path):
+        # Management gateway is the only public mutation route. It verifies
+        # loopback/local Origin, authority book geometry and explicit deletion.
+        handler.close_connection=True
+        handler._send_api_error(403,"请使用本机书籍管理页面确认旧语料转换")
+        return
     target = handler.server.local_speech.proxy_target()
     if target is None:
         handler._send_api_error(503, "本机合成服务未启动。请在「书籍管理 → 本机合成」启动服务，或检查 data/synthesis/worker.log。")

@@ -463,6 +463,66 @@ def save_encoded(
     return path
 
 
+
+def encode_verify_opus_batch(pieces, sample_rate: int, bitrate: int, temp_root: Path):
+    """Encode 2–8 independent PCM streams, then verify each with the same FFmpeg PCM path.
+
+    Inputs, encoder states and Opus containers are all independent. Only process
+    startup is shared; this is not concatenation or time-based slicing.
+    Returns ([(blob, decoded_pcm)], encode_wall_ms, decode_verify_wall_ms).
+    The caller publishes nothing until all results pass exact geometry checks.
+    """
+    import time
+    if not 2 <= len(pieces) <= 8:
+        raise ValueError("Opus codec batch must contain 2–8 independent streams")
+    ff = _require_ffmpeg("opus")
+    rate = int(sample_rate)
+    if rate <= 0:
+        raise ValueError("invalid Opus sample rate")
+    def run(args):
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=120,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("独立 Opus 批处理超时") from exc
+        if proc.returncode:
+            raise RuntimeError(f"独立 Opus 批处理失败：{proc.stderr.strip()[:400]}")
+    with tempfile.TemporaryDirectory(dir=str(temp_root)) as td:
+        root = Path(td)
+        src = [root / f"in-{i}.wav" for i in range(len(pieces))]
+        encoded = [root / f"asset-{i}.ogg" for i in range(len(pieces))]
+        decoded = [root / f"verify-{i}.wav" for i in range(len(pieces))]
+        tick = time.perf_counter()
+        for path, pcm in zip(src, pieces):
+            save_wav(path, pcm, rate)
+        args = [ff, "-y", "-hide_banner", "-loglevel", "error", "-filter_threads", "1"]
+        for path in src:
+            args += ["-threads", "1", "-i", str(path)]
+        for i, path in enumerate(encoded):
+            args += ["-map", f"{i}:a:0", "-threads", "1",
+                     *encode_args("opus", bitrate), str(path)]
+        run(args)
+        if not all(path.is_file() for path in encoded):
+            raise RuntimeError("Opus 批压缩输出不完整")
+        encode_ms = (time.perf_counter() - tick) * 1000
+        tick = time.perf_counter()
+        args = [ff, "-y", "-hide_banner", "-loglevel", "error", "-filter_threads", "1"]
+        for path in encoded:
+            args += ["-threads", "1", "-i", str(path)]
+        for i, path in enumerate(decoded):
+            args += ["-map", f"{i}:a:0", "-threads", "1", "-ac", "1",
+                     "-ar", str(rate), "-c:a", "pcm_s16le", str(path)]
+        run(args)
+        output = []
+        for original, source, target in zip(pieces, encoded, decoded):
+            samples, actual_rate = load_wav(target)
+            if actual_rate != rate or samples.ndim != 1 or len(samples) != len(original) or not np.isfinite(samples).all():
+                raise ValueError("独立 Opus 批校验采样数/采样率不符")
+            output.append((source.read_bytes(), np.asarray(samples, dtype=np.float32)))
+        verify_ms = (time.perf_counter() - tick) * 1000
+        return output, encode_ms, verify_ms
+
 def transcode_file(
     src: Path, dst: Path, fmt: str = "opus", bitrate: int | None = None
 ) -> Path:

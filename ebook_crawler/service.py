@@ -36,6 +36,7 @@ from .book_text import (
     render_book_text,
 )
 from .config import Settings
+from .backup_retention import snapshot_directory, write_manifest
 from .database import Database, now_utc, now_utc_precise, utc_minus
 from .errors import (
     ApiError,
@@ -168,6 +169,7 @@ _CHAPTER_READY_RETRY_DELAY = 1.0
 _MAX_MANUAL_CHAPTER_BYTES = 2 * 1024 * 1024
 _MAX_UPLOAD_TXT_BYTES = 50 * 1024 * 1024
 _LOCAL_UPLOAD_PREFIX = "upload://"
+_IP_UPLOAD_PREFIX = "upload://ip/"
 _MAX_KEYWORD_LENGTH = 200
 _BODY_PARAGRAPH_INDENT = BODY_PARAGRAPH_INDENT
 _indent_body_paragraphs = indent_body_paragraphs
@@ -1496,66 +1498,55 @@ class LibraryService:
         if not books:
             return None
         try:
-            base = self.data_dir / "backups" / "preprocess"
-            base.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            backup_dir = base / stamp
-            suffix = 1
-            while backup_dir.exists():
-                backup_dir = base / f"{stamp}-{suffix}"
-                suffix += 1
-            backup_dir.mkdir(parents=False, exist_ok=False)
-            source = sqlite3.connect(str(self.db.path), timeout=15.0)
-            destination = sqlite3.connect(str(backup_dir / "library.sqlite3"))
-            try:
-                source.backup(destination)
-            finally:
-                destination.close()
-                source.close()
-            copied: list[str] = []
-            for book in books:
-                book_id = str(book["id"])
-                relative_files: list[str] = []
-                for key in ("original_file", "simplified_file"):
-                    relative = book.get(key)
-                    if relative and str(relative) not in relative_files:
-                        relative_files.append(str(relative))
-                for name in (
-                    ".simplified.partial.txt",
-                    ".simplified.checkpoint.json",
-                ):
-                    relative_files.append(f"books/{book_id}/{name}")
-                for relative in relative_files:
-                    try:
-                        source_path = self._abs_path(relative)
-                    except ApiError:
-                        continue
-                    if not source_path.is_file():
-                        continue
-                    destination_path = backup_dir / relative
-                    destination_root = backup_dir.resolve()
-                    if destination_root not in destination_path.resolve().parents:
-                        continue
-                    destination_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source_path, destination_path)
-                    copied.append(relative)
-            manifest = {
-                "created_at": datetime.now().isoformat(timespec="seconds"),
-                "source_data_dir": str(self.data_dir),
-                "books": [
-                    {"id": str(book["id"]), "title": book.get("title") or ""}
-                    for book in books
-                ],
-                "files": sorted(set(copied)),
-                "restore": (
-                    "先停止服务，再把本目录的 library.sqlite3 和 books/ 覆盖回数据目录。"
-                    "覆盖前请备份当前数据。"
-                ),
-            }
-            (backup_dir / "manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            with snapshot_directory(self.data_dir / "backups" / "preprocess") as backup_dir:
+                source = sqlite3.connect(str(self.db.path), timeout=15.0)
+                destination = sqlite3.connect(str(backup_dir / "library.sqlite3"))
+                try:
+                    source.backup(destination)
+                finally:
+                    destination.close()
+                    source.close()
+                copied: list[str] = []
+                for book in books:
+                    book_id = str(book["id"])
+                    relative_files: list[str] = []
+                    for key in ("original_file", "simplified_file"):
+                        relative = book.get(key)
+                        if relative and str(relative) not in relative_files:
+                            relative_files.append(str(relative))
+                    for name in (
+                        ".simplified.partial.txt",
+                        ".simplified.checkpoint.json",
+                    ):
+                        relative_files.append(f"books/{book_id}/{name}")
+                    for relative in relative_files:
+                        try:
+                            source_path = self._abs_path(relative)
+                        except ApiError:
+                            continue
+                        if not source_path.is_file():
+                            continue
+                        destination_path = backup_dir / relative
+                        destination_root = backup_dir.resolve()
+                        if destination_root not in destination_path.resolve().parents:
+                            continue
+                        destination_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(source_path, destination_path)
+                        copied.append(relative)
+                manifest = {
+                    "created_at": datetime.now().isoformat(timespec="seconds"),
+                    "source_data_dir": str(self.data_dir),
+                    "books": [
+                        {"id": str(book["id"]), "title": book.get("title") or ""}
+                        for book in books
+                    ],
+                    "files": sorted(set(copied)),
+                    "restore": (
+                        "先停止服务，再把本目录的 library.sqlite3 和 books/ 覆盖回数据目录。"
+                        "覆盖前请备份当前数据。"
+                    ),
+                }
+                write_manifest(backup_dir, manifest)
             logger.info("预处理清洗前已备份：%s", backup_dir)
             return backup_dir
         except Exception as exc:  # noqa: BLE001
@@ -4413,6 +4404,7 @@ class LibraryService:
         file_base64: Any = None,
         title: Any = None,
         volume_title: Any = None,
+        expected_revision: Any = None,
     ) -> dict[str, Any]:
         with self._state_lock:
             book = self.db.get_book(book_id)
@@ -4425,6 +4417,10 @@ class LibraryService:
                 raise ApiError(
                     f"这本书有{label}任务正在进行中，暂时不能替换章节。", 409
                 )
+            if expected_revision is not None:
+                from .canonical import summary
+                if not isinstance(expected_revision, str) or summary(self, book_id)["revision"] != expected_revision:
+                    raise ApiError("书籍已在其他页面修改，请重新加载章节后再保存。", 409)
             chapter = self.db.get_chapter(book_id, idx)
             if not chapter:
                 raise ApiError("章节不存在。", 404)
@@ -4892,6 +4888,30 @@ class LibraryService:
             raise ApiError(f"{label}不能超过 {max_length} 个字符。", 400)
         return text
 
+    def canonical_list(self):
+        from .canonical import list_books
+        return list_books(self)
+
+    def canonical_snapshot(self, reference):
+        from .canonical import snapshot
+        return snapshot(self, reference)
+
+    def canonical_import(self, text, title, *, source="reader", alias=None, author=""):
+        from .canonical import import_book
+        return import_book(self, text, title, source=source, alias=alias, author=author)
+
+    def canonical_bind_alias(self, alias, work_id, source="reader"):
+        from .canonical import bind_alias
+        return bind_alias(self, alias, work_id, source)
+
+    def canonical_rename_title(self, reference, expected_revision, title):
+        from .canonical import rename_title
+        return rename_title(self, reference, expected_revision, title)
+
+    def canonical_commit(self, reference, expected_revision, text):
+        from .canonical import commit
+        return commit(self, reference, expected_revision, text)
+
     def import_txt_book(
         self,
         filename: Any,
@@ -4899,6 +4919,7 @@ class LibraryService:
         *,
         title: Any = None,
         author: Any = None,
+        upload_source: str = "local",
     ) -> dict[str, Any]:
         """把用户上传的整本 TXT 拆章后加入书库，并按爬取完成后的流程自动转简体。"""
         if not isinstance(filename, str) or not filename.strip():
@@ -4956,7 +4977,8 @@ class LibraryService:
 
         with self._state_lock:
             book_id = uuid.uuid4().hex
-            upload_url = f"{_LOCAL_UPLOAD_PREFIX}{book_id}"
+            ip_upload = upload_source == "ip"
+            upload_url = f"{_IP_UPLOAD_PREFIX if ip_upload else _LOCAL_UPLOAD_PREFIX}{book_id}"
             now = now_utc()
             rows: list[dict[str, Any]] = []
             for chapter in chapters:
@@ -4973,6 +4995,36 @@ class LibraryService:
                         "crawled_at": now,
                     }
                 )
+            # Same canonical workbench/preprocessed text, not raw input bytes.
+            # Compare likely candidates under the import lock before creating
+            # another workbench entry; repeated TTS registration is idempotent.
+            from reader_app import bookid
+            def digest(value):
+                return bookid.book_md5_for("", bookid.parse_book(value)["chapters"])
+            canonical = self._render_book_text({"title": book_title}, rows)
+            canonical_md5 = digest(canonical)
+            words = sum(row["word_count"] for row in rows)
+            for candidate in self.db.list_books():
+                if not candidate.get("crawled_chapters") or candidate.get("status") != "completed":
+                    continue
+                try:
+                    from .canonical import summary
+                    existing = summary(self, candidate["id"])
+                except ApiError:
+                    continue
+                if existing["book_md5"] != canonical_md5:
+                    continue
+                # Preserve a crawler book's original source. For a previous
+                # manual upload record the now-observed upload channel without
+                # changing chapter URLs or the original directory identity.
+                if ip_upload and self._is_local_upload_book(candidate) and not str(candidate.get("source_url") or "").startswith(_IP_UPLOAD_PREFIX):
+                    self.db.update_book(candidate["id"], source_url=f"{_IP_UPLOAD_PREFIX}{candidate['id']}")
+                    candidate = self.db.get_book(candidate["id"]) or candidate
+                active = self.db.active_tasks_for_book(candidate["id"])
+                return {"ok": True, "book": self._public_book(candidate, active[0] if active else None),
+                        "chapter_count": int(candidate.get("total_chapters") or 0), "reused": True,
+                        "book_md5": canonical_md5, "preprocess_scripts": preprocess_applied,
+                        "preprocess_changed_lines": preprocess_changed}
             self.db.create_book(
                 book_id=book_id,
                 source_url=upload_url,
@@ -5021,6 +5073,7 @@ class LibraryService:
             "chapter_count": len(rows),
             "preprocess_scripts": preprocess_applied,
             "preprocess_changed_lines": preprocess_changed,
+            "book_md5": canonical_md5, "reused": False,
         }
 
     def download_info(self, book_id: str, fmt: str) -> tuple[str, str]:
@@ -5060,8 +5113,17 @@ class LibraryService:
         self, book: dict[str, Any], active_task: dict[str, Any] | None
     ) -> dict[str, Any]:
         has_simplified = self._book_simplified_ready(book)
+        from .canonical import summary
+        identity = summary(self, book["id"])
         return {
             "id": book["id"],
+            "work_id": identity["work_id"],
+            "book_id": identity["book_id"],
+            "book_md5": identity["book_md5"],
+            "tts_book_id": identity["tts_book_id"],
+            "revision": identity["revision"],
+            "ready": identity["ready"],
+            "complete": identity["complete"],
             "title": book["title"],
             "author": book.get("author") or "",
             "intro": book.get("intro") or "",
@@ -5073,6 +5135,8 @@ class LibraryService:
             "source_url": book.get("source_url") or "",
             "directory_url": book.get("directory_url") or "",
             "is_local_upload": self._is_local_upload_book(book),
+            "upload_source": ("IP上传" if str(book.get("source_url") or "").startswith(_IP_UPLOAD_PREFIX)
+                              else "本地上传" if self._is_local_upload_book(book) else ""),
             "simplified_status": book.get("simplified_status") or "none",
             "simplified_error": book.get("simplified_error"),
             "simplified_progress": float(book.get("simplified_progress") or 0),

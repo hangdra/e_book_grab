@@ -5,14 +5,13 @@ import secrets
 import time
 from ipaddress import IPv4Address, ip_network
 from urllib.parse import urlsplit
-from uuid import uuid4
 
 import requests
 
 from reader_app import bookid
+from synthesis.src.novel_tts.services import identity
 from reader_app.server import ApiError as ReaderError, read_json_file
 from .errors import ApiError
-from .database import now_utc
 
 LIMIT = 96 * 1024 * 1024
 NETWORKS = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")))
@@ -58,22 +57,25 @@ def reader_books(shelf):
 
 
 def catalog(server):
-    with server.library.lock:
-        books = [dict(kind="reader", id=b["id"], title=b["name"], version="当前正文")
-                 for b in reader_books(server.library)]
-    for b in server.service.db.list_books():
-        ready = b["total_chapters"] and b["crawled_chapters"] == b["total_chapters"]
-        books.append(dict(kind="crawler", id=b["id"], title=b["title"],
-                          version="简体" if b["simplified_status"] == "done" else "当前正文",
-                          blocked="" if ready else "章节未齐"))
+    shelf=server.library
+    with shelf.lock:
+        reader_refs={b.get("canonical_ref") or b.get("work_id"):b for b in reader_books(shelf)}
+    books=[]
+    for row in server.service.canonical_list():
+        work=row["work_id"]
+        reader=reader_refs.get(work)
+        ready=bool(row.get("complete"))
+        books.append(dict(kind="reader" if reader else "crawler",
+                          id=reader["id"] if reader else work,
+                          title=row.get("title") or row.get("name"),
+                          work_id=work,book_id=row.get("book_id"),book_md5=row.get("book_md5"),
+                          version="当前原文",blocked="" if ready else "章节未齐"))
     return books
 
 
 def sections(service, book):
     key = book["id"]
     rows = service.db.get_all_chapters(key, include_content=True)
-    if service._book_simplified_ready(book) and service.db.count_simplified_contents(key):
-        rows = service._simplified_export_chapters(key, rows)
     if not rows or any(r.get("kind") != "volume" and r.get("content") is None for r in rows):
         raise ApiError("章节未齐，请补齐后再同步。", 409)
     return [dict(kind=r.get("kind") or "chapter", title=r["title"],
@@ -82,76 +84,97 @@ def sections(service, book):
 
 
 def export_book(server, kind, key):
+    service = server.service
     if kind == "reader":
         shelf = server.library
         with shelf.lock:
             book = shelf.get_book_raw(key)
-            path = shelf.resolve_user_path(book["book_path"])
-            if not path or not path.is_file():
-                raise ApiError("找不到电子书文件。", 404)
-            return dict(kind=kind, title=book["name"], text=bookid.decode_book_bytes(path.read_bytes()))
-    service = server.service
+            try:
+                shelf.book_bytes(book)  # ensures legacy reader alias has migrated
+                book = shelf.get_book_raw(key)
+                snap = service.canonical_snapshot(book.get("canonical_ref") or book.get("work_id"))
+            except ReaderError as exc:
+                raise ApiError(exc.message, exc.status) from exc
+        return dict(kind=kind,title=snap.get("title") or snap.get("name"),
+                    text=snap["text"],book_md5=snap["book_md5"],book_id=snap["book_id"],
+                    id_version=2,splitter_signature=identity.splitter_signature())
+    if kind != "crawler":
+        raise ApiError("未知书籍类型",400)
     with service._state_lock:
         book = service.db.get_book(key)
-        if kind != "crawler" or not book:
-            raise ApiError("书籍不存在。", 404)
-        if service.db.active_tasks_for_book(key):
-            raise ApiError("请等当前书籍处理完成后重试。", 409)
-        return dict(kind=kind, title=book["title"], author=book["author"] or "",
-                    chapters=sections(service, book))
+        if not book or service.db.active_tasks_for_book(key):
+            raise ApiError("书籍不存在或有未完成任务",409)
+        snap=service.canonical_snapshot(key)
+        if not snap.get("complete"):
+            raise ApiError("章节未齐",409)
+        return dict(kind=kind,title=snap.get("title") or snap.get("name"),
+                    author=snap.get("author") or "",text=snap["text"],
+                    book_md5=snap["book_md5"],book_id=snap["book_id"],
+                    id_version=2,splitter_signature=identity.splitter_signature(),
+                    chapters=sections(service,book))
 
 
 def receive(server, data):
-    title = data.get("title")
-    if not isinstance(title, str) or not title.strip() or len(title) > 300:
-        raise ApiError("书名无效。", 400)
-    if data.get("kind") == "reader":
-        text = data.get("text")
-        if not isinstance(text, str) or not text.strip():
-            raise ApiError("正文为空。", 400)
-        shelf = server.library
+    kind=data.get("kind")
+    title=data.get("title")
+    if kind not in {"reader","crawler"} or not isinstance(title,str) or not title.strip() or len(title)>300:
+        raise ApiError("无效书籍信息",400)
+    service=server.service
+    text=data.get("text")
+    author=data.get("author","")
+    if not isinstance(author,str):
+        raise ApiError("无效作者",400)
+    if text is None and kind == "crawler":
+        # Legacy LAN packets sent chapter rows only. Preserve their original
+        # structure in the canonical render rather than applying preprocessing.
+        rows=data.get("chapters")
+        if not isinstance(rows,list) or not rows or len(rows)>100000:
+            raise ApiError("无效章节列表",400)
+        for row in rows:
+            if (not isinstance(row,dict) or row.get("kind") not in {"chapter","volume"}
+                    or not isinstance(row.get("title"),str) or not isinstance(row.get("content"),str)
+                    or not isinstance(row.get("volume_title_override"),(str,type(None)))
+                    or set(row)!={"kind","title","content","volume_title_override"}):
+                raise ApiError("无效章节格式",400)
+        if not any(row["kind"]=="chapter" and row["content"].strip() for row in rows):
+            raise ApiError("没有可同步正文",400)
+        text=service._render_book_text({"title":title},rows)
+    if not isinstance(text,str) or not text.strip():
+        raise ApiError("正文为空",400)
+    text=text.replace("\r\n","\n").replace("\r","\n")
+    content=bookid.parse_book_identity(text)
+    digest=content["summary"]["book_md5"]
+    current_id=content["book_id"]
+    received_digest=data.get("book_md5")
+    received_id=data.get("book_id")
+    id_version=data.get("id_version")
+    if received_digest is not None and received_digest!=digest:
+        raise ApiError("同步正文 MD5 校验失败",409)
+    if id_version is not None:
+        if id_version!=2 or data.get("splitter_signature")!=identity.splitter_signature():
+            raise ApiError("同步分句版本不同，请升级并重新发送",409)
+        if received_digest!=digest or received_id!=current_id:
+            raise ApiError("同步书籍 ID 校验失败",409)
+    elif received_id is not None and received_id not in {current_id,"bk_"+digest}:
+        # The legacy geometry-only wire ID is verifiable, but it never becomes
+        # a current TTS registration or changes the new public book ID.
+        raise ApiError("旧同步书籍 ID 无法核验",409)
+    snap=service.canonical_import(text,title,source="sync",author=author)
+    if snap.get("book_md5")!=digest or snap.get("book_id")!=current_id:
+        raise ApiError("同步导入后的正文/分句身份不一致",409)
+    if kind=="reader":
+        shelf=server.library
         with shelf.lock:
-            for book in reader_books(shelf):
-                if book["name"] == title:
-                    path = shelf.resolve_user_path(book["book_path"])
-                    if path and path.is_file() and bookid.decode_book_bytes(path.read_bytes()) == text:
-                        return False
-            path = shelf.books_dir / ("sync-" + uuid4().hex + ".txt")
-            with path.open("xb") as output:
-                output.write(text.encode())
-            shelf.add_book(dict(name=title, book_path=shelf.store_path(path),
-                                audio_dir=shelf.store_path(shelf.dir / "audio" / path.stem)))
+            existing=any((b.get("canonical_ref") or b.get("work_id"))==snap["work_id"]
+                         for b in reader_books(shelf))
+            if existing:
+                return False
+            try:
+                shelf.link_canonical(snap["work_id"],name=title)
+            except ReaderError as exc:
+                raise ApiError(exc.message,exc.status) from exc
             return True
-
-    rows, author = data.get("chapters"), data.get("author")
-    if (data.get("kind") != "crawler" or not isinstance(author, str)
-            or not isinstance(rows, list) or not rows or len(rows) > 100000):
-        raise ApiError("书籍格式无效。", 400)
-    for row in rows:
-        if (not isinstance(row, dict) or row.get("kind") not in ("chapter", "volume")
-                or not isinstance(row.get("title"), str) or not isinstance(row.get("content"), str)
-                or not isinstance(row.get("volume_title_override"), (str, type(None)))
-                or set(row) != {"kind", "title", "content", "volume_title_override"}):
-            raise ApiError("章节格式无效。", 400)
-    if not any(r["kind"] == "chapter" and r["content"].strip() for r in rows):
-        raise ApiError("没有可同步的章节正文。", 400)
-    service = server.service
-    with service._state_lock:
-        for book in service.db.list_books():
-            if (book["title"] == title and (book["author"] or "") == author
-                    and book["crawled_chapters"] == book["total_chapters"]
-                    and not service.db.active_tasks_for_book(book["id"])):
-                if sections(service, book) == rows:
-                    return False
-        key = uuid4().hex
-        url = "upload://" + key
-        now = now_utc()
-        for index, row in enumerate(rows, 1):
-            row.update(idx=index, url=f"{url}/chapters/{index}", crawled_at=now,
-                       word_count=len(re.sub(r"\s", "", row["content"])))
-        service.db.create_book(book_id=key, source_url=url, directory_url=url, title=title,
-                               author=author, status="completed", chapters=rows, complete_snapshot=True)
-        return True
+    return not bool(snap.get("reused"))
 
 
 def dispatch_sync(handler, path):

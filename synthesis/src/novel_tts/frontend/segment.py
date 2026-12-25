@@ -1,10 +1,7 @@
 """L2 分句：与前端 ``web/sentence-splitter.js`` 同一套规则。
 
 这个模块是纯函数（不依赖模型 / 存储），主要规则见前端同名文件：
-R1 引号括号内不切、R2 配对校验、R3 句末标点才切、R4 数字/文件名/缩写保护、
-R5 连续句末标点、R6 自然停顿处软切、R7 带元数据返回。
-
-逗号、顿号、冒号是句内停顿，不再单独成段；由 TTS 模型在整句里处理韵律。
+仅保护已配对的区间。超长时优先句末、次级标点、空白和助词，最后按码点硬切。
 
 后端 API 仍需对任意 ``/api/v1/tts`` 输入自行分句；把规则移植到这里是为了
 让后端与阅读器前端在“哪些字算一句”上保持一致（缓存键与时间轴都依赖它）。
@@ -12,10 +9,12 @@ R5 连续句末标点、R6 自然停顿处软切、R7 带元数据返回。
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any
 
 DEFAULT_MAX_SEGMENT_CHARS = 160
 MAX_LEN_DEFAULT = DEFAULT_MAX_SEGMENT_CHARS
+# Separate from the MD5 formula version: invalidate derived segmentation only.
+SPLITTER_VERSION = 5
 
 SENT_END = "。！？!?…‥；;."
 CLOSERS = "”’」』）)"
@@ -64,9 +63,6 @@ _OPEN_TO_CLOSE = {
     "{": "}",
 }
 _CLOSERS = {v: k for k, v in _OPEN_TO_CLOSE.items()}
-_SYMMETRIC = {'"', "'"}
-# R3：只在句末标点处切分。逗号/顿号/冒号留在句内，避免每个短停顿都重置语调。
-_BOUNDARY = set(SENT_END)
 _ABBREVIATIONS = {
     "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
     "fig", "no", "vol", "inc", "ltd", "co", "corp", "e.g", "i.e", "a.m", "p.m",
@@ -90,17 +86,6 @@ def _is_part_start(ch: str | None) -> bool:
     return bool(ch) and (ch.isalnum() or ch in _PART_START_OPENERS)
 
 
-def _next_part_start_ok(chars: list[str], k: int) -> bool:
-    j = k
-    while j < len(chars) and chars[j].isspace():
-        j += 1
-    return j >= len(chars) or _is_part_start(chars[j])
-
-
-def _is_boundary(ch: str) -> bool:
-    return ch in _BOUNDARY
-
-
 def _is_apostrophe(chars: list[str], i: int, stack: list[dict[str, str]]) -> bool:
     ch = chars[i]
     prev = chars[i - 1] if i > 0 else None
@@ -108,7 +93,7 @@ def _is_apostrophe(chars: list[str], i: int, stack: list[dict[str, str]]) -> boo
     if ch == "’":
         if _is_ascii_alnum(prev) and _is_ascii_alnum(nxt):
             return True
-        if stack and stack[-1]["ch"] == "‘":
+        if stack and stack[-1]["expected"] == "’":
             return False
         return _is_ascii_alnum(prev) or _is_ascii_alnum(nxt)
     if ch != "'":
@@ -121,52 +106,29 @@ def _is_apostrophe(chars: list[str], i: int, stack: list[dict[str, str]]) -> boo
 
 
 def _scan_structure(chars: list[str]) -> dict[str, Any]:
-    """扫描配对 / 嵌套关系并记录每个字符前后的引号括号深度。"""
-    stack: list[dict[str, str]] = []
-    depth_before = [0] * len(chars)
-    depth_after = [0] * len(chars)
-    max_depth = 0
+    # 只给成功配对的区间累计深度，漏掉一个引号不会屏蔽后文。
+    stack = []
+    delta = [0] * (len(chars) + 1)
+    balanced = True
+    aliases = {'"': '”', "'": '’', '＂': '”', '＇': '’'}
     for i, ch in enumerate(chars):
-        depth_before[i] = len(stack)
-        if ch in _SYMMETRIC:
-            if _is_apostrophe(chars, i, stack):
-                depth_after[i] = len(stack)
-                continue
-            if stack and stack[-1]["ch"] == ch:
-                stack.pop()
+        if ch in {"'", "’"} and _is_apostrophe(chars, i, stack):
+            continue
+        if ch in _OPEN_TO_CLOSE:
+            stack.append(dict(ch=ch, expected=_OPEN_TO_CLOSE[ch], start=i))
+        elif ch in aliases or ch in _CLOSERS:
+            expected = aliases.get(ch, ch)
+            if stack and stack[-1]["expected"] == expected:
+                delta[stack.pop()["start"] + 1] += 1
+                delta[i + 1] -= 1
+            elif ch in aliases:
+                stack.append(dict(ch=ch, expected=expected, start=i))
             else:
-                stack.append({"ch": ch, "expected": ch})
-        elif ch in _OPEN_TO_CLOSE:
-            stack.append({"ch": ch, "expected": _OPEN_TO_CLOSE[ch]})
-        elif ch in _CLOSERS:
-            if ch == "’" and _is_apostrophe(chars, i, stack):
-                depth_after[i] = len(stack)
-                continue
-            if not stack or stack[-1]["expected"] != ch:
-                return {
-                    "balanced": False,
-                    "reason": "unexpected closer",
-                    "depthBefore": depth_before,
-                    "depthAfter": depth_after,
-                    "maxDepth": max(max_depth, len(stack)),
-                }
-            stack.pop()
-        depth_after[i] = len(stack)
-        max_depth = max(max_depth, len(stack))
-    if stack:
-        return {
-            "balanced": False,
-            "reason": "unclosed opener",
-            "depthBefore": depth_before,
-            "depthAfter": depth_after,
-            "maxDepth": max_depth,
-        }
-    return {
-        "balanced": True,
-        "depthBefore": depth_before,
-        "depthAfter": depth_after,
-        "maxDepth": max_depth,
-    }
+                balanced = False
+    for i in range(1, len(delta)):
+        delta[i] += delta[i - 1]
+    return {"balanced": balanced and not stack, "depthBefore": delta,
+            "depthAfter": delta[1:], "maxDepth": max(delta)}
 
 
 def _word_before(chars: list[str], dot_index: int) -> str:
@@ -218,44 +180,49 @@ def _is_protected_punctuation(chars: list[str], i: int) -> bool:
     return False
 
 
-def _has_speakable(text: str) -> bool:
-    return any(ch.isalnum() for ch in text)
-
-
 def _soft_split_text(chars: list[str], max_chars: int) -> list[tuple[list[str], bool]]:
     if len(chars) <= max_chars:
         return [(chars, False)]
-    parts: list[tuple[list[str], bool]] = []
+    depth = _scan_structure(chars)["depthBefore"]
+    # Consider the end of a whole punctuation/closer cluster, never the middle
+    # of e.g. ？！”. Only a hard cut with no usable earlier boundary can break it.
+    pauses = {}
+    rank = 0
+    first = 0
+    for j, ch in enumerate(chars):
+        if ch in SENT_END + SECONDARY and not _is_protected_punctuation(chars, j):
+            if not rank:
+                first = j
+            rank = max(rank, 5 if ch in SENT_END else 3)
+        elif rank and (ch in _CLOSERS or depth[j + 1] < depth[j]):
+            continue
+        else:
+            if rank:
+                pauses[j] = (first, rank)
+            rank = 0
+    if rank:
+        pauses[len(chars)] = (first, rank)
+    parts = []
     start = 0
     while len(chars) - start > max_chars:
-        part = chars[start:]
-        info = _scan_structure(part)
-        limit = min(max_chars, len(part) - 1)
-        cut = -1
-        for k in range(limit, 0, -1):
-            if not info["balanced"]:
-                break
-            if info["depthBefore"][k] != 0:
+        cut = start + max_chars
+        best = 0
+        for k in range(cut, start, -1):
+            prev = chars[k - 1]
+            pause = pauses.get(k)
+            if pause and pause[0] >= start:
+                rank = pause[1]
+            elif (prev.isspace() or prev in PARTICLES) and _is_part_start(chars[k]):
+                rank = 1
+            else:
                 continue
-            next_char = part[k]
-            prev_char = part[k - 1]
-            if _is_whitespace(next_char):
-                if _next_part_start_ok(part, k):
-                    cut = k
-                    break
-            if prev_char in PARTICLES and _is_part_start(next_char):
-                cut = k
-                break
-        if cut <= 0:
-            break
-        text = "".join(part[:cut]).strip()
-        if text:
-            parts.append((list(text), True))
-        start += cut
-    rest = "".join(chars[start:]).strip()
-    if rest:
-        parts.append((list(rest), bool(parts)))
-    return parts or [(chars, False)]
+            rank += int(depth[k] == 0)
+            if rank > best:
+                best, cut = rank, k
+        parts.append((chars[start:cut], True))
+        start = cut
+    parts.append((chars[start:], True))
+    return parts
 
 
 def _segment(
@@ -283,69 +250,46 @@ def split_text_to_segments(
     """按 R1–R7 分句，返回带元数据的 segment 列表。"""
     try:
         max_chars = int(max_segment_chars)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         max_chars = DEFAULT_MAX_SEGMENT_CHARS
     if max_chars < 1:
         max_chars = DEFAULT_MAX_SEGMENT_CHARS
     text = "" if raw_text is None else str(raw_text)
-    if not text.strip():
-        return []
     chars = list(text)
     structure = _scan_structure(chars)
-
-    if not structure["balanced"]:
-        trimmed = text.strip()
-        if not trimmed:
-            return []
-        return [_segment(trimmed, False, True, int(structure["maxDepth"]), 0)]
-
-    raw_segments: list[str] = []
-    buf: list[str] = []
-    cursor = 0
+    depth = structure["depthBefore"]
+    result = []
+    start = i = 0
     n = len(chars)
-    while cursor < n:
-        ch = chars[cursor]
-        if ch in {"\n", "\r"} and structure["depthBefore"][cursor] == 0:
-            if buf:
-                raw_segments.append("".join(buf).strip())
-                buf = []
-            cursor += 1
+    while i < n:
+        ch = chars[i]
+        i += 1
+        if ch in SENT_END and not _is_protected_punctuation(chars, i - 1):
+            while i < n:
+                c = chars[i]
+                if c in SENT_END and not _is_protected_punctuation(chars, i):
+                    i += 1
+                elif c in _CLOSERS or depth[i + 1] < depth[i]:
+                    i += 1
+                else:
+                    break
+        elif ch not in "\r\n" and i < n:
             continue
-        buf.append(ch)
-        if (
-            structure["depthBefore"][cursor] == 0
-            and _is_boundary(ch)
-            and not _is_protected_punctuation(chars, cursor)
-        ):
-            j = cursor + 1
-            while (
-                j < n
-                and structure["depthBefore"][j] == 0
-                and _is_boundary(chars[j])
-                and not _is_protected_punctuation(chars, j)
-            ):
-                buf.append(chars[j])
-                j += 1
-            raw_segments.append("".join(buf).strip())
-            buf = []
-            cursor = j
+        if depth[i]:
             continue
-        cursor += 1
-    if buf:
-        raw_segments.append("".join(buf).strip())
-
-    result: list[dict[str, Any]] = []
-    for raw in raw_segments:
-        if not raw or not _has_speakable(raw):
-            continue
-        for part_chars, soft in _soft_split_text(list(raw), max_chars):
-            part_text = "".join(part_chars).strip()
-            if not part_text or not _has_speakable(part_text):
-                continue
-            info = _scan_structure(list(part_text))
-            result.append(
-                _segment(part_text, soft, False, int(info["maxDepth"]), len(result))
-            )
+        while i < n and chars[i].isspace():
+            i += 1
+        for part, soft in _soft_split_text(chars[start:i], max_chars):
+            info = _scan_structure(part)
+            result.append(_segment("".join(part), soft, not structure["balanced"],
+                                   info["maxDepth"], len(result)))
+        start = i
+    # A final protected interval or OCR anomaly must never drop a suffix.
+    if start < n:
+        for part, soft in _soft_split_text(chars[start:], max_chars):
+            info = _scan_structure(part)
+            result.append(_segment("".join(part), soft, not structure["balanced"],
+                                   info["maxDepth"], len(result)))
     return result
 
 
@@ -360,7 +304,7 @@ def split_sentences(text: str, max_len: int = MAX_LEN_DEFAULT) -> list[str]:
 def pause_after_ms(sentence: str, pauses: dict[str, int] | None = None) -> int:
     """句末标点 → 停顿时长（毫秒）。``pauses`` 可传自定义的“符号 → 毫秒”表。"""
     config = pauses if pauses is not None else DEFAULT_PAUSE_MS
-    s = (sentence or "").rstrip("”’」』）)")
+    s = (sentence or "").rstrip().rstrip(CLOSERS + "】〕》〉]}＂＇\"'")
     if not s:
         return max(0, int(config.get("empty", DEFAULT_PAUSE_MS["empty"])))
     last = s[-1]

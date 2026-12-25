@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from contextlib import asynccontextmanager
 
@@ -28,7 +29,8 @@ async def lifespan(_app: FastAPI):
     # 首次启动落盘默认配置，之后用户直接改 data/readaloud/inline-markup.json 即可。
     markup_config.ensure_file()
     engine_name = default_engine_name()
-    if engine_name in {"qwen3tts", "mlx"}:
+    preload = (os.environ.get("NOVEL_TTS_PRELOAD") or "none").strip().lower()
+    if preload not in {"none", "off", "0", ""} and engine_name in {"qwen3tts", "mlx"}:
         # 后台预加载模型，避免第一次试听再等
         threading.Thread(target=lambda name=engine_name: get_engine(name).warmup(), daemon=True).start()
     yield

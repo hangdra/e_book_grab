@@ -104,7 +104,7 @@
   .data-actions{ display:flex; gap:8px; align-items:center; }
 
   /* ---------- 统计 ---------- */
-  .stats{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:20px; }
+  .stats{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-bottom:20px; }
   .stat{
     display:flex; align-items:center; gap:12px; padding:14px 16px;
     background:var(--card); border:1px solid var(--line); border-radius:14px;
@@ -252,6 +252,14 @@
   .progress-fill{ height:100%; border-radius:4px; background:linear-gradient(90deg,var(--accent),var(--accent-deep)); }
   .book-actions{ display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-top:auto; padding-top:2px; }
   .book-actions .spacer{ flex:1 1 auto; }
+  .legacy-update-slot:empty{display:none}
+  .legacy-update-slot{display:flex;flex-direction:column;gap:5px;padding:7px 9px;border:1px solid var(--line);border-radius:9px;background:var(--bg-soft,var(--bg));font-size:11px}
+  .legacy-update-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .legacy-update-head .btn{margin-left:auto;flex:none}
+  .legacy-update-detail{color:var(--muted);overflow-wrap:anywhere}
+  .legacy-update-detail.err{color:var(--danger)}
+  .legacy-update-track{height:5px;border-radius:4px;background:var(--line);overflow:hidden}
+  .legacy-update-track>i{display:block;height:100%;background:var(--accent);border-radius:4px}
 
   /* 书籍卡片上的后台任务进度 */
   .book-job{
@@ -736,25 +744,12 @@
 
   <div class="fatal" id="fatal" hidden></div>
 
-  <section class="data-card">
-    <div class="data-info">
-      <span class="kicker">数 据 目 录</span>
-      <code id="dataDir">加载中…</code>
-      <p class="hint">书籍路径、朗读数据路径、朗读服务地址和阅读进度都保存在这里；直接复制整个目录即可备份或迁移。</p>
-      <p class="hint" id="lanHint" hidden></p>
-    </div>
-    <div class="data-actions">
-      <button class="btn small" id="btnCopyData">复制路径</button>
-      <button class="btn small" id="btnOpenData2">在 Finder 中打开</button>
-    </div>
-  </section>
-
   <section class="stats">
     <div class="stat"><div class="ico">📖</div><div><div class="num" id="statBooks">0</div><div class="lab">书架上的书</div></div></div>
     <div class="stat"><div class="ico">🎧</div><div><div class="num" id="statAudio">0</div><div class="lab">朗读数据就绪</div></div></div>
     <div class="stat"><div class="ico">🔊</div><div><div class="num" id="statServices">0</div><div class="lab">朗读服务</div></div></div>
-    <div class="stat"><div class="ico">⚠️</div><div><div class="num" id="statMissing">0</div><div class="lab">路径缺失</div></div></div>
   </section>
+  <p class="hint" id="lanHint" hidden style="margin-bottom:12px"></p>
 
   <nav class="tabs">
     <button class="tab active" data-tab="books">书架 <span class="count" id="tabBookCount">0</span></button>
@@ -1553,10 +1548,14 @@
     S.loading = true;
     try {
       const data = await api('/api/library/state');
+      const signature=rows=>JSON.stringify((rows||[]).map(b=>[b.work_id||b.id,b.book_md5||b.identity?.book_md5||null,b.revision||null]));
+      const changed=!!S.data && signature(S.data.books)!==signature(data.books);
       S.data = data;
+      if(changed)window.notifyBookCatalogChanged?.();
       $('#fatal').hidden = true;
       renderAll();
       loadActiveJobs();
+      void refreshLegacyMigrationList();
       if (!silent) {
         // 初次加载时不做额外提示
       }
@@ -1615,12 +1614,9 @@
 
   function renderAll() {
     if (!S.data) return;
-    $('#dataDir').textContent = S.data.data_dir || '—';
-    $('#dataDir').title = S.data.data_dir || '';
     $('#statBooks').textContent = S.data.stats.books;
     $('#statAudio').textContent = S.data.stats.with_audio;
     $('#statServices').textContent = S.data.stats.services;
-    $('#statMissing').textContent = S.data.stats.missing_books;
     $('#tabBookCount').textContent = S.data.stats.books;
     $('#tabServiceCount').textContent = S.data.stats.services;
     $('#footVersion').textContent = 'ebook-library v' + (S.data.version || '') + ' · ' + (S.data.server_time || '');
@@ -2038,6 +2034,144 @@
     } catch (e) {}
   }
 
+  /* LEGACY_UPDATE_BEGIN */
+  const legacyMigration={rows:new Map(),active:new Map(),starting:new Set(),notes:new Map(),
+    listPromise:null,listAgain:false,lastList:0,timer:null,polling:false,finished:new Map()};
+  const migrationPath=id=>'/api/library/books/'+encodeURIComponent(id)+'/audio-migration';
+  const migrationRunning=job=>['running','queued','stopping'].includes(job?.status);
+  function confirmedOld(row){return row?.has_legacy===true && Number(row.old_count??row.legacy_chunks)>0;}
+  function migrationCardHtml(book){
+    const id=String(book.id),row=legacyMigration.rows.get(id),job=legacyMigration.active.get(id)||row?.job;
+    const note=legacyMigration.notes.get(id),starting=legacyMigration.starting.has(id);
+    const busy=starting||migrationRunning(job);
+    // Unknown/absent data does not imply legacy. New pool-only and empty books
+    // deliberately render no migration control.
+    if(!busy && !note && !confirmedOld(row))return '';
+    const old=Number(row?.old_count??row?.legacy_chunks??0),eligible=Number(row?.eligible_chunks||0);
+    const head='<div class="legacy-update-head"><strong>'+(busy?'旧语料转换中':'旧语料升级')+'</strong>'+
+      (confirmedOld(row)?'<span>'+esc(old)+' 块 · '+esc(fmtBytes(row.legacy_bytes||0))+'</span>':'')+
+      (busy?'<button class="btn small" disabled>Update · 进行中</button>':
+        confirmedOld(row)&&row.can_start===true?'<button class="btn small primary" data-act="legacy-update" title="将已验证的旧语料转换到共享池后移除旧文件">'+
+        (note?.error?'重试 Update':'Update')+'</button>':'')+'</div>';
+    let detail='';
+    if(starting)detail='正在提交转换任务…';
+    else if(migrationRunning(job))detail='已处理 '+esc(job.processed??'—')+' / '+esc(job.total??'—')+
+      ' 块 · 已验证 '+esc(job.verified??'—')+' · 已移除 '+esc(job.removed_files??'—')+' 个文件'+(job.target_total!=null?' · 语料版本 '+esc(job.target_done??0)+'/'+esc(job.target_total):'');
+    else if(confirmedOld(row)&&row.can_start!==true){
+      const reasons=(row.blockers||[]).slice(0,2).map(b=>b.reason).filter(Boolean);
+      detail='旧语料暂不可转换'+(row.active_blocked?'：其他合成/迁移任务正在运行':reasons.length?'：'+reasons.join('；'):'：无可安全迁移的块');
+    }else if(confirmedOld(row))detail='可转换 '+eligible+' / '+old+' 块。转换且核验成功才移除对应旧音频。';
+    if(note?.text)detail+=(detail?' · ':'')+note.text;
+    const total=Number(job?.total),processed=Number(job?.processed);
+    const pct=Number.isFinite(total)&&total>0&&Number.isFinite(processed)?Math.max(0,Math.min(100,processed/total*100)):null;
+    const track=busy&&pct!=null?'<div class="legacy-update-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(pct)+'"><i style="width:'+pct+'%"></i></div>':'';
+    return head+track+(detail?'<div class="legacy-update-detail'+(note?.error?' err':'')+'" role="status">'+esc(detail)+'</div>':'');
+  }
+  function updateLegacyMigrationCards(){
+    if(!S.data || dragBook)return;
+    for(const slot of $$('#books [data-legacy-slot]')){
+      const book=S.data.books.find(b=>String(b.id)===slot.dataset.legacySlot);
+      if(book)slot.innerHTML=migrationCardHtml(book);
+    }
+  }
+  function migrationListRows(data){
+    const rows=data?.books;
+    return Array.isArray(rows)?rows.map(row=>[String(row.work_id||row.canonical_ref||row.id||''),row]):
+      rows && typeof rows==='object'?Object.entries(rows):[];
+  }
+  function migrationJob(data){return data?.job||((data?.id && data?.status)?data:null);}
+  function finishLegacyMigration(id,job){
+    const key=String(job.id)+":"+job.status;if(legacyMigration.finished.get(id)===key)return;
+    legacyMigration.finished.set(id,key);legacyMigration.active.delete(id);
+    const errors=Array.isArray(job.errors)?job.errors:[];
+    const verify=Number(job.verified),converted=Number(job.converted);
+    const success=['done','completed'].includes(job.status) && !errors.length && Number.isFinite(verify)&&verify>0 &&
+      Number.isFinite(converted)&&verify>=converted;
+    const msg=success?'已验证 '+verify+' 块，移除 '+(job.removed_files??'—')+' 个旧文件。':
+      '任务'+(job.status==='stopped'?'已停止':'未完全成功')+'；未验证旧文件保留。'+
+      (errors.length?' '+errors.slice(0,2).map(e=>typeof e==='string'?e:e.reason||e.error||e.message||'转换错误').join('；'):
+        job.error?' '+job.error:'');
+    legacyMigration.notes.set(id,{text:msg,error:!success});
+    // Hide cached eligibility until authoritative scan confirms leftovers.
+    legacyMigration.rows.delete(id);
+    toast(msg,!success);updateLegacyMigrationCards();
+    void refreshLegacyMigrationList(true);
+    if(success){void load(true);window.notifyBookCatalogChanged?.({work_id:id});}
+  }
+  async function refreshLegacyMigrationList(force=false){
+    if(document.hidden||!S.data)return;
+    if(legacyMigration.listPromise){if(force)legacyMigration.listAgain=true;return legacyMigration.listPromise;}
+    if(!force&&Date.now()-legacyMigration.lastList<30000)return;
+    legacyMigration.lastList=Date.now();
+    legacyMigration.listPromise=(async()=>{
+      try{
+        const data=await api('/api/library/audio-migration');
+        const rows=new Map(migrationListRows(data).filter(([id])=>!!id));
+        legacyMigration.rows=rows;
+        for(const [id,row] of rows){
+          const job=migrationJob(row);
+          if(migrationRunning(job))legacyMigration.active.set(id,job);
+          else if(legacyMigration.active.has(id) && job?.id===legacyMigration.active.get(id)?.id && job.status)finishLegacyMigration(id,job);
+          // Once a successful job's remaining scan is empty, hide the card's
+          // Update control and message; the success toast already informed user.
+          if(row.has_legacy===false && legacyMigration.notes.get(id)?.error===false)legacyMigration.notes.delete(id);
+        }
+        updateLegacyMigrationCards();scheduleLegacyMigrationPoll();
+      }catch(e){
+        // Do not keep an enabled action when server eligibility is unknown.
+        legacyMigration.rows.clear();updateLegacyMigrationCards();
+      }finally{legacyMigration.listPromise=null;if(legacyMigration.listAgain){legacyMigration.listAgain=false;void refreshLegacyMigrationList(true);}}
+    })();
+    return legacyMigration.listPromise;
+  }
+  function scheduleLegacyMigrationPoll(){
+    clearTimeout(legacyMigration.timer);legacyMigration.timer=null;
+    if(document.hidden||!legacyMigration.active.size||legacyMigration.polling)return;
+    legacyMigration.timer=setTimeout(pollLegacyMigration,2500);
+  }
+  async function pollLegacyMigration(){
+    if(document.hidden||legacyMigration.polling)return;
+    legacyMigration.polling=true;
+    const jobs=Array.from(legacyMigration.active);
+    await Promise.all(jobs.map(async([id,current])=>{
+      try{
+        const data=await api(migrationPath(id)+'?job_id='+encodeURIComponent(current.id));
+        const job=migrationJob(data);
+        if(!job||job.id!==current.id)throw new Error('未找到对应转换任务');
+        if(legacyMigration.active.get(id)?.id!==current.id)return;
+        if(migrationRunning(job)){legacyMigration.active.set(id,job);legacyMigration.notes.delete(id);}
+        else if(['done','completed','completed_with_errors','interrupted','stopped','failed','error'].includes(job.status))finishLegacyMigration(id,job);
+      }catch(e){
+        legacyMigration.notes.set(id,{text:'状态暂不可读取，继续查询：'+e.message,error:true});
+      }
+    }));
+    legacyMigration.polling=false;updateLegacyMigrationCards();scheduleLegacyMigrationPoll();
+  }
+  async function startLegacyMigration(book){
+    const id=String(book.id),row=legacyMigration.rows.get(id);
+    if(legacyMigration.starting.has(id)||legacyMigration.active.has(id)||
+      !confirmedOld(row)||row.can_start!==true)return;
+    const md5=book.book_md5||book.identity?.book_md5,contentId=book.tts_book_id||book.book_id;
+    if(!md5||!contentId||!row.target_book_id||row.book_id!==contentId||row.book_md5!==md5){toast('书籍内容身份尚未核对，请刷新后重试。',true);return;}
+    if(!confirm('将《'+book.name+'》的旧语料转换为新的分句 SQLite 共享池？\n\n'+
+      '将处理这本书已核验可迁移的全部旧语料版本；仅在新语料已写入并验证成功后移除对应旧音频及关联文件。未核验或转换失败的原件保留。电子书正文不变。确认开始？'))return;
+    legacyMigration.starting.add(id);legacyMigration.notes.delete(id);updateLegacyMigrationCards();
+    try{
+      const data=await jsonApi(migrationPath(id),'POST',{book_md5:row.book_md5,book_id:row.target_book_id,current_book_id:row.book_id,remove_originals:true});
+      const job=migrationJob(data);
+      if(!job?.id)throw new Error('服务端没有确认任务编号，请先刷新状态再重试');
+      if(migrationRunning(job)){legacyMigration.active.set(id,job);scheduleLegacyMigrationPoll();}
+      else if(['done','completed','completed_with_errors','interrupted','stopped','failed','error'].includes(job.status))finishLegacyMigration(id,job);
+      else throw new Error('服务端返回未知任务状态，请刷新');
+    }catch(e){legacyMigration.notes.set(id,{text:'转换未确认：'+e.message,error:true});toast(e.message,true);void refreshLegacyMigrationList(true);}
+    finally{legacyMigration.starting.delete(id);updateLegacyMigrationCards();}
+  }
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){clearTimeout(legacyMigration.timer);legacyMigration.timer=null;}
+    else{void refreshLegacyMigrationList(true);scheduleLegacyMigrationPoll();}
+  });
+  /* LEGACY_UPDATE_END */
+
   function bookCard(b) {
     const missing = !b.book_exists;
     const first = String(b.name || '书').trim().charAt(0) || '书';
@@ -2107,8 +2241,8 @@
           '<div class="cover">' + esc(first) + '</div>' +
           '<div class="title-wrap"><h3 title="' + esc(b.name) + '">' + esc(b.name) + '</h3>' +
             bookCharsHtml + noteHtml +
-            (b.work_id ? '<div class="sub" title="' + esc(b.work_id) + '">作品 ' +
-              esc(b.work_id.slice(0,8)) + (b.identity?.book_md5 ? ' · 正文 ' + esc(b.identity.book_md5.slice(0,8)) : '') + '</div>' : '') + '</div>' +
+            ((b.tts_book_id||b.book_id) ? '<div class="sub" title="' + esc(b.tts_book_id||b.book_id) + '">book_id: ' +
+              esc(b.tts_book_id||b.book_id) + '</div>' : '') + '</div>' +
           badge +
         '</div>' +
         '<div class="path-block">' +
@@ -2154,6 +2288,7 @@
             Math.min(100, Math.max(0, Math.round((Number(progress.frac) || 0) * 100))) + '%"></div></div><span>' +
             esc(progressText) + (progress.updated_at ? ' · ' + esc(relTime(progress.updated_at)) : '') + '</span></div>' : '') +
         '<div class="book-job" data-job-card="' + esc(b.id) + '" hidden></div>' +
+        '<div class="legacy-update-slot" data-legacy-slot="'+esc(b.id)+'">'+migrationCardHtml(b)+'</div>'+
         '<div class="book-actions">' +
           (b.book_exists
             ? '<a class="btn primary small" href="/ds2V2.html?book=' + encodeURIComponent(b.id) + '" target="_blank" rel="noopener">继续阅读</a>'
@@ -2163,7 +2298,9 @@
             ? '<span class="badge ok" title="电子书和朗读数据都已经在 data/ 下">已在项目内</span>'
             : '<button class="btn small" data-act="consolidate" title="把电子书和朗读数据移动到 data/ 下，路径会自动更新">移动到项目</button>') +
           '<span class="spacer"></span>' +
-          '<button class="btn small danger" data-act="delete" title="删除书籍记录，同时删除电子书文件和朗读数据">删除记录</button>' +
+          ((b.work_id||b.canonical_ref)
+            ? '<a class="btn small danger" href="/#library" title="统一正文由工作台维护，删除请在工作台确认">前往工作台管理正文</a>'
+            : '<button class="btn small danger" data-act="delete" title="仅旧独立书库：删除记录及其独立数据">删除旧记录</button>') +
         '</div>' +
       '</article>';
   }
@@ -2177,14 +2314,17 @@
     if (!book) return;
     const act = btn.dataset.act;
     try {
-      if (act === 'view-audio') {
+      if (act === 'legacy-update') {
+        await startLegacyMigration(book);
+      } else if (act === 'view-audio') {
         openVoicesDialog(book);
       } else if (act === 'compact-audio') {
         openCompactDialog(book);
       } else if (act === 'copy-md5') {
         const ident = book.identity || {};
         await copyText([
-          'book_md5: ' + (ident.book_md5 || ''),
+          'book_id: ' + (book.tts_book_id || book.book_id || ''),
+          'book_md5: ' + (book.book_md5 || ident.book_md5 || ''),
           'file_md5: ' + (ident.file_md5 || ''),
           'text_md5: ' + (ident.text_md5 || '')
         ].join('\n'));
@@ -2215,6 +2355,7 @@
         toast(msg, warnings.length > 0);
         await load(true);
       } else if (act === 'delete') {
+        if(book.work_id||book.canonical_ref){toast('统一正文删除请前往电子书工作台确认。',true);return;}
         if (!confirm('永久删除《' + book.name + '》？\n\n' +
             '会删除这条记录、阅读库专属目录内的电子书和朗读数据（外部文件保留），' +
             '以及对应的阅读进度和书签。\n\n删除后无法恢复。')) return;
@@ -2692,6 +2833,8 @@
   /* ---------------- 上传 ---------------- */
 
   window.onLocalBookAdded = () => load(true);
+  window.addEventListener('book-catalog-changed',()=>{if(!document.hidden)load(true);});
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)load(true);});
 
   async function uploadFiles(files) {
     const list = Array.from(files || []).filter(f => /\.(txt|text|md)$/i.test(f.name));
@@ -5597,10 +5740,6 @@
   }
 
   $('#btnOpenData').addEventListener('click', openData);
-  $('#btnOpenData2').addEventListener('click', openData);
-  $('#btnCopyData').addEventListener('click', () => {
-    if (S.data) copyText(S.data.data_dir);
-  });
   $('#btnRefresh').addEventListener('click', () => load().then(() => {
     loadRemoteStatus(true);
     toast('已刷新');

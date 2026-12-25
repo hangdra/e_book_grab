@@ -1012,7 +1012,10 @@
       : failedNotices.filter((task) => !state.noticeIds.has(task.id));
     const events = firstLoad ? [] : detectBookEvents(state.snapshot, nextBooks);
 
+    const previousIdentity=JSON.stringify(state.books.map(b=>[b.work_id||b.id,b.book_md5||null,b.revision||null]));
+    const nextIdentity=JSON.stringify(nextBooks.map(b=>[b.work_id||b.id,b.book_md5||null,b.revision||null]));
     state.books = nextBooks;
+    if(!firstLoad && previousIdentity!==nextIdentity)window.notifyBookCatalogChanged?.();
     state.tasks = nextTasks;
     state.stats = data.stats || {};
     if (data.translation) applyTranslationSettings(data.translation);
@@ -2189,7 +2192,7 @@
               delete entry.updateSelection;
               entry.textContent = "《" + row.name + "》已修改 " + info.changed + " 章。备份位于 " +
                 info.backup_dir + "。" + (info.simplified_invalidated ? "请重新转换简体。" : "") +
-                "要更新合成书库，请重新推送定稿。";
+                "统一书目已更新；后续合成按新正文版本匹配已有语料。";
               $('[data-settings-panel="predict"] .tool-output', els.settingsModal).replaceChildren();
               refreshDashboard();
             } catch (err) {
@@ -2681,7 +2684,7 @@
     const sourceText = book.source_url || book.directory_url || "";
     if (book.is_local_upload) {
       els.bookInfoSource.removeAttribute("href");
-      els.bookInfoSource.textContent = "本地上传的 TXT 文件";
+      els.bookInfoSource.textContent = book.upload_source === "IP上传" ? "IP上传的 TXT 文件" : "本地上传的 TXT 文件";
     } else if (sourceUrl) {
       els.bookInfoSource.href = sourceUrl;
       els.bookInfoSource.textContent = sourceText || sourceUrl;
@@ -2940,11 +2943,20 @@
     const actionBusy = (action) => state.actionBusy.has(`${book.id}:${action}`);
 
     const flags = [];
+    const md5Id = "clean:" + book.id;
+    const bookMd5 = book.book_md5 || window.localBookMd5s?.get(md5Id) || "";
+    const md5Text = bookMd5 || (crawled > 0 ? "待核对" : "暂无正文");
+    flags.push(`<span class="badge-flag book-md5-tag" data-local-book-md5="${escapeHtml(md5Id)}" data-canonical-md5="${escapeHtml(book.book_md5 || "")}" data-empty="${crawled > 0 ? "0" : "1"}" title="原文版整书内容 MD5">book_md5: ${escapeHtml(md5Text)}</span>`);
+    const publicBookId=book.tts_book_id||book.book_id||"";
+    if(publicBookId)flags.push(`<span class="badge-flag book-md5-tag" title="${escapeHtml(publicBookId)}">book_id: ${escapeHtml(publicBookId)}</span>`);
     if (book.simplified_status === "done" && book.has_simplified) {
       flags.push(`<span class="badge-flag">简体版</span>`);
     }
     const serialStatus = serialStatusValue(book);
     const localUpload = Boolean(book.is_local_upload);
+    if (book.upload_source === "IP上传") {
+      flags.push('<span class="badge-flag" title="从批量合成上传入口导入工作台">IP上传</span>');
+    }
     if (!localUpload) {
       flags.push(
         `<button type="button" class="badge-flag serial-status-tag is-${serialStatus}" data-action="serial-status" title="点击修改连载状态">${escapeHtml(SERIAL_STATUS_LABELS[serialStatus])}</button>`
@@ -3045,7 +3057,7 @@
 
     if (total > 0 && crawled === total) {
       const publishing = state.actionBusy.has(book.id + ":publish");
-      actions.push(`<button type="button" class="btn btn-primary btn-sm" data-action="publish" ${activeTaskBusy || publishing ? "disabled" : ""}>${publishing ? "正在推送…" : "推送到阅读库"}</button>`);
+      actions.push(`<button type="button" class="btn btn-primary btn-sm" data-action="publish" ${activeTaskBusy || publishing ? "disabled" : ""}>${publishing ? "正在打开…" : "打开阅读库"}</button>`);
     }
     if (total > 0) {
       const failed = (status === "partial" || status === "failed") && crawled < total;
@@ -3097,9 +3109,15 @@
 
   // 轮询刷新时不能整段重写书库：替换掉正在 :hover 的 .book-card 会让
   // transform 过渡从头播放，鼠标停在卡片上时就会规律地“跳”一下。
+  let libraryMd5Signature = "";
   function renderBooks() {
     if (!state.loaded) return;
     const allBooks = state.books;
+    const md5Signature = JSON.stringify(allBooks.map(b => [b.id, b.updated_at, b.crawled_chapters, b.word_count]));
+    if (md5Signature !== libraryMd5Signature) {
+      libraryMd5Signature = md5Signature;
+      if(allBooks.some(b=>!Object.hasOwn(b,"book_md5"))) window.refreshLocalBookMd5s?.();
+    }
     const query = state.query.trim().toLowerCase();
     const filtered = query
       ? allBooks.filter((book) => `${book.title || ""} ${book.author || ""}`.toLowerCase().includes(query))
@@ -4938,8 +4956,8 @@
       ? "切换到章节原文"
       : "切换到简体版正文";
     els.chapterReaderEditBtn.hidden = !loaded || editing;
-    els.chapterReaderEditBtn.disabled = busy || activeTask;
-    els.chapterReaderEditBtn.title = activeTask
+    els.chapterReaderEditBtn.disabled = busy || activeTask || showingSimplified;
+    els.chapterReaderEditBtn.title = showingSimplified ? "简体仅预览；请先切换原版再编辑正文。" : activeTask
       ? "这本书有任务正在进行中，暂时不能修改章节。"
       : "修改这一章的卷名、章节名和正文";
     els.chapterReaderEditBtn.innerHTML = `${icon("edit")}<span>修改</span>`;
@@ -5039,6 +5057,7 @@
       );
       if (state.chapters !== chapters || chapters.reader !== reader) return;
       const chapter = data.chapter || {};
+      reader.revision=data.book?.revision||null;
       reader.title = chapter.title || reader.title;
       reader.volumeTitle =
         chapter.volume_title != null
@@ -5067,7 +5086,7 @@
       reader.simplifiedAvailable = Boolean(chapter.simplified_available);
       reader.simplifiedContent = chapter.simplified_content || "";
       reader.isSimplified = Boolean(chapter.is_simplified);
-      reader.mode = reader.simplifiedAvailable && reader.preferredEdition !== "original" ? "simplified" : "original";
+      reader.mode = reader.simplifiedAvailable && reader.preferredEdition === "simplified" ? "simplified" : "original";
       reader.editing = false;
       reader.saving = false;
       reader.editError = "";
@@ -5189,6 +5208,7 @@
     const chapters = state.chapters;
     const reader = chapters && chapters.reader;
     if (!chapters || !reader || reader.loading || reader.error || reader.editing) return;
+    if(reader.mode==="simplified"){showToast("请先切换原版再编辑正文。",{type:"warning"});return;}
     if (chapters.book && chapters.book.active_task_kind) {
       showToast("当前有任务正在进行中，任务完成后才能修改章节。", {
         type: "warning",
@@ -5241,7 +5261,7 @@
   async function saveChapterReaderEdit() {
     const chapters = state.chapters;
     const reader = chapters && chapters.reader;
-    if (!chapters || !reader || !reader.editing || reader.saving || !chapters.book) return;
+    if (!chapters || !reader || !reader.editing || reader.saving || !chapters.book || reader.mode==="simplified") return;
     const content = chapterReaderEditValue(reader);
     const title = chapterReaderTitleEditValue(reader).trim();
     const volumeTitle = chapterReaderVolumeTitleEditValue(reader).trim();
@@ -5276,7 +5296,7 @@
     renderChapterReaderUi();
     const bookId = chapters.book.id;
     const idx = reader.idx;
-    const payload = { content, title, volume_title: volumeTitle };
+    const payload = {content,title,volume_title:volumeTitle,...(reader.revision?{expected_revision:reader.revision}:{})};
     try {
       const data = await requestJson(
         `/api/books/${encodeURIComponent(bookId)}/chapters/${idx}/replace`,
@@ -5522,6 +5542,7 @@
     if (!chapter) return;
     chapters.successNotice = "";
     chapters.editor = {
+      expectedRevision:chapters.book.revision||null,
       idx: chapter.idx,
       ordinal: chapter.ordinal,
       title: chapter.title || "未命名章节",
@@ -5685,6 +5706,7 @@
     }
 
     const bookId = chapters.book.id;
+    if(editor.expectedRevision)payload.expected_revision=editor.expectedRevision;
     const idx = editor.idx;
     const ordinal = editor.ordinal ?? idx;
     const wasFailed = !editor.crawled;
@@ -6723,13 +6745,14 @@
     setActionBusy(key, true);
     try {
       if (action === "publish") {
-        const format = book.has_simplified ? "simplified" : "original";
-        const edition = book.has_simplified ? "简体版" : "原版";
-        if (!window.confirm(`将《${book.title}》的${edition}推送到阅读库？\n相同内容只推送一次，内容变更后另存新版，保留阅读批注与改句。`)) return;
+        if(book.work_id && book.book_md5){window.location.href="/ds2V2.html?book="+encodeURIComponent(book.work_id);return;}
+        const format = "original";
+        if (!window.confirm(`打开《${book.title}》的当前原文定稿？\n阅读、工作台和合成共用这份正文；简体派生仅预览或导出。`)) return;
         const result = await requestJson(`/api/books/${book.id}/publish`, {
           method: "POST", body: JSON.stringify({ format }),
         });
-        showToast(`《${result.name}》${result.created ? "已推送到阅读库" : "已在阅读库中"}，可从顶部「阅读库」打开。`, {type:"success"});
+        showToast(`《${result.name || book.title}》已在统一书目，可从阅读库打开。`, {type:"success"});
+        window.notifyBookCatalogChanged?.(result);
         return;
       }
       if (action === "download-original" || action === "download-simplified") {
@@ -7242,6 +7265,7 @@
     });
 
     document.addEventListener("keydown", handleGlobalKeydown);
+    window.addEventListener("book-catalog-changed",()=>refreshDashboard());
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) refreshDashboard();
     });

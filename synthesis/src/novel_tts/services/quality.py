@@ -178,10 +178,12 @@ def _repetitive_span(
     min_span_sec: float,
     min_lag_sec: float = 0.20,
     max_lag_sec: float = 2.50,
+    frame_features=None,
 ) -> dict[str, Any]:
     """检测是否存在持续 > min_span_sec 的重复片段（重复吸引子 / 拖尾）。"""
     hop_sec = 0.04
-    rms, features, _times = _frame_features(data, sample_rate, hop_sec=hop_sec)
+    rms, features, _times = (frame_features if frame_features is not None else
+                              _frame_features(data, sample_rate, hop_sec=hop_sec))
     n = len(features)
     if n < 8:
         return {"detected": False, "span_sec": 0.0, "lag_sec": 0.0}
@@ -210,15 +212,15 @@ def _repetitive_span(
         dist = np.where(pair_active, dist, np.inf)
         good = dist < threshold
         # 最长连续 True
-        run = 0
-        longest = 0
-        for flag in good:
-            if flag:
-                run += 1
-                if run > longest:
-                    longest = run
-            else:
-                run = 0
+        # Boundaries of False runs; virtual False at both ends. This
+        # computes exactly the same longest contiguous True run without a
+        # Python loop over every audio frame for every candidate lag.
+        breaks = np.flatnonzero(~good)
+        if not breaks.size:
+            longest = len(good)
+        else:
+            longest = max(int(breaks[0]), len(good)-1-int(breaks[-1]),
+                          int(np.max(np.diff(breaks), initial=1))-1)
         if longest > best_span:
             best_span = longest
             best_lag = lag
@@ -283,11 +285,15 @@ def check_audio(
             report.ok = False
             report.issues.append("duration_runaway")
 
+    # Repetition and edge/noise detection use identical 80 ms / 40 ms
+    # frames and read (not mutate) these features. Compute the FFT only once.
+    frame_features = _frame_features(data, sample_rate) if check_repetition or check_edges else None
     if check_repetition:
         rep = _repetitive_span(
             data,
             sample_rate,
             min_span_sec=_env_float("NOVEL_TTS_QC_REPEAT_MIN_SEC", 2.0),
+            frame_features=frame_features,
         )
         metrics["repetition"] = rep
         if rep["detected"]:
@@ -295,7 +301,7 @@ def check_audio(
             report.issues.append("repetition_loop")
 
     if check_edges:
-        rms, _features, _times = _frame_features(data, sample_rate)
+        rms, _features, _times = frame_features
         silence_db = _env_float("NOVEL_TTS_QC_SILENCE_DB", -50.0)
         silent = rms < 10 ** (silence_db / 20.0)
         edge_silence = _edge_true_run(silent)

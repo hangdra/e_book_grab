@@ -217,7 +217,7 @@ def _rename_temp(target: Path) -> Path:
 
 def _write_manifest(path: Path, fmt: str, ext: str, bitrate: int, size: int) -> bool:
     data = _read_json(path)
-    if data is None:
+    if data is None or data.get("storage_kind") == "pool_manifest_v1":
         return False
     data["format"] = fmt
     data["ext"] = ext
@@ -244,6 +244,9 @@ def _rewrite_summary(chapters: Path, chapter: int) -> None:
         try:
             index = int(raw_index)
         except (TypeError, ValueError):
+            continue
+        if isinstance(item, dict) and item.get("storage_kind") == "pool_manifest_v1":
+            total += int(item.get("bytes") or 0)
             continue
         base = chapters / f"{chapter:06d}-{int(index):03d}"
         size = 0

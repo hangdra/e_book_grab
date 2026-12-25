@@ -16,7 +16,7 @@ class BookSyncTests(ApiTestBase):
         target = ApiTestBase()
         target.setUp()
         self.addCleanup(target.tearDown)
-        book = self.admin_server.library.publish("demo", "远端书籍", "第一章 远端正文。", "原版")
+        book = self.admin_server.library.import_book_bytes("第一章 开头\n远端正文。\n".encode("utf8"),"远端书籍")["book"]
         payload = dict(address=target.base_url)
         self.assertEqual(self.post("/api/sync/connect", payload).status_code, 403)
         self.admin_server.lan_pages = True
@@ -38,8 +38,8 @@ class BookSyncTests(ApiTestBase):
         self.addCleanup(target.tearDown)
         shelf = self.admin_server.library
         text = "第一章 修订\n　　修订后的段落。\n"
-        shelf.publish("source", "读本", text, "修订")
-        target.admin_server.library.publish("other", "读本", "保留旧版。", "原版")
+        shelf.import_book_bytes(text.encode("utf8"), "同步")
+        target.admin_server.library.import_book_bytes("本地旧版。".encode("utf8"),"同步")
         db = self.service.db
         db.create_book(book_id="abc", title="预处理", author="作者", status="completed",
                        source_url="upload://abc", directory_url="upload://abc", complete_snapshot=True,
@@ -55,10 +55,16 @@ class BookSyncTests(ApiTestBase):
                 self.assertTrue(response.ok, response.text)
                 self.assertEqual(response.json()["created"], created)
         books = target.get("/api/library/books").json()["books"]
-        self.assertEqual(len(books), 2)
-        self.assertCountEqual([export_book(target.admin_server, "reader", b["id"])["text"]
-                               for b in books], [text, "保留旧版。"])
-        crawler, = target.service.db.list_books()
+        self.assertEqual(len(books), 3)  # all canonical current books, including crawler
+        source_reader=self.admin_server.library.get_book_raw(next(b["id"] for b in result["books"] if b["kind"]=="reader"))
+        reader_digests=[export_book(target.admin_server,"reader",b["id"])["book_md5"] for b in books]
+        self.assertIn(self.service.canonical_snapshot(source_reader["work_id"])["book_md5"],reader_digests)
+        crawler=next(b for b in target.service.db.list_books() if b["title"]==self.service.db.get_book("abc")["title"])
         self.assertEqual(crawler["crawled_chapters"], 1)
-        self.assertEqual(export_book(self.admin_server, "crawler", "abc"),
-                         export_book(target.admin_server, "crawler", crawler["id"]))
+        source=export_book(self.admin_server,"crawler","abc")
+        target_copy=export_book(target.admin_server,"crawler",crawler["id"])
+        self.assertEqual(source["book_md5"],target_copy["book_md5"])
+        self.assertEqual(source["book_id"],target_copy["book_id"])
+        self.assertEqual(source["text"],target_copy["text"])
+        self.assertEqual([r["title"] for r in source["chapters"]],
+                         [r["title"] for r in target_copy["chapters"]])

@@ -17,19 +17,20 @@
 `segments[].sentence_text`，数字转汉字等朗读归一化结果写在 `text` / `n_text`；
 句子 md5 仍由 `sentence_text` 计算，不能用片段文本改写。
 
-`MD5_VERSION` 与 ebook-library 保持一致：当前为 3。算法本身没有变化，版本号
+`MD5_VERSION` 与 ebook-library 保持一致：当前为 4。卷章推断修正需重新验证指纹，版本号
 用于让旧缓存重新校验/重写。
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 from .tts_cache import normalize_sentence_text as cache_normalize_text
 from .tts_cache import sentence_md5 as cache_sentence_md5
 
-MD5_VERSION = 3
+MD5_VERSION = 4
 MD5_ALGO = "md5"
 
 
@@ -84,3 +85,42 @@ def file_md5(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+
+def book_id_contract(*, md5_version: int | None = None,
+                     splitter_version: int | None = None,
+                     max_segment_chars: int | None = None) -> dict:
+    """Stable configuration of the current content-id rule (not a voice key)."""
+    from ..frontend import segment
+
+    return {
+        "md5_version": MD5_VERSION if md5_version is None else int(md5_version),
+        "splitter_version": segment.SPLITTER_VERSION if splitter_version is None else int(splitter_version),
+        "max_segment_chars": segment.DEFAULT_MAX_SEGMENT_CHARS if max_segment_chars is None else int(max_segment_chars),
+    }
+
+
+def book_id_from_md5(book_md5: str, *, md5_version: int | None = None,
+                     splitter_version: int | None = None,
+                     max_segment_chars: int | None = None) -> str:
+    """Versioned public content id; legacy book_md5 remains a geometry digest.
+
+    All callers share this UTF-8 compact JSON contract. The current geometry
+    already encodes chapter and sentence order/boundaries. Display title,
+    mutable paths, work_id and audio-specific configuration are excluded.
+    """
+    digest = str(book_md5 or "").lower()
+    if not is_md5(digest):
+        raise ValueError("无效的书本内容MD5")
+    contract = book_id_contract(md5_version=md5_version,
+                                splitter_version=splitter_version,
+                                max_segment_chars=max_segment_chars)
+    payload = ["book-id-v2", digest, contract["md5_version"], contract["splitter_version"],
+               {"max_segment_chars": contract["max_segment_chars"]}]
+    return "bk_" + md5_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True))
+
+
+def splitter_signature() -> str:
+    """Canonical serialization used by catalog cache/revision compatibility."""
+    return json.dumps(book_id_contract(), ensure_ascii=False, separators=(",", ":"), sort_keys=True)

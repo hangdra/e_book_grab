@@ -862,6 +862,12 @@
           </section>
           <section class="settings-panel text-tool" data-settings-panel="replace" aria-label="替换" hidden>
             <div class="settings-panel-head"><h3>替换</h3>
+              <button type="button" class="btn btn-secondary" data-history-open>历史</button>
+              <dialog aria-label="替换历史" style="max-width:min(95vw,65rem);max-height:80vh;overflow:auto">
+                <h3>替换历史</h3><button type="button" data-close>关闭</button>
+                <table><thead><tr><th>匹配方式</th><th>查找内容</th><th>替换为</th><th>备注</th><th>操作</th></tr></thead><tbody></tbody></table>
+                <p role="status"></p><button type="button" data-more hidden>加载更多</button>
+              </dialog>
               <p class="settings-panel-desc">仅修改原文章节正文。先查找，再逐本确认。自动备份，旧译文将失效，已推送版本保持不变。</p></div>
             <div class="tool-books"></div>
             <form class="tool-fields">
@@ -1349,6 +1355,7 @@
   <script src="/static/pause-settings.js" defer></script>
   <script src="/static/narration.js" defer></script>
   <script src="/static/app.js" defer></script>
+<script src="/static/replacement-history.js" defer></script>
 <script src="/static/local-books.js" defer></script>
 </body>
 </html>

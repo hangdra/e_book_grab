@@ -150,6 +150,55 @@ class LocalTxtUploadApiTests(ApiTestBase):
         self.assertIn("第一段正文。", text)
         self.assertIn("第二章 再會", text)
 
+    def test_batch_txt_upload_reuses_workbench_and_registers_its_export(self) -> None:
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from reader_app import bookid
+        from synthesis.src.novel_tts.services import book_import, identity
+        seen = []
+        class Worker(BaseHTTPRequestHandler):
+            def do_POST(worker):
+                raw = worker.rfile.read(int(worker.headers["Content-Length"]))
+                chapters = book_import.chapters_for_register(book_import.parse_book(raw.decode("utf8")))
+                digest = identity.book_md5({str(row["index"]): {"sentences": row["sentences"]} for row in chapters})
+                seen.append((worker.path, raw, digest))
+                output = json.dumps({"book_id": identity.book_id_from_md5(digest), "md5": digest, "chapters": chapters}).encode()
+                worker.send_response(200)
+                worker.send_header("Content-Length", str(len(output)))
+                worker.end_headers()
+                worker.wfile.write(output)
+            def log_message(self, *args):
+                pass
+        worker = ThreadingHTTPServer(("127.0.0.1", 0), Worker)
+        thread = threading.Thread(target=worker.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(worker.server_close)
+        self.addCleanup(worker.shutdown)
+        raw = "第一章 初見\n正文一。\n\n第二章 再會\n正文二。\n".encode("utf-8")
+        path = "/api/v1/reader/import?filename=some.txt"
+        # Failed second stage leaves a workbench record, retry uses precisely it.
+        with patch.object(self.admin_server.local_speech, "proxy_target", return_value=None):
+            failed = self.session.post(self.base_url+path,data=raw,timeout=10)
+        self.assertEqual(failed.status_code,503,failed.text)
+        original = failed.json()["workbench_book_id"]
+        self.assertTrue(failed.json()["workbench_saved"])
+        with patch.object(self.admin_server.local_speech,"proxy_target",return_value=worker.server_address):
+            one = self.session.post(self.base_url+path,data=raw,timeout=10)
+            two = self.session.post(self.base_url+path,data=raw,timeout=10)
+        self.assertEqual(one.status_code,200,one.text)
+        self.assertEqual(two.status_code,200,two.text)
+        self.assertEqual(one.json()["workbench_book_id"],original)
+        self.assertEqual(two.json()["workbench_book_id"],original)
+        self.assertTrue(two.json()["workbench_reused"])
+        self.assertEqual(len(self.dashboard()["books"]),1)
+        self.assertEqual(self.dashboard()["books"][0]["upload_source"],"IP上传")
+        canonical=self.service.download_info(original,"original")[0].encode("utf8")
+        self.assertEqual(seen[0][1],canonical)
+        self.assertEqual(seen[1][1],canonical)
+        self.assertEqual(one.json()["md5"],one.json()["workbench_book_md5"])
+        self.assertEqual(one.json()["md5"],bookid.book_md5_for("",bookid.parse_book(canonical.decode())["chapters"]))
+
     def test_upload_defaults_title_to_filename(self) -> None:
         response = self.upload("第一章 開始\n正文。\n", filename="我的电子书.txt")
         self.assertEqual(response.status_code, 201, response.text)

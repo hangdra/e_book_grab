@@ -40,7 +40,7 @@ class AdminServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler], service: LibraryService, web_dir: Path) -> None:
         self.service = service
         self.narration = Narration(service.db)
-        self.library = Shelf(service.data_dir / "reader")
+        self.library = Shelf(service.data_dir / "reader", canonical_service=service)
         self.library.narration = self.narration
         self.local_speech = LocalSpeech(service.db)
         self.origins_lock = threading.Lock()
@@ -198,6 +198,27 @@ class AdminHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         try:
             path = self._route_path()
+            if path == "/api/v1/reader/books":
+                from .local_books import tts_catalog_rows
+                self._send_json(200, tts_catalog_rows(self.server))
+                return
+            ebook_match=re.fullmatch(r"/api/v1/reader/books/(bk_[0-9a-f]{32})/ebook",path)
+            if ebook_match:
+                try:
+                    snap=self.server.service.canonical_snapshot(ebook_match[1])
+                except ApiError as exc:
+                    if exc.status_code!=404:
+                        raise
+                    snap=None
+                if snap and snap.get("complete") and snap.get("book_id")==ebook_match[1]:
+                    name=(snap.get("title") or "book")+".txt"
+                    self._send_bytes(snap["text"].encode("utf-8"),content_type="text/plain; charset=utf-8",
+                                     headers={"Content-Disposition":"attachment; filename*=UTF-8''"+quote(name,safe=""),
+                                              "Cache-Control":"no-cache"})
+                    return
+                # An immutable older registration, if present, may still be
+                # downloaded through its worker ID. Never serve current text
+                # under an old identity.
             if self._handle_tts_request(path):
                 return
             if dispatch_reader(self):
@@ -242,9 +263,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             if path == "/api/local-books":
                 if not self._is_local_client():
                     raise ApiError("仅限本机共享。", 403)
-                from .local_books import catalog
-                self._send_json(200, {"books": [{"id": key, "title": name}
-                                                for key, name, _ in catalog(self.server)]})
+                from .local_books import catalog_rows
+                self._send_json(200, catalog_rows(self.server))
                 return
             if path == "/api/dashboard":
                 self._send_json(200, self.server.service.dashboard())
@@ -360,10 +380,110 @@ class AdminHandler(BaseHTTPRequestHandler):
             raise ApiError("静态资源不存在。", 404)
         self._send_file(candidate)
 
+    def _import_tts_txt_via_workbench(self) -> bool:
+        """Register TTS from one canonical SQL revision; never trust stale browser text."""
+        import http.client
+        import hashlib
+        from urllib.parse import urlencode
+        from reader_app.bookid import decode_book_bytes
+        params = parse_qs(urlsplit(self.path).query)
+        filename = (params.get("filename") or [""])[0]
+        origin = (params.get("origin") or [""])[0]
+        ref = (params.get("canonical_ref") or [""])[0]
+        expected = (params.get("expected_md5") or [""])[0].lower()
+        requested_id = (params.get("expected_book_id") or [""])[0].lower()
+        if not ref and not re.search(r"\.(?:txt|text|md)$", filename, re.I):
+            return False
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError as exc:
+            raise ApiError("请求长度无效", 400) from exc
+        if length < 0 or length > 50 * 1024 * 1024:
+            self.close_connection = True
+            raise ApiError("TXT 不能超过 50 MB", 413)
+        raw = self.rfile.read(length) if length else b""
+        if len(raw) != length:
+            raise ApiError("上传内容不完整", 400)
+        service = self.server.service
+        if ref:
+            if not re.fullmatch(r"[a-f0-9]{32}", expected):
+                raise ApiError("缺少或无效的 expected_md5", 400)
+            snap = service.canonical_snapshot(ref)
+            if (not snap.get("complete") or snap.get("book_md5") != expected
+                    or (requested_id and snap.get("book_id") != requested_id)):
+                raise ApiError("书籍版本已变化，请刷新并选择当前版本", 409)
+        else:
+            if not raw:
+                raise ApiError("上传 TXT 为空", 400)
+            title = (params.get("name") or [None])[0] or Path(filename).stem
+            # Old local clients can still submit a canonical export without a
+            # ref. It gets a content-verified canonical import, not a second DB.
+            snap = service.canonical_import(
+                decode_book_bytes(raw), title,
+                source="sync" if origin in {"reader", "clean"} else "batch")
+        work_id = snap["work_id"]
+        expected = snap["book_md5"]
+        content_id = snap["tts_book_id"]
+        revision = str(snap["revision"])
+        title = snap.get("title") or snap.get("name") or filename
+        canonical = snap["text"].encode("utf-8")
+        content_sha256=hashlib.sha256(canonical).hexdigest()
+        details = dict(workbench_book_id=work_id,workbench_book_md5=expected,
+                       workbench_saved=True,workbench_reused=bool(snap.get("reused")),
+                       work_id=work_id,canonical_ref=work_id,book_md5=expected,
+                       tts_book_id=content_id,canonical_revision=revision)
+        target = self.server.local_speech.proxy_target()
+        if target is None:
+            self._send_json(503, dict(details,error="电子书已保存到统一数据库；合成服务未启动"))
+            return True
+        path = "/api/v1/reader/import?" + urlencode({
+            "filename": re.sub(r"\.(?:txt|text|md)$", ".txt", filename, flags=re.I) if filename else title + ".txt",
+            "name":title,"origin":"clean","canonical_ref":work_id,
+            "expected_md5":expected,"canonical_revision":revision,"expected_book_id":content_id,
+            "content_sha256":content_sha256})
+        conn = http.client.HTTPConnection(target[0], int(target[1]), timeout=1800)
+        try:
+            conn.request("POST", path, body=canonical, headers={"Content-Type":"application/octet-stream"})
+            response = conn.getresponse()
+            payload = json.loads(response.read().decode("utf-8"))
+            if response.status >= 400:
+                raise ApiError(str(payload.get("detail") or payload.get("error") or "合成登记失败"), response.status)
+            if payload.get("book_id") != content_id or (payload.get("md5") or payload.get("book_md5")) != expected:
+                raise ApiError("合成登记与数据库正文身份不一致", 409)
+            current = service.canonical_snapshot(work_id)
+            if (current.get("book_md5") != expected or current.get("book_id") != content_id
+                    or str(current["revision"]) != revision):
+                raise ApiError("登记期间正文发生修改，请刷新后再合成", 409)
+        except (OSError, ValueError, http.client.HTTPException, ApiError) as exc:
+            self._send_json(exc.status_code if isinstance(exc, ApiError) else 502,
+                            dict(details,error="电子书已保存到统一数据库；合成登记未确认：" + str(exc)))
+            return True
+        finally:
+            conn.close()
+        service.canonical_bind_alias("tts:"+content_id,work_id,source="tts")
+        payload.update(details)
+        self._send_json(200,payload)
+        return True
+
     # ------------------------------------------------------------------ POST
     def do_POST(self) -> None:  # noqa: N802
         try:
             path = self._route_path()
+            if path == "/api/local-revision/commit":
+                import secrets
+                from .local_revision import commit
+                token = self.headers.get("X-Local-Revision-Token","")
+                if not self._is_local_client() or not secrets.compare_digest(token,self.server.local_speech.revision_token):
+                    self.close_connection = True
+                    raise ApiError("仅允许本机合成进程提交书籍修订。",403)
+                try:
+                    result = commit(self.server,self._read_json())
+                except (ValueError,OSError,TypeError,KeyError) as exc:
+                    result = {"status":"sync_pending","error":str(exc)}
+                self._send_json(200,result)
+                return
+            if path == "/api/v1/reader/import" and self._import_tts_txt_via_workbench():
+                return
             if self._handle_tts_request(path):
                 return
             if path.startswith("/api/sync/"):
@@ -482,6 +602,24 @@ class AdminHandler(BaseHTTPRequestHandler):
                 result = self.server.service.set_preprocess_settings(payload)
                 self._send_json(200, result)
                 return
+            if path in ("/api/text/replacement-history/list", "/api/text/replacement-history/note"):
+                if not self._is_local_client():
+                    raise ApiError("替换历史仅限本机访问。", 403)
+                payload = self._read_json(max_bytes=16384)
+                db = self.server.service.db
+                if path.endswith("/list"):
+                    before = payload.get("before")
+                    if before is not None and (type(before) is not int or not 0 < before < 2**63):
+                        raise ApiError("历史页游标无效。", 400)
+                    self._send_json(200, db.replacement_history_page(before))
+                else:
+                    rid, note = payload.get("id"), payload.get("note")
+                    if type(rid) is not int or not 0 < rid < 2**63 or not isinstance(note, str) or len(note) > 1000:
+                        raise ApiError("历史编号无效或备注超过 1000 字。", 400)
+                    if not db.update_replacement_note(rid, note):
+                        raise ApiError("替换记录不存在。", 404)
+                    self._send_json(200, {"saved": True})
+                return
             if path == "/api/text/prediction-chapter":
                 from .text_tools import prediction_chapter
                 payload = self._read_json(max_bytes=8 * 1024 * 1024)
@@ -544,6 +682,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                     file_base64=payload.get("file_base64"),
                     title=title,
                     volume_title=volume_title,
+                    expected_revision=payload.get("expected_revision"),
                 )
                 self._send_json(200, result)
                 return

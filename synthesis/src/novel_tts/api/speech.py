@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import hashlib
+from dataclasses import replace
 import logging
 import re
 import time
+import threading
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field
@@ -16,7 +19,7 @@ from ..config import settings
 from ..platform import audio
 from ..services import synth as synth_service
 from ..services import voices as voice_service
-from ..services import quality, tts_cache
+from ..services import quality, tts_cache, library, live_prefetch, pool_corpus
 from ..services.sampling import SamplingParams
 
 router = APIRouter(tags=["speech"])
@@ -507,3 +510,149 @@ def delete_tts_cache(
     if not store.delete(cache_key, purge_audio=purge_audio):
         raise HTTPException(status_code=404, detail="缓存条目不存在")
     return {"deleted": cache_key, "purge_audio": purge_audio}
+
+
+class PrefetchItem(BaseModel):
+    id: str = Field(min_length=1,max_length=128)
+    text: str = Field(min_length=1,max_length=2048)
+
+
+class PrefetchRequest(BaseModel):
+    session_id: str = Field(min_length=16,max_length=128)
+    items: list[PrefetchItem] = Field(min_length=1,max_length=32)
+    voice_id: str | None = None
+    voice: str | None = None
+    engine: str | None = None
+    speed: float = Field(default=1.0,ge=0.25,le=4.0)
+    cache: bool = True
+    auto_markup: bool = True
+    sampling_params: SamplingOverride | None = None
+    greedy: bool = False
+    # Advisory context from the text already visible in the current reader;
+    # never use unverified remote book identifiers to access additional files.
+    book_id: str | None = Field(default=None,max_length=128)
+    chapter: int | str | None = None
+    revision: str | None = Field(default=None,max_length=128)
+    context_before: str = Field(default="",max_length=2048)
+    context_after: str = Field(default="",max_length=2048)
+
+
+def _live_busy():
+    # In-memory status only; no disk scans, no cancellation of formal jobs.
+    with library._BATCH_LOCK:
+        if library._BATCH and library._BATCH.get("status") == "running":
+            return True
+    with library._JOBS_LOCK:
+        return (any(job.get("status") == "running" for job in library._JOBS.values())
+                or synth_service.interactive_pending())
+
+
+def _live_lookup(task):
+    from ..services import live_synth
+    voice,options=task.config
+    return live_synth.live_lookup(task.text,voice,context_before=task.before,
+                                     context_after=task.after,scope_id=task.key,**options)
+
+
+def _live_generate(tasks,on_result,on_failed,should_stop):
+    from ..services import live_synth
+    voice,options=tasks[0].config
+    live_synth.live_synthesize(
+        [t.text for t in tasks],voice,
+        contexts=[(t.before,t.after) for t in tasks],
+        scope_ids=[t.key for t in tasks],on_result=on_result,on_failed=on_failed,
+        should_stop=should_stop,**options)
+
+
+def _live_lookup_many(tasks,on_result):
+    from ..services import live_synth
+    voice,options=tasks[0].config
+    live_synth.live_synthesize([t.text for t in tasks],voice,
+        contexts=[(t.before,t.after) for t in tasks],scope_ids=[t.key for t in tasks],
+        on_result=on_result,cache_only=True,**options)
+
+
+_live_windows=live_prefetch.LivePrefetch(_live_lookup,_live_generate,_live_busy,
+                                         lookup_many=_live_lookup_many)
+_live_audio_slots=threading.BoundedSemaphore(4)
+
+
+@router.post("/api/v1/tts/prefetch")
+def create_prefetch(req:PrefetchRequest,response:Response)->dict:
+    response.headers["Cache-Control"]="no-store"
+    if not req.cache:
+        raise HTTPException(400,"reader prefetch requires durable cache; use the single-sentence endpoint otherwise")
+    rows=[(item.id,_check_text(item.text)) for item in req.items]
+    if len({i for i,_ in rows})!=len(rows):
+        raise HTTPException(400,"duplicate prefetch item id")
+    if sum(len(t) for _,t in rows)+len(req.context_before)+len(req.context_after)>8192:
+        raise HTTPException(413,"reader prefetch text limit: 8192 characters")
+    try:
+        voice=voice_service.resolve(req.voice_id or req.voice)
+    except FileNotFoundError as exc:
+        raise HTTPException(404,str(exc)) from exc
+    try:
+        params=_sampling_from_request(req)
+        profile=library.reader_profile()
+        if not pool_corpus.enabled():
+            raise ValueError("reader prefetch requires the shared asset pool")
+        pool_corpus.checkpoint_profile(profile.get("format"),profile.get("bitrate"))
+        options=dict(speed=req.speed,engine_name=req.engine or voice.engine_hint,
+                     sample_rate=settings.sample_rate,sampling=params,
+                     auto_markup=req.auto_markup,use_cache=True,profile=profile)
+        # Exclude counters/last used; scope key contains the actual voice content
+        # version, sampling, engine, profile and exact submitted sentence context.
+        voice_data=voice.to_dict()
+        for k in ("last_used_at","use_count","quality"):
+            voice_data.pop(k,None)
+        config_key=hashlib.sha256(json.dumps([voice_data,options["engine_name"],
+                    options["speed"],options["sample_rate"],params.canonical(),
+                    req.auto_markup,profile],sort_keys=True,ensure_ascii=False,
+                    separators=(",",":")).encode()).hexdigest()
+        return _live_windows.create(req.session_id,rows,(voice,options),config_key,
+                                    req.context_before.strip(),req.context_after.strip())
+    except live_prefetch.CapacityError as exc:
+        raise HTTPException(429,str(exc),headers={"Retry-After":"5"}) from exc
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from exc
+
+
+@router.get("/api/v1/tts/prefetch/{window_id}")
+def prefetch_status(window_id:str,response:Response,session_id:str=Query(min_length=16,max_length=128))->dict:
+    response.headers["Cache-Control"]="no-store"
+    try:
+        return _live_windows.status(window_id,session_id)
+    except KeyError as exc:
+        raise HTTPException(404,"prefetch window not found or expired") from exc
+
+
+@router.delete("/api/v1/tts/prefetch/{window_id}")
+def cancel_prefetch(window_id:str,response:Response,session_id:str=Query(min_length=16,max_length=128))->dict:
+    response.headers["Cache-Control"]="no-store"
+    try:
+        return _live_windows.cancel(window_id,session_id)
+    except KeyError as exc:
+        raise HTTPException(404,"prefetch window not found or expired") from exc
+
+
+@router.get("/api/v1/tts/prefetch/{window_id}/audio")
+def prefetch_audio(window_id:str,session_id:str=Query(min_length=16,max_length=128),
+                   item_id:str=Query(min_length=1,max_length=128))->Response:
+    try:
+        result,config=_live_windows.get_result(window_id,session_id,item_id,with_config=True)
+    except KeyError as exc:
+        raise HTTPException(404,"prefetch window/item not found or expired") from exc
+    except LookupError as exc:
+        raise HTTPException(409,"prefetch item not ready",headers={"Retry-After":"1"}) from exc
+    # Only this requested sentence is decoded; persisted background results stay
+    # compact. Never mutate a shared result object while another client reads it.
+    if not _live_audio_slots.acquire(blocking=False):
+        raise HTTPException(429,"reader audio decoder busy",headers={"Retry-After":"1"})
+    try:
+        if result.audio is None:
+            from ..services import live_synth
+            result=replace(result,audio=live_synth.live_audio(result))
+        voice_id=getattr(config[0],"voice_id","") if isinstance(config,tuple) else ""
+        return _audio_response(result,voice_id,"wav",result.elapsed_ms)
+    finally:
+        _live_audio_slots.release()

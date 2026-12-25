@@ -20,33 +20,46 @@
 
 from __future__ import annotations
 
+from ..engines import lifecycle as _gpu_lifecycle
+
 import hashlib
+import copy
+from functools import wraps
 import io
 from collections import Counter
 import json
+import logging
 import math
 import os
 import queue
 import re
+import secrets
 import shutil
+import sys
 import threading
 import time
 import zipfile
-from uuid import UUID, uuid5, NAMESPACE_URL
+from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from ..config import settings
+from ..engines import performance
 from ..platform import audio, paths
-from . import book_import
+from . import book_import, chapter_coverage
 from . import estimate as estimate_service
 from . import identity
+from . import failure_store
 from . import markup_config
 from . import partials
+from . import reuse_index
+from . import pool_corpus
 from . import synth as synth_service
 from . import voices as voice_service
 from .sampling import SamplingParams
+
+logger = logging.getLogger(__name__)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
 _VARIANT_RE = re.compile(r"^[A-Za-z0-9_-]{2,96}$")
@@ -249,6 +262,86 @@ def _register_index(book_id: str, directory: Path, name: str) -> None:
 
 
 _BOOK_LOCK = threading.RLock()
+# Serialize registration and job snapshot creation; no lock is held while a
+# synthesis task runs. Each canonical content id owns immutable sentence data.
+_BOOK_REGISTRATION_LOCK = threading.RLock()
+
+_POOL_MIGRATION_LOCK = threading.RLock()
+_POOL_MIGRATION_ACTIVE = False
+
+# Protect actual legacy file consumers from a migration's final swap/unlink.
+_POOL_AUDIO_READ_LOCK = threading.RLock()
+_POOL_AUDIO_LEASES: dict[str,int] = {}
+
+
+def _serialize_pool_audio_read(fn):
+    @wraps(fn)
+    def wrapped(*args,**kwargs):
+        with _POOL_AUDIO_READ_LOCK:
+            return fn(*args,**kwargs)
+    return wrapped
+
+
+def leased_chunk_audio_file(book_id,chapter,chunk,voice=None,fmt=None):
+    """Resolve path and retain it until the HTTP response finishes/cancels."""
+    with _POOL_AUDIO_READ_LOCK:
+        path,actual=(transcoded_audio_file(book_id,chapter,chunk,fmt,voice) if fmt
+                     else chunk_audio_file(book_id,chapter,chunk,voice))
+        key=os.path.normcase(str(Path(path).resolve()))
+        _POOL_AUDIO_LEASES[key]=_POOL_AUDIO_LEASES.get(key,0)+1
+    released=False
+    def release():
+        nonlocal released
+        with _POOL_AUDIO_READ_LOCK:
+            if released:return
+            released=True
+            n=_POOL_AUDIO_LEASES.get(key,0)-1
+            if n>0:_POOL_AUDIO_LEASES[key]=n
+            else:_POOL_AUDIO_LEASES.pop(key,None)
+    return path,actual,release
+
+
+def has_audio_lease(path):
+    with _POOL_AUDIO_READ_LOCK:
+        return _POOL_AUDIO_LEASES.get(os.path.normcase(str(Path(path).resolve())),0)>0
+
+
+def _guard_pool_migration(fn):
+    """Reject corpus mutations while the authorized migration owns the slot."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _POOL_MIGRATION_LOCK:
+            if _POOL_MIGRATION_ACTIVE:
+                raise RuntimeError("旧语料迁移中，请等待完成")
+            return fn(*args, **kwargs)
+    return wrapped
+
+
+def begin_pool_migration() -> bool:
+    global _POOL_MIGRATION_ACTIVE
+    with _BOOK_REGISTRATION_LOCK, _POOL_MIGRATION_LOCK:
+        if _POOL_MIGRATION_ACTIVE or not try_acquire_generation_slot():
+            return False
+        _POOL_MIGRATION_ACTIVE = True
+        return True
+
+
+def end_pool_migration():
+    global _POOL_MIGRATION_ACTIVE
+    with _POOL_MIGRATION_LOCK:
+        if _POOL_MIGRATION_ACTIVE:
+            _POOL_MIGRATION_ACTIVE = False
+            release_generation_slot()
+
+
+
+def _serialize_book_registration(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _BOOK_REGISTRATION_LOCK:
+            return fn(*args, **kwargs)
+    return wrapped
+
 _BOOK_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
 
 
@@ -277,10 +370,26 @@ def _read_book(book_id: str) -> dict | None:
     return data
 
 
+@_serialize_book_registration
 def _write_book(book_id: str, meta: dict) -> None:
     directory = locate(book_id)
     if directory is None:
         raise FileNotFoundError(f"未登记的书: {book_id}")
+    existing = _read_book(book_id)
+    if existing and existing.get("canonical_ref"):
+        if (existing.get("canonical_ref") != meta.get("canonical_ref")
+                or existing.get("canonical_revision") != meta.get("canonical_revision")):
+            # A late legacy status/voice/origin update may have loaded an old
+            # object before SQL adoption. It can update non-content fields,
+            # but must not erase the currently stored snapshot reference.
+            incoming = meta
+            meta = dict(existing, **{k:incoming[k] for k in ("voice_id","voice_name","speed")
+                                    if k in incoming})
+            meta["origins"] = list(dict.fromkeys((existing.get("origins") or [])
+                                                + (incoming.get("origins") or [])))
+        if ((existing.get("chapters") or {}) != (meta.get("chapters") or {})
+                or existing.get("md5") != meta.get("md5")):
+            raise ValueError("规范正文快照不可原位改写")
     meta["updated_at"] = now_iso()
     _atomic_write_json(directory / "book.json", meta)
     entry = _load_index()["books"].get(book_id)
@@ -340,8 +449,13 @@ def _canonical_book_id(book_id: str) -> str:
 
 
 def _md5_book_id(meta: dict) -> str:
-    value = str((meta or {}).get("md5") or "").strip().lower()
-    return book_import.book_id_from_md5(value) if value else ""
+    """Actual pinned content-id, never derive a new one for an old snapshot."""
+    meta = meta or {}
+    stored = str(meta.get("content_id") or meta.get("id") or "")
+    if stored:
+        return stored
+    value = str(meta.get("md5") or "").strip().lower()
+    return identity.book_id_from_md5(value) if identity.is_md5(value) else ""
 
 
 def _promote_md5_book_id(book_id: str, meta: dict) -> bool:
@@ -350,8 +464,15 @@ def _promote_md5_book_id(book_id: str, meta: dict) -> bool:
     不主动创建别名，避免把调用方显式指定的 book_id 改掉；客户端按新算法
     登记时会创建 ``bk_<md5>`` 别名，这里负责把主记录切过去。
     """
-    target = _md5_book_id(meta)
-    if not target or target == str(meta.get("id") or ""):
+    # Compatibility only: an old arbitrary alias can prefer an already
+    # registered bk_<geometry-md5> in the very same legacy directory. Never
+    # rename a pinned v2/historical content id or adopt another rules version.
+    old_id = str(meta.get("id") or "")
+    digest = str(meta.get("md5") or "")
+    if meta.get("canonical_ref") or re.fullmatch(r"bk_[a-f0-9]{32}", old_id) or not identity.is_md5(digest):
+        return False
+    target = "bk_" + digest.lower()
+    if target == old_id:
         return False
     directory = locate(book_id)
     if directory is None:
@@ -495,6 +616,7 @@ def _resync_chapters_from_source(
     return True
 
 
+@_serialize_book_registration
 def _ensure_identity(book_id: str, meta: dict | None = None) -> dict:
     """旧数据第一次被读时补算 md5（只写一次 book.json）。"""
     meta = meta if meta is not None else _read_book(book_id)
@@ -509,19 +631,24 @@ def _ensure_identity(book_id: str, meta: dict | None = None) -> dict:
     source = meta.get("source") or {}
     raw_path = str(source.get("path") or "")
     source_path = Path(raw_path) if raw_path and Path(raw_path).is_file() else None
-    # 解析规则升级后，旧 book.json 里存的仍是旧分章结果；有源文件时按当前规则
-    # 重新解析，章节数、标题、句子和 md5 才能与阅读器同步（页面也才会显示正确章节）。
-    if (
-        source_path is not None
-        and int(meta.get("md5_version") or 0) != identity.MD5_VERSION
-        and _resync_chapters_from_source(book_id, meta, source_path)
-    ):
-        _apply_identity(meta, source_path)
-        _promote_md5_book_id(book_id, meta)
-        try:
-            _write_book(book_id, meta)
-        except OSError:
-            pass
+    # A registered sentence sequence is the immutable geometry of its
+    # recordings. Never reparse mutable TXT on status/list reads (a parser
+    # version upgrade used to purge affected chapters). A new canonical
+    # source revision arrives through import_canonical_text instead.
+    if meta.get("canonical_ref"):
+        digest = str(meta.get("md5") or "")
+        pinned_id = str(meta.get("content_id") or meta.get("id") or "")
+        contract = meta.get("book_id_contract")
+        # Old canonical snapshots remain readable with their original content
+        # id. A v2 contract is validated with its own recorded rule versions,
+        # not today's splitter defaults.
+        if not identity.is_md5(digest) or pinned_id != meta.get("id"):
+            raise ValueError("规范正文快照内容ID不一致")
+        if isinstance(contract, dict):
+            if pinned_id != identity.book_id_from_md5(digest, **contract):
+                raise ValueError("规范正文快照分句签名不一致")
+        elif pinned_id != "bk_"+digest:
+            raise ValueError("旧规范正文快照缺少分句签名")
         return meta
     need_source = source_path is not None and not (meta.get("file_md5") and meta.get("text_md5"))
     if complete and not need_source:
@@ -531,7 +658,21 @@ def _ensure_identity(book_id: str, meta: dict | None = None) -> dict:
             except OSError:
                 pass
         return meta
-    changed = _apply_identity(meta, source_path)
+    # Never overwrite an old content snapshot's source fingerprints with
+    # bytes from a mutable source. Fill missing source hashes only if the
+    # current source parses to exactly the same chapter/occurrence geometry.
+    safe_source = None
+    if need_source:
+        try:
+            parsed = book_import.chapters_for_register(book_import.parse_book(
+                decode_text_bytes(source_path.read_bytes())))
+            by_index = {str(row["index"]):row["sentences"] for row in parsed}
+            if (set(by_index)==set(chapters)
+                    and all(by_index[k]==(chapters[k] or {}).get("sentences") for k in chapters)):
+                safe_source = source_path
+        except (OSError, ValueError, TypeError):
+            pass
+    changed = _apply_identity(meta, safe_source)
     if _promote_md5_book_id(book_id, meta):
         changed = True
     if changed:
@@ -996,6 +1137,12 @@ _AUDIO_EXT_ORDER = ("ogg", "opus", "mp3", "m4a", "flac", "wav")
 def find_chunk_audio(book_id: str, variant: str, chapter: int, chunk: int) -> tuple[Path, str] | None:
     """返回实际存在的块音频及格式（兼容改格式前生成的 .wav 旧数据）。"""
     base = _chunk_base(book_id, variant, chapter, chunk)
+    manifest = pool_corpus.read_manifest(chunk_manifest_path(book_id, variant, chapter, chunk))
+    if pool_corpus.is_virtual(manifest):
+        try:
+            return pool_corpus.materialize(manifest)
+        except (OSError, ValueError, RuntimeError):
+            return None
     for ext in _AUDIO_EXT_ORDER:
         path = base.with_name(f"{base.name}.{ext}")
         try:
@@ -1064,6 +1211,8 @@ def _valid_chunks(meta_chapter: dict, summary: dict | None) -> dict[int, dict]:
             continue
         if item.get("hash") != _hash_sentences(sentences[first : first + count]):
             continue
+        if pool_corpus.is_virtual(item) and not pool_corpus.valid(item, cached=True):
+            continue
         out[chunk] = {
             "index": chunk,
             "first": first,
@@ -1071,6 +1220,8 @@ def _valid_chunks(meta_chapter: dict, summary: dict | None) -> dict[int, dict]:
             "duration_ms": int(item.get("duration_ms", 0)),
             "bytes": int(item.get("bytes", 0)),
             "updated_at": item.get("updated_at", ""),
+            **({"storage_kind": pool_corpus.KIND, "format": item.get("format", "opus")}
+               if pool_corpus.is_virtual(item) else {}),
         }
     return out
 
@@ -1142,7 +1293,8 @@ def _enrich_manifest(manifest: dict, meta_chapter: dict | None = None) -> dict:
 
 
 def _chapter_status(
-    book_id: str, variant: str, meta: dict, index: int, meta_chapter: dict
+    book_id: str, variant: str, meta: dict, index: int, meta_chapter: dict,
+    published_ranges: dict | None = None
 ) -> dict:
     chunk_sentences = int(meta.get("__chunk_sentences") or _chunk_sentences_default())
     sentences = meta_chapter.get("sentences") or []
@@ -1152,15 +1304,16 @@ def _chapter_status(
     summary = _read_summary(book_id, variant, index) if variant else None
     valid = _valid_chunks(meta_chapter, summary)
     stale = bool(summary) and summary.get("hash") != meta_chapter.get("hash")
-    done_rows = [item for c, item in valid.items() if c < total]
+    done_rows = [item for c, item in valid.items() if 0 <= c < total]
     done = len(done_rows)
-    done_chars = 0
-    done_sentences = 0
-    for item in done_rows:
-        first = int(item.get("first", 0))
-        count = int(item.get("count", 0))
-        done_sentences += count
-        done_chars += sum(len(sentence) for sentence in sentences[first : first + count])
+    spans=[]
+    for first,last in sorted((int(item["first"]),int(item["first"])+int(item["count"])) for item in done_rows):
+        if spans and first<=spans[-1][1]:
+            spans[-1]=(spans[-1][0],max(last,spans[-1][1]))
+        else:spans.append((first,last))
+    if published_ranges is not None:published_ranges[index]=tuple(spans)
+    done_sentences=sum(last-first for first,last in spans)
+    done_chars=sum(len(sentence) for first,last in spans for sentence in sentences[first:last])
     return {
         "index": index,
         "title": meta_chapter.get("title", ""),
@@ -1237,7 +1390,8 @@ def _predict_remaining(container: dict, chars: int) -> dict | None:
 
 
 def _public_job(job: dict) -> dict:
-    out = {k: v for k, v in job.items() if k not in {"stop_event", "stop_requested", "started_at_ts"}}
+    # Full terminal failure rows are paged separately, not embedded in polling JSON.
+    out = {k: v for k, v in job.items() if k not in {"stop_event", "started_at_ts", "failure_details"}}
     running = job.get("status") == "running"
     out["running"] = running
     synth_done = int(out.get("synth_done") or 0)
@@ -1495,6 +1649,7 @@ def stop_job(book_id: str, variant: str | None = None) -> dict | None:
             return _load_job_file(book_id, variant) if variant else None
         _stop_event(job).set()
         job["stop_requested"] = True
+        job["message"] = "已请求停止；等待当前 GPU 调用返回，不再启动下一批。"
         job["updated_at"] = now_iso()
         _save_job(book_id, str(job.get("variant_id") or ""), job)
         return _public_job(job)
@@ -1535,6 +1690,7 @@ def _with_chunk_sentences(meta: dict, entry: dict) -> dict:
     return view
 
 
+@_serialize_book_registration
 def _prepare_book_job(
     book_id: str,
     chapters: list[int] | None,
@@ -1543,6 +1699,7 @@ def _prepare_book_job(
     overwrite: bool,
     engine: str | None,
     output_profile: dict,
+    retry_rows: list[dict] | None = None,
 ) -> tuple[dict, dict]:
     """登记一个音色版本并创建任务（假定调用方已持有 `_GEN_LOCK`）。
 
@@ -1554,6 +1711,18 @@ def _prepare_book_job(
     meta = _read_book(book_id)
     if meta is None:
         raise FileNotFoundError(f"未登记的书: {book_id}")
+    if meta.get("canonical_ref"):
+        book_id = _md5_book_id(meta)
+        if locate(book_id) is None:
+            raise ValueError("规范正文内容ID未登记")
+
+    # Pin geometry and content identity before planning. A subsequent SQL
+    # edit receives a different content id; never redirect this context.
+    meta = copy.deepcopy(meta)
+    pinned_md5 = identity.book_md5(meta.get("chapters") or {})
+    if meta.get("canonical_ref") and (pinned_md5 != meta.get("md5")
+            or _md5_book_id(meta) != _canonical_book_id(book_id)):
+        raise ValueError("规范正文快照与内容ID不一致，拒绝启动任务")
 
     meta_chapters = meta.get("chapters") or {}
     if chapters:
@@ -1586,6 +1755,29 @@ def _prepare_book_job(
     view = _with_chunk_sentences(meta, entry)
     tasks, skipped = _build_tasks(book_id, view, variant, order, overwrite)
     chunk_sentences = int(view.get("__chunk_sentences") or _chunk_sentences_default())
+    retry_selection = {}
+    if retry_rows is not None:
+        for row in retry_rows:
+            position=int(row["sentence_index"])
+            key=(int(row["chapter"]),position//chunk_sentences)
+            retry_selection.setdefault(key,[]).append(row)
+        pending_set=set(tasks)
+        tasks=[]
+        for key, selected in sorted(retry_selection.items()):
+            if key in pending_set:
+                tasks.append(key)
+            else:
+                # Already-published selected blocks need no engine work. Verify
+                # manifest/audio exists rather than trusting a stale summary.
+                manifest=pool_corpus.read_manifest(chunk_manifest_path(book_id,variant,*key))
+                base = _chunk_base(book_id,variant,*key)
+                physical = any((candidate:=base.with_suffix("."+ext)).is_file() and candidate.stat().st_size>0
+                               for ext in _AUDIO_EXT_ORDER)
+                if manifest and (pool_corpus.valid(manifest) if pool_corpus.is_virtual(manifest) else physical):
+                    failure_store.resolve_ids(_failure_file(),[r["id"] for r in selected],resolution="already_published")
+                else:
+                    tasks.append(key)
+        skipped=0
     total_chars = 0
     total_sentences = 0
     for index in order:
@@ -1611,6 +1803,24 @@ def _prepare_book_job(
     # variant 目录保证；这里补 engine/采样/自动标注/采样率）。
     # 目录匹配章节块、块内 hash 再由 partials 校验，不会拿错数据。
     partial_dir_for_job = _variant_dir(book_id, variant) / "partial"
+    pending_rows=pool_corpus.checkpoint_scope(partial_dir_for_job)
+    resume_pool_keys=set()
+    task_set=set(tasks)
+    for row in pending_rows:
+        key=(int(row["chapter"]),int(row["chunk"]))
+        if key in task_set:
+            resume_pool_keys.add(key)
+            continue
+        # Crash after manifest+summary but before release: only reclaim the
+        # exact generation proved published by the matching complete chunk.
+        manifest=pool_corpus.read_manifest(chunk_manifest_path(book_id,variant,*key))
+        marker=(manifest or {}).get("pending_checkpoint")
+        chapter_meta=meta_chapters.get(str(key[0]))
+        if marker=={k:row[k] for k in ("owner","generation")} and chapter_meta and key[1] in _valid_chunks(chapter_meta,_read_summary(book_id,variant,key[0])) and pool_corpus.valid(manifest):
+            try:
+                pool_corpus.release_checkpoint(marker)
+            except (OSError,ValueError,RuntimeError,reuse_index.sqlite3.Error):
+                logger.warning("完整分块的持久断点引用待下次安全回收",exc_info=True)
     partial_files = [
         part
         for chapter, chunk in tasks
@@ -1621,10 +1831,11 @@ def _prepare_book_job(
         for chapter, chunk in tasks
         if partials.part_path(partial_dir_for_job, chapter, chunk).exists()
     }
+    partial_keys.update(resume_pool_keys)
     job_sampling = SamplingParams.defaults()
     job_auto_markup = True
     job_sample_rate = int(settings.sample_rate)
-    resume_partial_chunks = len(partial_files)
+    resume_partial_chunks = len(partial_keys)
     hist_params: dict | None = None
     if partial_files:
         latest = max(partial_files, key=lambda path: path.stat().st_mtime)
@@ -1644,6 +1855,13 @@ def _prepare_book_job(
                     "auto_markup": prev_job.get("auto_markup"),
                     "sample_rate": prev_job.get("sample_rate"),
                 }
+    if hist_params is None and resume_pool_keys:
+        try:
+            prev_job=_load_job_file(book_id,variant)
+        except (OSError,ValueError):
+            prev_job=None
+        if isinstance(prev_job,dict) and str(prev_job.get("voice_id") or "")==voice.voice_id:
+            hist_params={k:prev_job.get(k) for k in ("engine","sampling","auto_markup","sample_rate")}
     if isinstance(hist_params, dict):
         hist_sampling = hist_params.get("sampling")
         if isinstance(hist_sampling, dict):
@@ -1670,7 +1888,13 @@ def _prepare_book_job(
     if not markup_config.enabled(actual_engine_name):
         job_auto_markup = False
     job: dict[str, Any] = {
+        "task_id": "job-" + uuid4().hex,
+        "failure_count": 0,
         "book_id": book_id,
+        "book_md5": pinned_md5,
+        "work_id": _work_id(meta),
+        "canonical_revision": meta.get("canonical_revision"),
+        "book_id_contract": meta.get("book_id_contract"),
         "variant_id": variant,
         "status": "running" if tasks else "done",
         "voice_id": voice.voice_id,
@@ -1738,6 +1962,7 @@ def _prepare_book_job(
         pass
     _save_job(book_id, variant, job)
 
+    # meta was deep-copied at task admission; no second whole-book copy.
     meta_copy = dict(meta)
     context = {
         "book_id": book_id,
@@ -1753,9 +1978,15 @@ def _prepare_book_job(
         "ready_chapters": set(),
         "task_total": len(tasks),
     }
+    if retry_rows is not None:
+        context["retry_selection"] = retry_selection
+        job["retry_selected_count"] = len(retry_rows)
+        job["retry_affected_chunks"] = len(retry_selection)
+        _save_job(book_id,variant,job)
     return job, context
 
 
+@_gpu_lifecycle.scoped
 def _run_single_job_thread(
     context: dict,
     voice: Any,
@@ -1763,12 +1994,15 @@ def _run_single_job_thread(
     engine_name: str | None,
     output_profile: dict,
 ) -> None:
+    performance.reset_pipeline()
     try:
         _run_contexts([context], voice, speed, engine_name, output_profile)
     finally:
+        performance.finish_pipeline()
         release_generation_slot()
 
 
+@_serialize_book_registration
 def start_job(
     book_id: str,
     chapters: list[int] | None = None,
@@ -1784,11 +2018,18 @@ def start_job(
     meta = _read_book(book_id)
     if meta is None:
         raise FileNotFoundError(f"未登记的书: {book_id}")
+    if meta.get("canonical_ref"):
+        book_id = _md5_book_id(meta)
+        if locate(book_id) is None:
+            raise ValueError("规范正文内容ID未登记")
 
     if profile_id or fmt or bitrate is not None:
         output_profile = audio.resolve_profile(fmt, bitrate, profile_id)
     else:
         output_profile = reader_profile()
+    if not pool_corpus.enabled():
+        raise ValueError("共享语料池已关闭：持久合成需要共享池断点，不能写入旧 .part")
+    pool_corpus.checkpoint_profile(output_profile.get("format"),output_profile.get("bitrate"))
 
     meta_chapters = meta.get("chapters") or {}
     if chapters:
@@ -1903,6 +2144,9 @@ _BATCH_SAVED_KEYS = (
     "synth_batches_done",
     "synth_batches_total",
     "qc_failures",
+    "shared_error",
+    "retry_selected_count",
+    "retry_affected_chunks",
     "current_book_id",
     "message",
     "created_at",
@@ -2149,7 +2393,7 @@ def _batch_item_job(batch: dict, item: dict) -> dict | None:
         if live is not None:
             return live
     saved = item.get("job")
-    return saved if isinstance(saved, dict) else None
+    return {k:v for k,v in saved.items() if k != "failure_details"} if isinstance(saved, dict) else None
 
 
 def _public_batch_item(batch: dict, item: dict) -> dict:
@@ -2187,13 +2431,21 @@ def _public_batch_item(batch: dict, item: dict) -> dict:
         "done_chars": done_chars,
         "done_sentences": done_sentences,
         "done_chunks": done_chunks,
-        "percent": percent,
+        "failure_count": int((job or {}).get("failure_count") or 0),
+        "percent": min(percent, round(done_chunks/pending_chunks*100,1)) if status == "completed_with_failures" and pending_chunks else percent,
         "message": str(
             (job or {}).get("message") or item.get("message") or ""
         ),
     }
     if job is not None:
         out["job"] = job
+    # Historical batches written before failure attribution repeated one error across books.
+    if status == "error" and not (job or {}).get("failure_count"):
+        repeated = sum(1 for other in batch.get("items") or []
+                       if other.get("status") == "error"
+                       and str((other.get("job") or {}).get("message") or other.get("message") or "") == out["message"])
+        if repeated > 1:
+            out["message"] = "旧版批量失败记录未标明本书的具体失败句；续跑后将显示准确位置。"
     return out
 
 
@@ -2358,6 +2610,16 @@ def _public_batch(batch: dict, already_running: bool = False) -> dict:
             "variant_id": str(batch.get("variant_id") or ""),
             "total_books": len(items_out),
             "done_books": sum(1 for item in items_out if item["status"] == "done"),
+            "completed_books": sum(item["status"] in {"done", "completed_with_failures"} for item in items_out),
+            "failure_count": sum(item["failure_count"] for item in items_out),
+            "retry_selected_count": int(batch.get("retry_selected_count") or 0),
+            "retry_affected_chunks": int(batch.get("retry_affected_chunks") or 0),
+            "retry_phase": str(batch.get("retry_phase") or "idle"),
+            "retry_pending": int(batch.get("retry_pending") or 0),
+            "retry_attempted": int(batch.get("retry_attempted") or 0),
+            "retry_soft_pending": int(batch.get("retry_soft_pending") or 0),
+            "retry_soft_attempted": int(batch.get("retry_soft_attempted") or 0),
+            "retry_soft_finalized": int(batch.get("retry_soft_finalized") or 0),
             "current_book_id": current_book_id,
             "current_book_name": str((current_item or {}).get("name") or ""),
             "items": items_out,
@@ -2402,7 +2664,7 @@ def _public_batch(batch: dict, already_running: bool = False) -> dict:
             ),
             "resume_partial_chunks": resume_partial_chunks,
             "skipped": skipped,
-            "percent": percent,
+            "percent": min(percent, task_chunks_done/task_chunks_total*100) if status == "completed_with_failures" and task_chunks_total else percent,
             "batch": live_batch,
             "current": current,
             "saving": saving,
@@ -2414,6 +2676,9 @@ def _public_batch(batch: dict, already_running: bool = False) -> dict:
             "elapsed_sec": round(elapsed, 1) if elapsed is not None else None,
             "eta_sec": round(eta, 1) if eta is not None else None,
         }
+        if status == "error" and any(str(item.get("message") or "").startswith("旧版批量失败记录") for item in items_out):
+            original = re.sub(r"^《[^》]+》", "", str(batch.get("message") or ""))
+            out["message"] = "历史批量失败（旧版未记录准确书籍归属）：" + original
         if already_running:
             out["already_running"] = True
         return out
@@ -2437,6 +2702,7 @@ def batch_state() -> dict | None:
         return _public_batch(batch)
 
 
+@_gpu_lifecycle.scoped
 def _run_batch(
     batch: dict,
     stop_event: threading.Event,
@@ -2448,6 +2714,7 @@ def _run_batch(
 ) -> None:
     """后台批量任务：所有所选书的待合成块合并成一个全局句池，按句长排序切批。"""
     global _BATCH_STOP
+    performance.reset_pipeline()
     status = "done"
     message = ""
     started_ts = float(batch.get("started_at_ts") or time.time())
@@ -2536,6 +2803,14 @@ def _run_batch(
                 grouped[key] = []
                 order.append(key)
             grouped[key].append(ctx)
+        # The entire batch has one actual-failure ledger and two phases.
+        # Different sampling/engine configurations stay in separate GPU calls.
+        shared_retry = (failure_store.RetryFailures(_failure_file())
+                        if not any("retry_selection" in c for c in contexts) else None)
+        pending_by_config = {}
+        if shared_retry is not None:
+            shared_retry.select({(str(c["partial_dir"]),(ch,k))
+                                 for c in contexts for ch,k in c["tasks"]})
         for key in order:
             if stop_event.is_set():
                 break
@@ -2550,8 +2825,29 @@ def _run_batch(
                 batch=batch,
                 extra_stop_event=stop_event,
                 on_context_done=_on_context_done,
+                shared_retry=shared_retry,
+                phase_limit="first_pass" if shared_retry is not None else None,
+                deferred_out=pending_by_config.setdefault(key,[]) if shared_retry is not None else None,
             )
-
+        if shared_retry is not None and not stop_event.is_set():
+            for key in order:
+                if stop_event.is_set():
+                    break
+                pending = pending_by_config.get(key,[])
+                if not pending:
+                    continue
+                group_contexts = [c for c in grouped[key]
+                                  if c["job"].get("status") == "running"
+                                  and any(c is e[0] for e in pending)]
+                allowed={id(c) for c in group_contexts}
+                pending=[e for e in pending if id(e[0]) in allowed]
+                if not pending:
+                    continue
+                job0=group_contexts[0]["job"]
+                _run_contexts(group_contexts,voice,float(speed),
+                    str(job0.get("engine") or "") or None,output_profile,
+                    batch=batch,extra_stop_event=stop_event,on_context_done=_on_context_done,
+                    shared_retry=shared_retry,phase_limit="retry",deferred_tasks=pending)
         # 停止/异常时还没轮到或没跑完的配置组，统一标记为 stopped。
         for ctx in contexts:
             job = ctx["job"]
@@ -2580,7 +2876,13 @@ def _run_batch(
             )
             err_message = str(err_item.get("message") or "合成失败")
             err_name = err_item.get("name") or err_item.get("book_id") or ""
-            message = f"《{err_name}》{err_message}" if err_name else err_message
+            shared_error = batch.get("shared_error")
+            message = ("共享任务异常：" + str(shared_error)) if shared_error else (f"《{err_name}》{err_message}" if err_name else err_message)
+        elif statuses and all(value in {"done","completed_with_failures"} for value in statuses) and "completed_with_failures" in statuses:
+            status = "completed_with_failures"
+            count = sum(int((item.get("job") or {}).get("failure_count") or 0) for item in items)
+            message = (f"已处理全部任务，{count} 个片段未通过质检；其余语料已保存。" if count
+                       else "已处理选中片段；部分分块仍有未选中缺失片段，不标记为完整。")
         elif statuses and all(value == "done" for value in statuses):
             status = "done"
             message = "已全部生成"
@@ -2596,7 +2898,7 @@ def _run_batch(
                 continue
             with _JOBS_LOCK:
                 job["status"] = "error"
-                job["message"] = message
+                job["message"] = "共享合成任务异常，本书尚未完成；具体原因请看批量任务日志。" if len(contexts) > 1 else message
                 job["current"] = None
                 job.pop("batch", None)
                 job["updated_at"] = now_iso()
@@ -2605,6 +2907,8 @@ def _run_batch(
                 _save_job(ctx["book_id"], ctx["variant"], job)
             _sync_item(ctx, "error")
     finally:
+        if "shared_retry" in locals() and shared_retry is not None:shared_retry.close_audio_capture()
+        performance.finish_pipeline()
         with _BATCH_LOCK:
             for ctx in contexts:
                 item = item_by_book.get(str(ctx["book_id"]))
@@ -2617,6 +2921,13 @@ def _run_batch(
                     item["status"] = str(job.get("status") or item.get("status"))
                 item["message"] = str(job.get("message") or item.get("message") or "")
             batch["status"] = status
+            if "shared_retry" in locals() and shared_retry is not None:
+                batch["retry_phase"]="idle"
+                batch["retry_pending"]=shared_retry.pending()
+                batch["retry_attempted"]=shared_retry.attempted
+                batch["retry_soft_pending"]=len(getattr(shared_retry,"soft_pending_ids",()))
+                batch["retry_soft_attempted"]=getattr(shared_retry,"soft_attempted",0)
+                batch["retry_soft_finalized"]=getattr(shared_retry,"soft_finalized",0)
             batch["message"] = message or str(batch.get("message") or "")
             batch["current_book_id"] = ""
             batch["finished_at"] = now_iso()
@@ -2642,6 +2953,7 @@ def start_batch_job(
     profile_id: str | None = None,
     fmt: str | None = None,
     bitrate: int | None = None,
+    retry_ids: list[str] | None = None,
 ) -> dict:
     """开始一个多本电子书批量任务。
 
@@ -2656,6 +2968,9 @@ def start_batch_job(
         output_profile = audio.resolve_profile(fmt, bitrate, profile_id)
     else:
         output_profile = reader_profile()
+    if not pool_corpus.enabled():
+        raise ValueError("共享语料池已关闭：持久合成需要共享池断点，不能写入旧 .part")
+    pool_corpus.checkpoint_profile(output_profile.get("format"),output_profile.get("bitrate"))
     voice = voice_service.resolve(voice_id)
     engine_name = (engine or voice.engine_hint or "").strip() or None
     variant = variant_id_for(voice.voice_id, float(speed))
@@ -2674,6 +2989,8 @@ def start_batch_job(
     with _BATCH_LOCK:
         existing = _batch_record()
         if existing is not None and existing.get("status") == "running":
+            if retry_ids is not None:
+                raise RuntimeError("另一个批量合成任务正在运行")
             return _public_batch(existing, already_running=True)
         with _JOBS_LOCK:
             other = next(
@@ -2695,6 +3012,11 @@ def start_batch_job(
             raise RuntimeError("另一个预生成任务正在运行（未知），先停止它再开始")
         prepared_contexts: list[dict] = []
         try:
+            retry_groups = {}
+            if retry_ids is not None:
+                retry_groups, checked = _selected_failure_rows(retry_ids)
+                if any(r["variant_id"] != variant for r in checked):
+                    raise RuntimeError("所选句子音色版本不同，请分组重试")
             items: list[dict] = []
             for plan_item in planned:
                 book_id = str(plan_item.get("book_id") or "")
@@ -2706,8 +3028,12 @@ def start_batch_job(
                     bool(overwrite),
                     engine_name,
                     output_profile,
+                    retry_rows=retry_groups[book_id]["rows"] if retry_ids is not None else None,
                 )
                 plan_item["variant_id"] = str(context["variant"])
+                plan_item["book_md5"] = job["book_md5"]
+                plan_item["work_id"] = job["work_id"]
+                plan_item["canonical_revision"] = job["canonical_revision"]
                 plan_item["pending_chars"] = int(job.get("pending_chars") or 0)
                 plan_item["pending_sentences"] = int(job.get("pending_sentences") or 0)
                 plan_item["pending_chunks"] = int(job.get("total") or 0)
@@ -2744,6 +3070,9 @@ def start_batch_job(
                 "finished_at": "",
                 "elapsed_sec": None,
             }
+            if retry_ids is not None:
+                batch["retry_selected_count"] = len(set(retry_ids))
+                batch["retry_affected_chunks"] = sum(len(c.get("retry_selection",{})) for c in prepared_contexts)
             first_running = next((c for c in prepared_contexts if c["tasks"]), None)
             batch["current_book_id"] = (
                 str(first_running["book_id"]) if first_running else ""
@@ -2797,6 +3126,8 @@ def stop_batch_job() -> dict | None:
         event = _BATCH_STOP
         if event is not None:
             event.set()
+        batch["stop_requested"] = True
+        batch["message"] = "已请求停止；等待当前 GPU 调用返回，不再启动下一批。"
         current = str(batch.get("current_book_id") or "")
         batch["updated_at"] = now_iso()
         _save_batch(batch)
@@ -2842,67 +3173,52 @@ def _reader_window_chars() -> int:
     return 0
 
 
-def _previous_audio(window):
-    """Index only matching chapters of earlier editions. Decode at most one batch of hits."""
+def _previous_audio(window, should_stop=None, output_profile=None):
+    """Global exact configuration-keyed lookup across all available books/revisions."""
     from functools import lru_cache
 
+    scan_start = time.perf_counter()
+    performance.set_pipeline_phase("producer","history_scan")
     with _INDEX_LOCK:
-        books = list(_load_index()["books"].items())
+        books = list(_load_index()["books"])
+    contexts = {id(row[0]): row[0] for row in window}.values()
+    variants = {ctx["variant"] for ctx in contexts}
+    current = {Path(ctx["partial_dir"]).resolve() for ctx in contexts if ctx.get("partial_dir")}
+    folders, partial_folders = set(), set()
+    for old_id in books:
+        directory = locate(old_id)
+        if directory is None:
+            continue
+        for variant in variants:
+            folder = directory / "voices" / variant
+            folders.add(folder / "chapters")
+            partial_folders.add(folder / "partial")
+        # Migration-era layout (same full part key still validates config).
+        folders.add(directory / "chapters")
+        partial_folders.add(directory / "partial")
+    for folder in reuse_index.archive_root(paths.data_dir()).glob("*/*"):
+        if folder.name in variants or folder.name == "legacy":
+            folders.add(folder / "chapters")
+            partial_folders.add(folder / "partial")
 
-    # 没有同作品的早期版本时，无须逐片段查找。
-    editions = {}
-    for old_id, entry in books:
-        if entry.get("work_id"):
-            editions.setdefault(entry["work_id"], set()).add(_book_dir_key(old_id))
-    if not any(editions.get(_work_id(ctx["meta"]), set()) - {_book_dir_key(ctx["book_id"])}
-               for ctx in {id(row[0]): row[0] for row in window}.values()):
-        return None
-
-    def previous_partials(ctx, work_id):
-        # 同一任务的各窗口共享位置索引，允许章节和块整体移位。
-        if "_previous_partials" not in ctx:
-            found = {}
-            for old_id, entry in books:
-                if not work_id or entry.get("work_id") != work_id:
-                    continue
-                if _book_dir_key(old_id) == _book_dir_key(ctx["book_id"]):
-                    continue
-                try:
-                    folder = _variant_dir(old_id, ctx["variant"]) / "partial"
-                    partials.refresh_index(folder, found=found)
-                except OSError:
-                    continue
-            ctx["_previous_partials"] = found
-        return ctx["_previous_partials"]
-
-    @lru_cache(maxsize=64)
-    def sources(book_id, work_id, variant, chapter, title):
-        found = {}
-        if not work_id:
-            return found
-        for old_id, entry in books:
-            if entry.get("work_id") != work_id or _book_dir_key(old_id) == _book_dir_key(book_id):
-                continue
-            meta = _read_book(old_id) or {}
-            for idx, old in meta.get("chapters", {}).items():
-                if str(chapter) != idx and (not title or old.get("title") != title):
-                    continue
-                summary = _read_summary(old_id, variant, int(idx))
-                for chunk in _valid_chunks(old, summary):
-                    path = chunk_manifest_path(old_id, variant, int(idx), chunk)
-                    try:
-                        manifest = json.loads(path.read_text(encoding="utf-8"))
-                        src = find_chunk_audio(old_id, variant, int(idx), chunk)
-                        if not src or src[0].stat().st_size != manifest["bytes"]:
-                            continue
-                        for part in manifest.get("reusable_parts", []):
-                            found.setdefault(part["key"], (src[0], part["start"], part["count"]))
-                    except (OSError, ValueError, KeyError, TypeError):
-                        continue
-        return found
+    # Existing incomplete fragments are indexed on disk already. Read only other
+    # task folders; current-window partials are handled by open_for_resume.
+    partial_hits = {}
+    for folder in partial_folders:
+        if should_stop and should_stop():
+            return None
+        if folder.resolve() not in current:
+            partials.refresh_index(folder, found=partial_hits)
+    try:
+        index = reuse_index.PartIndex(paths.data_dir() / "cache" / "reader-sentence-parts.sqlite3")
+        index.refresh(folders, should_stop)
+    except (OSError, ValueError, reuse_index.sqlite3.Error):
+        index = None
 
     @lru_cache(maxsize=2)
-    def decode(path, rate):
+    def decode(path, rate, size, stamp):
+        if reuse_index.sig(path) != (size, stamp):
+            raise OSError("历史语料已变化")
         try:
             data, sr = audio.load_wav(path)
             if sr == rate:
@@ -2914,12 +3230,33 @@ def _previous_audio(window):
             tmp = audio.transcode_to_wav(path, Path(folder)/"decoded.wav", rate)
             return audio.load_wav(tmp)[0]
 
-    def lookup(requests, rate):
+    shared_pool = pool_corpus.get_pool()
+    pool_fmt, pool_bitrate = (pool_corpus.checkpoint_profile(output_profile.get("format") or reader_format(),output_profile.get("bitrate") or 0)
+                              if output_profile is not None else (None,None))
+    performance.record_pipeline("scan", (time.perf_counter()-scan_start)*1000, items=len(folders)+len(partial_folders))
+    performance.set_pipeline_phase("producer","engine_qc")
+    def lookup(requests, rate, semantic=False):
+        lookup_start = time.perf_counter()
+        performance.set_pipeline_phase("producer","history_lookup")
+        requested = len(requests)
         hits = {}
+        if shared_pool:
+            tick = time.perf_counter()
+            try:
+                hits.update(shared_pool.lookup(requests, rate, semantic=semantic,fmt=pool_fmt,bitrate=pool_bitrate))
+            except (OSError, ValueError, RuntimeError, reuse_index.sqlite3.Error):
+                pass
+            finally:
+                performance.record_pipeline("pool_lookup", (time.perf_counter()-tick)*1000,
+                                            items=requested, bytes=sum(pcm.nbytes for pcm in hits.values()))
+        requests = [(i, group, key) for i, group, key in requests if i not in hits]
+        keys = list({key for _, _, key in requests})
+        try:
+            available = index.lookup(keys, rate, semantic=semantic) if index is not None else {}
+        except (OSError, reuse_index.sqlite3.Error):
+            available = {}
         for i, group, key in requests:
-            ctx, chapter, _, _, _, row = window[group]
-            work_id = _work_id(ctx["meta"])
-            location = previous_partials(ctx, work_id).get(key)
+            location = partial_hits.get(key)
             if location:
                 try:
                     pcm = partials.read_indexed(*location)
@@ -2928,22 +3265,427 @@ def _previous_audio(window):
                         continue
                 except (OSError, ValueError):
                     pass
-            match = sources(ctx["book_id"], work_id, ctx["variant"],
-                            chapter, row.get("title")).get(key)
-            if not match:
-                continue
-            path, start, count = match
-            try:
-                data = decode(path, rate)
-                if start >= 0 and count > 0 and start + count <= len(data):
-                    hits[i] = data[start:start+count].copy()
-            except (ValueError, RuntimeError, OSError):
-                continue
+            for path, size, stamp, start, count in available.get(key, []):
+                try:
+                    data = decode(path, rate, size, stamp)
+                    if start >= 0 and count > 0 and start + count <= len(data):
+                        hits[i] = data[start:start+count].copy()
+                        break
+                except (ValueError, RuntimeError, OSError):
+                    continue
+        performance.record_pipeline("history_lookup", (time.perf_counter()-lookup_start)*1000,
+                                    items=requested, bytes=sum(pcm.nbytes for pcm in hits.values()))
+        performance.set_pipeline_phase("producer","engine_qc")
         return hits
 
+    def legacy_variants(requests, rate):
+        """Fill missing variant slots from distinct, verified legacy recordings.
+
+        The base key is the exact legacy synthesis fingerprint, not naked MD5.
+        Differences caused by an older chunk's encoding may count as another
+        valid recording; we do not rewrite those old recordings or book files.
+        """
+        if not requests or index is None or not hasattr(index, "lookup_occurrences"):
+            return {}
+        try:
+            cap = max(1, min(8, int(os.environ.get("NOVEL_TTS_SENTENCE_VARIANTS", "4"))))
+        except ValueError:
+            cap = 4
+        by_key = {}
+        for i, group, base, slot in requests:
+            if 0 < int(slot) < cap:
+                by_key.setdefault(base, []).append((i, group, int(slot)))
+        if not by_key:
+            return {}
+        keys = list(by_key)
+        try:
+            available = index.lookup_occurrences(keys, rate, limit=24)
+        except (OSError, reuse_index.sqlite3.Error):
+            return {}
+        keys = [base for base in keys if available.get(base)]
+        if not keys:
+            return {}
+        # Account for already filled slots (including pool and exact partial hits)
+        # before assigning old candidates to the remaining slots.
+        known_requests, known_slots = [], {}
+        for base in keys:
+            group = by_key[base][0][1]
+            for slot in range(cap):
+                key = base if slot == 0 else hashlib.sha256(
+                    f"{base}:variant:{slot}".encode()).hexdigest()
+                token = len(known_requests)
+                known_requests.append((token, group, key))
+                known_slots[token] = (base, slot)
+        known = lookup(known_requests, rate)
+        assigned = {}
+        def signature(pcm):
+            return hashlib.sha256(pcm.astype("float32", copy=False).tobytes()).hexdigest()
+        for i, pcm in known.items():
+            base, slot = known_slots[i]
+            assigned.setdefault(base, {}).setdefault(slot, pcm)
+        result = {}
+        for base, requests_for_key in by_key.items():
+            already = assigned.setdefault(base, {})
+            seen = {signature(pcm) for pcm in already.values()}
+            pending = sorted({slot for _, _, slot in requests_for_key if slot not in already})
+            # Matched legacy records already passed the original synthesis QC.
+            for path, size, stamp, start, count in available.get(base, []):
+                if not pending:
+                    break
+                try:
+                    data = decode(path, rate, size, stamp)
+                    if start < 0 or count <= 0 or start + count > len(data):
+                        continue
+                    pcm = data[start:start+count].copy()
+                    sig = signature(pcm)
+                    if sig in seen:
+                        continue
+                    already[pending.pop(0)] = pcm
+                    seen.add(sig)
+                except (ValueError, RuntimeError, OSError):
+                    continue
+            for i, _, slot in requests_for_key:
+                if slot in already:
+                    result[i] = already[slot].copy()
+        return result
+
+    lookup.semantic = lambda requests, rate: lookup(requests, rate, semantic=True)
+    lookup.legacy_variants = legacy_variants
     return lookup
 
 
+def _failure_file() -> Path:
+    return paths.data_dir() / "readaloud" / "reader-failures.sqlite3"
+
+
+def list_failures(*, offset=0, limit=50, status="unresolved", book_id="", task_id="") -> dict:
+    page = failure_store.query(_failure_file(), offset=offset, limit=limit,
+                               status=status, book_id=book_id, task_id=task_id)
+    page["actions"] = {"retry": True, "delete": True, "sync": True}
+    return page
+
+
+_FAILURE_EDIT_LOCK = threading.RLock()
+_FAILURE_EDIT_PLANS: dict[str, dict] = {}
+_FAILURE_EDIT_TTL = 300
+
+
+def _selected_failure_rows(ids):
+    rows = failure_store.fetch(_failure_file(), ids)
+    books = {}
+    for row in rows:
+        if row.get("status") != "unresolved" or not row.get("book_revision") or not row.get("chapter_revision"):
+            raise RuntimeError("失败记录已修复或缺少版本校验信息，请刷新列表")
+        if row.get("sync_id"):
+            raise RuntimeError("该修订版已创建，请先重试本机引用同步，不要再次生成或删除旧版")
+        book = _canonical_book_id(validate_id(row["book_id"]))
+        group = books.get(book)
+        if group is None:
+            meta = _read_book(book)
+            if not meta:
+                raise RuntimeError("书籍已不存在，请刷新列表")
+            chapters = meta.get("chapters") or {}
+            revision = identity.book_md5(chapters)
+            source = meta.get("source") or {}
+            source_path = Path(str(source.get("path") or ""))
+            if source.get("path") and source_path.is_file() and meta.get("file_md5"):
+                if identity.file_md5(source_path) != meta["file_md5"]:
+                    raise RuntimeError("电子书源文件已变化，请先同步最新版本")
+            group = books[book] = dict(meta=meta, chapters=chapters, revision=revision, rows=[])
+        chapter = group["chapters"].get(str(row["chapter"]))
+        position = int(row["sentence_index"])
+        sentences = (chapter or {}).get("sentences") or []
+        if (row["book_revision"] != group["revision"] or not chapter
+                or row["chapter_revision"] != identity.chapter_md5(sentences)
+                or not 0 <= position < len(sentences)
+                or row.get("raw_text") != sentences[position]
+                or row.get("sentence_md5") != identity.sentence_md5(sentences[position])):
+            raise RuntimeError("书籍版本或句子位置已变化，拒绝处理旧失败记录")
+        group["rows"].append(row)
+    # Pending soft candidates are already hard-QC-approved durable audio.
+    # An older unresolved terminal record must not delete/retry that sentence
+    # merely because the candidate's containing block is not yet published.
+    from . import quality_issues
+    if quality_issues.terminal_soft_conflicts(sys.modules[__name__],rows):
+        raise RuntimeError("所选句子已有待尾部择优的有效候选，请先完成或恢复原合成任务")
+    return books, rows
+
+
+def retry_failures(ids):
+    if generation_busy() or _GEN_LOCK.locked():
+        raise RuntimeError("合成任务运行中，请先停止")
+    books, rows = _selected_failure_rows(ids)
+    variant = rows[0]["variant_id"]
+    if any(r["variant_id"] != variant for r in rows):
+        raise RuntimeError("所选句子音色版本不同，请按同一音色与语速分组重试")
+    ref = variant_entry(next(iter(books)), variant)
+    voice_id = ref.get("voice_id")
+    if not voice_id:
+        raise RuntimeError("音色版本已不存在")
+    speed = float(ref.get("speed") or 1.0)
+    requests = [{"book_id":book,"chapters":sorted({int(r["chapter"]) for r in group["rows"]})}
+                for book,group in books.items()]
+    batch = start_batch_job(requests,voice_id=voice_id,speed=speed,engine=ref.get("engine") or None,
+                            overwrite=False,retry_ids=ids)
+    if batch.get("already_running"):
+        raise RuntimeError("另一个批量合成任务正在运行")
+    return dict(batch,task_id=batch.get("id"),selected_count=len(set(ids)),
+                affected_chunks=int(batch.get("retry_affected_chunks") or 0))
+
+
+
+def _failure_edit_plan(ids):
+    books, rows = _selected_failure_rows(ids)
+    plans = []
+    for book, group in books.items():
+        meta, chapters = group["meta"], group["chapters"]
+        if len(chapters) != int(meta.get("total") or len(chapters)):
+            raise RuntimeError("仅登记了部分章节，不能创建完整修订版")
+        remove = {}
+        for row in group["rows"]:
+            remove.setdefault(int(row["chapter"]), set()).add(int(row["sentence_index"]))
+        expected = []
+        blocks = []
+        for index, key in enumerate(sorted(chapters,key=lambda k:int(k))):
+            if int(key) != index:
+                raise RuntimeError("章节编号不连续，不能安全重建")
+            chapter = chapters[key]
+            title = str(chapter.get("title") or "")
+            original = chapter.get("sentences") or []
+            sentences = [s for i,s in enumerate(original) if i not in remove.get(index,())]
+            if not sentences:
+                raise RuntimeError(f"删除后第 {index+1} 章为空，暂不支持以这种方式删除整个章节")
+            expected.append(dict(index=index,title=title,sentences=sentences))
+            blocks.append("\n".join([title]+["\u3000"+s for s in sentences]))
+        text = "\n\n".join(blocks)+"\n"
+        reparsed = book_import.chapters_for_register(book_import.parse_book(text))
+        # No editorial normalization or adjacent sentence merging is allowed.
+        if reparsed != expected:
+            raise RuntimeError("修订版重新解析后句子/章节不完全一致，拒绝修改；原文及语料均保留")
+        md5 = identity.book_md5({str(r["index"]):r for r in expected})
+        if md5 == group["revision"]:
+            raise RuntimeError("修订版内容指纹未改变")
+        plans.append(dict(book_id=book, book_name=str(meta.get("name") or book),
+                          old_md5=group["revision"],new_md5=md5,new_book_id=book_import.book_id_from_md5(md5),
+                          deleted_sentences=sum(len(v) for v in remove.values()),raw=text.encode("utf8"),
+                          deletions=[{"chapter":ch,"sentence":i} for ch,positions in sorted(remove.items()) for i in sorted(positions)],
+                          work_id=_work_id(meta),canonical_ref=meta.get("canonical_ref"),ids=[r["id"] for r in group["rows"]]))
+    return plans, rows
+
+
+def _failure_plan_public(plan):
+    return {k:v for k,v in plan.items() if k not in {"raw","work_id","canonical_ref","ids"}}
+
+
+def preview_failure_delete(ids):
+    if generation_busy() or _GEN_LOCK.locked():
+        raise RuntimeError("合成任务运行中，请结束后再修改正文")
+    plans, rows = _failure_edit_plan(ids)
+    signature = [(p["book_id"],p["old_md5"],p["new_md5"]) for p in plans]
+    token = secrets.token_urlsafe(32)
+    expiry = time.time()+_FAILURE_EDIT_TTL
+    with _FAILURE_EDIT_LOCK:
+        for key in list(_FAILURE_EDIT_PLANS):
+            if _FAILURE_EDIT_PLANS[key]["expiry"] <= time.time():
+                _FAILURE_EDIT_PLANS.pop(key,None)
+        if len(_FAILURE_EDIT_PLANS)>=64:
+            _FAILURE_EDIT_PLANS.pop(next(iter(_FAILURE_EDIT_PLANS)))
+        _FAILURE_EDIT_PLANS[token] = dict(ids=sorted(set(ids)),signature=signature,expiry=expiry)
+    return dict(token=token,expires_at=datetime.fromtimestamp(expiry,timezone.utc).isoformat(),
+                items=[{k:r[k] for k in ("id","book_id","book_name","chapter","chapter_title","sentence_index","raw_text")} for r in rows],
+                books=[_failure_plan_public(p) for p in plans],
+                message="确认后将删除选中的整句并生成新的修订版书籍，更新本机引用；旧版、原始文件和已有语料保留。")
+
+
+def _request_local_revision(request):
+    try:
+        from ebook_crawler.local_revision import request_commit
+        result=request_commit(**request)
+        if not isinstance(result,dict) or result.get("status") not in {"done","sync_pending"}:
+            raise RuntimeError("无效本机修订响应")
+        return result
+    except (ImportError,OSError,ValueError,RuntimeError,TypeError) as exc:
+        return dict(status="sync_pending",error=str(exc))
+
+
+def _revision_sync_file(plan,imported):
+    # Normally import_text_book returns its new canonical local TXT. A matched
+    # existing edition may reference an external source; create a verified local
+    # canonical copy instead of passing that external path into the coordinator.
+    raw_path=str(imported.get("file") or "")
+    source=Path(raw_path).resolve() if raw_path else None
+    root=paths.data_dir().resolve()
+    if source is not None and source.is_relative_to(root) and source.is_file() and source.suffix.lower()==".txt":
+        parsed=book_import.chapters_for_register(book_import.parse_book(decode_text_bytes(source.read_bytes())))
+        if identity.book_md5({str(r["index"]):r for r in parsed})==plan["new_md5"]:
+            return str(source)
+    target=root/"novels"/f"revision-{plan['new_md5']}.txt"
+    target.parent.mkdir(parents=True,exist_ok=True)
+    if target.exists():
+        if target.read_bytes()!=plan["raw"]:
+            raise RuntimeError("修订版规范TXT路径已存在但内容不符")
+    else:
+        temp=target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+        temp.write_bytes(plan["raw"])
+        try:
+            os.replace(temp,target)
+        finally:
+            temp.unlink(missing_ok=True)
+    return str(target)
+
+
+def _perform_revision_sync(sid,request):
+    sync=_request_local_revision(request)
+    if not isinstance(sync,dict):
+        sync={"status":"sync_pending","error":"本机修订接口未返回有效结果"}
+    ids=failure_store.finish_sync(_failure_file(),sid,sync)
+    status="resolved" if sync.get("status")=="done" else "sync_pending"
+    items=[dict(id=i,status=status,replacement_book_id=request["new_book_id"],
+                sync_status=sync.get("status"),sync_id=sid) for i in ids]
+    return sync,status,items
+
+
+def retry_failure_sync(ids):
+    if not try_acquire_generation_slot():
+        raise RuntimeError("合成任务运行中，请结束后再同步本机引用")
+    try:
+        pending=failure_store.pending_syncs(_failure_file(),ids)
+        books=[];items=[]
+        for sid,request in pending:
+            sync,status,rows=_perform_revision_sync(sid,request)
+            books.append(dict(old_book_id=request["old_book_id"],new_book_id=request["new_book_id"],
+                              old_md5=request["old_md5"],new_md5=request["new_md5"],status=status,sync=sync,sync_id=sid))
+            items.extend(rows)
+        done=all(book["status"]=="resolved" for book in books)
+        return dict(status="resolved" if done else "sync_pending",items=items,books=books,
+                    message="本机引用同步完成，旧版保留。" if done else "部分本机引用尚待同步，可继续重试。")
+    finally:
+        release_generation_slot()
+
+
+def apply_failure_delete(ids, token):
+    if not try_acquire_generation_slot():
+        raise RuntimeError("合成任务运行中，请结束后再修改正文")
+    try:
+        with _FAILURE_EDIT_LOCK:
+            saved = _FAILURE_EDIT_PLANS.pop(str(token or ""),None)
+        if not saved or saved["expiry"]<=time.time() or saved["ids"]!=sorted(set(ids)):
+            raise RuntimeError("确认已过期或选中内容发生变化，请重新预览")
+        plans, rows = _failure_edit_plan(ids)
+        if saved["signature"] != [(p["book_id"],p["old_md5"],p["new_md5"]) for p in plans]:
+            raise RuntimeError("书籍版本已变化，请重新预览")
+        completed = []
+        items = []
+        # All plans were validated before this loop. The old versions are
+        # immutable, so a failed import cannot remove existing user content.
+        for plan in plans:
+            result = _failure_plan_public(plan)
+            try:
+                if plan.get("canonical_ref"):
+                    new_id=book_import.book_id_from_md5(plan["new_md5"])
+                    # SQL coordinator verifies the current source and exact
+                    # original positions and commits a CAS revision. New TTS
+                    # snapshot is registered on demand via the canonical gateway.
+                    request=dict(old_book_id=plan["book_id"],
+                                 old_md5=plan["old_md5"],new_book_id=new_id,new_md5=plan["new_md5"],
+                                 new_file=None,work_id=plan["canonical_ref"],
+                                 deletions=plan["deletions"])
+                else:
+                    filename = f"{_safe_name(plan['book_name'])}-修订-{plan['new_md5'][:8]}.txt"
+                    imported = import_text_book(filename,plan["raw"],name=plan["book_name"],
+                                                work_id=plan["work_id"] or None,expected=plan["new_md5"],
+                                                origin="质检清理修订版")
+                    new_id = str(imported.get("book_id") or "")
+                    if not new_id or imported.get("md5")!=plan["new_md5"] or new_id==plan["book_id"]:
+                        raise RuntimeError("修订版登记指纹不一致")
+                    canonical_new=book_import.book_id_from_md5(plan["new_md5"])
+                    if new_id!=canonical_new:
+                        directory=locate(new_id)
+                        if directory is None:
+                            raise RuntimeError("修订版目录不存在")
+                        existing=locate(canonical_new)
+                        if existing is not None and existing.resolve()!=directory.resolve():
+                            raise RuntimeError("修订版内容ID已映射到其他目录")
+                        if existing is None:
+                            _register_index(canonical_new,directory,plan["book_name"])
+                        new_id=canonical_new
+                    request=dict(old_book_id=book_import.book_id_from_md5(plan["old_md5"]),
+                                 old_md5=plan["old_md5"],new_book_id=new_id,new_md5=plan["new_md5"],
+                                 new_file=_revision_sync_file(plan,imported),work_id=plan["work_id"] or None,
+                                 deletions=plan["deletions"])
+                # Commit intent before loopback RPC. A crash or timeout leaves
+                # an idempotent, durable retry plan; never resolve prematurely.
+                sid,request=failure_store.prepare_sync(_failure_file(),plan["ids"],request)
+                sync,status,rows=_perform_revision_sync(sid,request)
+                result.update(status=status,new_book_id=new_id,sync=sync,sync_id=sid)
+                items.extend(rows)
+            except (OSError,ValueError,RuntimeError) as exc:
+                # No rollback deletes any old/new ebook, including a partially
+                # registered new edition. Report the exact failed book for retry.
+                result.update(status="error",message=str(exc))
+                items.extend(dict(id=i,status="error",message=str(exc)) for i in plan["ids"])
+            completed.append(result)
+        done=all(r["status"]=="resolved" for r in completed)
+        pending=any(r["status"]=="sync_pending" for r in completed)
+        return dict(status="resolved" if done else ("sync_pending" if pending else "error"),items=items,books=completed,
+                    message="已创建修订版并更新本机引用，旧版本与原语料保留。" if done
+                    else ("修订版已创建，部分本机引用尚待同步；可重试同步。" if pending
+                          else "部分修订版创建失败；未删除任何旧版或原始文件。"))
+    finally:
+        release_generation_slot()
+
+
+def _record_group_failure(entry, detail, batch_id=""):
+    ctx, chapter, chunk, first, sentences, meta_chapter = entry
+    try:
+        local = int(detail.get("sentence_index"))
+    except (TypeError, ValueError):
+        local = -1
+    part = detail.get("part_index")
+    try:
+        part = int(part) if part is not None else None
+    except (TypeError, ValueError):
+        part = None
+    title = str(meta_chapter.get("title") or f"第 {chapter+1} 章")
+    raw = str(sentences[local]) if 0 <= local < len(sentences) else str(detail.get("raw_text") or "")
+    fragment = str(detail.get("text") or "")
+    position = first + local if 0 <= local < len(sentences) else -1
+    job = ctx["job"]
+    task_id = job.setdefault("task_id", "job-" + uuid4().hex)
+    location = f"{title} · 第 {position+1} 句" if position >= 0 else title
+    if part is not None:
+        location += f" · 片段 {part+1}"
+    chapter_revision = identity.chapter_md5(meta_chapter.get("sentences") or sentences)
+    if "failure_book_revision" not in ctx:
+        current_meta = ctx.get("meta") or {}
+        ctx["failure_book_revision"] = identity.book_md5(current_meta.get("chapters") or {})
+    row = dict(book_id=ctx["book_id"], book_name=str(ctx.get("meta", {}).get("name") or ctx["book_id"]),
+               book_revision=ctx["failure_book_revision"],chapter_revision=chapter_revision,
+               sentence_md5=identity.sentence_md5(raw),
+               variant_id=str(ctx.get("variant") or job.get("variant_id") or "legacy"), chapter=chapter, chapter_title=title, chunk=chunk,
+               sentence_index=position, part_index=part, raw_text=raw, text=fragment,
+               reason=str(detail.get("reason") or "quality_error"),
+               message=f"{location}：{detail.get('message') or detail.get('reason') or '合成失败'}",
+               attempts=int(detail.get("attempts") or 0), retry_count=int(detail.get("retry_count") or 0),
+               failed_path=str(detail.get("failed_path") or ""), task_id=task_id, batch_id=batch_id,
+               detail={k:v for k,v in detail.items() if k not in {"raw_text","text","message","retry_identity"}})
+    retry_identity = detail.get("retry_identity")
+    ident = (failure_store.record(_failure_file(),row,retry_identity=retry_identity)
+             if retry_identity is not None else failure_store.record(_failure_file(),row))
+    # One bounded in-memory preview for compatibility with internal diagnostics;
+    # it is deliberately excluded from public jobs and job.json.
+    job.setdefault("failure_details", [dict(row,id=ident,sentence=position)])
+    ids = ctx.setdefault("_failure_ids", set())
+    if ident not in ids:
+        ids.add(ident)
+        ctx["failure_count"] = int(ctx.get("failure_count") or 0) + 1
+    ctx.setdefault("first_failure_message", f"{title} · 第 {position+1} 句：{row['reason']}" if position >= 0 else f"{title}：{row['reason']}")
+    ctx.setdefault("failed_chunks", set()).add((chapter, chunk))
+    job["failure_count"] = ctx["failure_count"]
+    job["message"] = f"发现 {ctx['failure_count']} 个失败片段；继续处理其他语料。"
+
+
+@_gpu_lifecycle.scoped
 def _run_contexts(
     contexts: list[dict],
     voice: Any,
@@ -2954,6 +3696,10 @@ def _run_contexts(
     batch: dict | None = None,
     extra_stop_event: threading.Event | None = None,
     on_context_done=None,
+    shared_retry=None,
+    phase_limit: str | None = None,
+    deferred_tasks: list | None = None,
+    deferred_out: list | None = None,
 ) -> None:
     """执行一个或多个电子书任务，所有输出块共享同一个按句长排序的合成句池。
 
@@ -2977,7 +3723,15 @@ def _run_contexts(
             job_sampling = None
     job_auto_markup = bool(job0.get("auto_markup", True))
     job_sample_rate = int(job0.get("sample_rate") or settings.sample_rate)
-    use_stream = not settings.reader_use_cache
+    # Batch jobs must preserve successful parts and continue after a terminal
+    # per-sentence QC failure: only the streaming path can report exact offsets.
+    if not pool_corpus.enabled():
+        raise RuntimeError("共享池已关闭，拒绝创建旧 raw .part 持久断点")
+    fmt,bitrate=pool_corpus.checkpoint_profile(output_profile.get("format") or reader_format(),
+                                              output_profile.get("bitrate") or 0)
+    def checkpoint_factory(scope,chapter,chunk,group_hash,config_key,sample_rate):
+        return pool_corpus.pending_chunk(scope,chapter,chunk,group_hash,config_key,sample_rate,fmt,bitrate)
+    use_stream = True
     group_target = _reader_group_sentences()
     window_chars = _reader_window_chars()
 
@@ -3008,6 +3762,16 @@ def _run_contexts(
         ctx["task_total"] = len(ctx["tasks"])
 
     write_queue: queue.Queue = queue.Queue(maxsize=32)
+    def _enqueue(item):
+        # Queue wait is measured once per output chunk, never per audio frame.
+        tick = time.perf_counter()
+        depth = write_queue.qsize()
+        performance.set_pipeline_phase("producer","writer_queue_wait",queue_depth=depth)
+        write_queue.put(item)
+        performance.set_pipeline_phase("producer","engine_qc",queue_depth=write_queue.qsize())
+        performance.record_pipeline("producer_blocked", (time.perf_counter()-tick)*1000,
+                                    items=1, queue_depth=max(depth,write_queue.qsize()),
+                                    queue_capacity=write_queue.maxsize)
     writer_errors: list[BaseException] = []
     writer_failed = threading.Event()
 
@@ -3073,7 +3837,9 @@ def _run_contexts(
 
     def _save_worker() -> None:
         while True:
+            performance.set_pipeline_phase("writer","waiting_queue",queue_depth=write_queue.qsize())
             item = write_queue.get()
+            writer_started = time.perf_counter() if item is not None else None
             try:
                 if item is None:
                     return
@@ -3090,6 +3856,8 @@ def _run_contexts(
                             "title": meta_chapter.get("title", ""),
                         }
                         job["updated_at"] = now_iso()
+                    save_tick = time.perf_counter()
+                    performance.set_pipeline_phase("writer","save_chunk",queue_depth=write_queue.qsize())
                     manifest = _save_chunk(
                         ctx["book_id"],
                         ctx["variant"],
@@ -3104,6 +3872,16 @@ def _run_contexts(
                         ctx["chunk_sentences"],
                         output_profile=output_profile,
                     )
+                    performance.record_pipeline("save_chunk", (time.perf_counter()-save_tick)*1000,
+                                                items=len(sentences), bytes=int(manifest.get("bytes") or 0))
+                    timing = getattr(result, "timing", None) or {}
+                    performance.record_pipeline("frontend", float(timing.get("frontend_ms") or 0),
+                                                items=len(sentences))
+                    performance.record_pipeline("assemble", float(timing.get("assemble_ms") or 0),
+                                                items=len(sentences))
+                    # A prior terminal error is repaired only after the exact original
+                    # sentence has a successfully published complete chunk.
+                    failure_store.resolve_chunk(_failure_file(), ctx["book_id"], ctx["variant"], chapter, first, sentences)
                     # 最终块已原子落盘：这一块的中间片段文件不再需要，删掉。
                     partials.discard(ctx["partial_dir"], chapter, chunk)
                     ctx.get("_index_rows", {}).pop(
@@ -3154,6 +3932,7 @@ def _run_contexts(
                         completed = (
                             int(job.get("done", 0)) >= int(ctx.get("task_total") or 0)
                             and str(job.get("status") or "") == "running"
+                            and not ctx.get("failure_count")
                         )
                         if completed:
                             _settle_job_done(job)
@@ -3167,6 +3946,10 @@ def _run_contexts(
                     with _JOBS_LOCK:
                         job["saving"] = None
             finally:
+                if writer_started is not None:
+                    performance.record_pipeline("writer_busy", (time.perf_counter()-writer_started)*1000,
+                                                items=1, queue_depth=write_queue.qsize(),
+                                                queue_capacity=write_queue.maxsize)
                 write_queue.task_done()
 
     writer = threading.Thread(
@@ -3238,30 +4021,14 @@ def _run_contexts(
                     batch["updated_at"] = now_iso()
 
     try:
-        # 模型加载/预热是进程级一次性的（引擎缓存模型，_WARMED 只预热一次）。
-        try:
-            from ..engines import get_engine  # noqa: PLC0415
-
-            engine_obj = get_engine(engine_name or getattr(voice, "engine_hint", None))
-            warmup = getattr(engine_obj, "warmup", None)
-            if callable(warmup):
-                speaker = str((getattr(voice, "design", None) or {}).get("speaker") or "").strip()
-                if getattr(engine_obj, "name", "") == "qwen3tts":
-                    # 预置音色只用 CustomVoice；克隆音色首次需要 Base 模型。
-                    warmup(preload="custom" if speaker else "base")
-                else:
-                    warmup()
-        except Exception:  # noqa: BLE001  预热失败不能阻断正常生成
-            pass
-        # 第一次用这个音色（或这个语速/引擎）生成时，先扫历史；没有历史耗时样本
-        # 就执行一次很短的合成评估，后续预估接口和消费者都能立刻拿到较准的系数。
+        # 查历史估算，不为缓存命中任务启动模型或额外推理。
         try:
             estimate_service.ensure_calibration(
                 voice,
                 engine_name=engine_name,
                 speed=speed,
                 profile_id=str(output_profile.get("id") or ""),
-                allow_probe=True,
+                allow_probe=False,
             )
         except Exception:  # noqa: BLE001  评估失败不能阻断正常生成
             pass
@@ -3270,10 +4037,39 @@ def _run_contexts(
         for ctx in contexts:
             for chapter, chunk in ctx["tasks"]:
                 flat_tasks.append((ctx, chapter, chunk))
+        if deferred_tasks is not None:
+            flat_tasks = list(deferred_tasks)
         task_index = 0
         stopped = False
+        # Only full-book batch tasks defer actual hard failures. Interactive
+        # narration, single jobs, and explicit manual retry keep existing paths.
+        deferred = shared_retry if shared_retry is not None else (
+                    failure_store.RetryFailures(_failure_file())
+                    if batch is not None and not any("retry_selection" in ctx for ctx in contexts)
+                    else None)
+        retry_phase = "retry" if phase_limit == "retry" else "first_pass"
+        next_retry_tasks = []
+        if deferred is not None and retry_phase != "retry":
+            deferred.select({(str(ctx["partial_dir"]),(chapter,chunk)) for ctx,chapter,chunk in flat_tasks})
+        def retry_status(phase=None,persist=True):
+            if deferred is None:
+                return
+            with _BATCH_LOCK:
+                batch["retry_phase"] = phase or retry_phase
+                batch["retry_pending"] = deferred.pending()
+                batch["retry_attempted"] = deferred.attempted
+                batch["retry_soft_pending"]=len(getattr(deferred,"soft_pending_ids",()))
+                batch["retry_soft_attempted"]=getattr(deferred,"soft_attempted",0)
+                batch["retry_soft_finalized"]=getattr(deferred,"soft_finalized",0)
+                if persist:
+                    _save_batch(batch)
+        if deferred is not None:
+            # Only memory fields update on actual failure/clear; persist summary
+            # at existing window boundaries, keeping storage off the frame loop.
+            deferred.on_change = lambda: retry_status(persist=False)
+        retry_status()
 
-        while task_index < len(flat_tasks):
+        while task_index < len(flat_tasks) or (next_retry_tasks and phase_limit != "first_pass"):
             _fail_if_writer_failed()
             if any(locate(ctx["book_id"]) is None for ctx in contexts):
                 stopped = True
@@ -3282,13 +4078,25 @@ def _run_contexts(
                 stopped = True
                 break
 
+            if task_index >= len(flat_tasks):
+                # All new work across all selected books was attempted. Build
+                # the next ephemeral retry pass from identities that actually
+                # failed (no persisted queue of unattempted sentences).
+                flat_tasks = next_retry_tasks
+                next_retry_tasks = []
+                task_index = 0
+                retry_phase = "retry"
+                retry_status()
+
             if use_stream:
                 # 整个任务（可跨多本书、多章节）按字符窗口摊平；窗口内所有片段
                 # 全局按句长排序切批，块凑齐就回调写盘，内存只保留未凑齐的块。
                 window: list[tuple[dict, int, int, int, list[str], dict]] = []
                 window_char_count = 0
+                retry_window_chars = (min(2_000_000,max(window_chars,window_chars*4))
+                                      if retry_phase == "retry" and window_chars>0 else window_chars)
                 while task_index < len(flat_tasks) and (
-                    window_chars <= 0 or not window or window_char_count < window_chars
+                    retry_window_chars <= 0 or not window or window_char_count < retry_window_chars
                 ):
                     ctx, chapter, chunk = flat_tasks[task_index]
                     task_index += 1
@@ -3506,11 +4314,15 @@ def _run_contexts(
                     entry = window[group_index]
                     ctx = entry[0]
                     with _JOBS_LOCK:
+                        # A failed group must never publish an incomplete time axis,
+                        # even if a faulty engine subsequently emits an on_group callback.
+                        if (entry[1],entry[2]) in ctx.get("failed_chunks", ()):
+                            raise RuntimeError("拒绝发布含失败片段的朗读分块")
                         job = ctx["job"]
                         job["synth_done"] = int(job.get("synth_done", 0)) + 1
                         job["updated_at"] = now_iso()
                     _mark_batch_current(ctx["book_id"])
-                    write_queue.put(
+                    _enqueue(
                         (
                             ctx,
                             entry[1],
@@ -3532,6 +4344,53 @@ def _run_contexts(
                         base_batch_total,
                     )
 
+                def _on_failed_group(group_index: int, detail: dict) -> None:
+                    entry = window[group_index]
+                    ctx = entry[0]
+                    with _JOBS_LOCK:
+                        _record_group_failure(entry, detail, str((batch or {}).get("id") or ""))
+                        _save_job(ctx["book_id"], ctx["variant"], ctx["job"])
+
+                targeted = any("retry_selection" in entry[0] for entry in window)
+                targets = None
+                resolution_errors = []
+                if targeted:
+                    targets = {}
+                    for g,entry in enumerate(window):
+                        rows=entry[0].get("retry_selection",{}).get((entry[1],entry[2]),[])
+                        targets[g]={(int(r["sentence_index"])-entry[3],r.get("part_index")) for r in rows}
+                def _on_retry_resolved(group_index,detail):
+                    entry = window[group_index]
+                    rows=entry[0].get("retry_selection",{}).get((entry[1],entry[2]),[])
+                    ids=[]
+                    for r in rows:
+                        if (r["sentence_index"] != entry[3]+int(detail["sentence_index"])
+                                or r["raw_text"] != detail.get("raw_text") or not detail.get("persisted")):
+                            continue
+                        if r.get("part_index") is None:
+                            if detail.get("sentence_complete"): ids.append(r["id"])
+                        elif r["part_index"]==detail.get("part_index") and (not r.get("text") or r["text"]==detail.get("text")):
+                            ids.append(r["id"])
+                    try:
+                        failure_store.resolve_ids(_failure_file(),ids)
+                    except Exception as exc:
+                        resolution_errors.append(exc)
+
+                # Context-sensitive inline markup must not depend on whether
+                # adjacent chunks were already cached or omitted from a sparse
+                # retry window. Supply the real chapter neighbors in both phases.
+                group_contexts = None
+                if job_auto_markup and deferred is not None:
+                    group_contexts = []
+                    for entry in window:
+                        chapter_sentences = entry[5].get("sentences") or []
+                        start = entry[3]
+                        group_contexts.append([
+                            (str(chapter_sentences[i-1]) if i else "",
+                             str(chapter_sentences[i+1]) if i+1<len(chapter_sentences) else "")
+                            for i in range(start,start+len(entry[4]))
+                        ])
+                performance.set_pipeline_phase("producer","engine_qc",queue_depth=write_queue.qsize())
                 outcome = synth_service.synthesize_groups_streaming(
                     [entry[4] for entry in window],
                     voice,
@@ -3547,14 +4406,35 @@ def _run_contexts(
                     on_parts=_on_parts,
                     on_batch_groups=_on_batch_groups,
                     on_qc_failure=_record_qc_failure,
+                    on_failed_group=_on_failed_group,
+                    **(dict(retry_targets=targets,on_retry_resolved=_on_retry_resolved) if targeted else {}),
+                    **(dict(retry_failures=deferred,retry_phase=retry_phase) if deferred is not None else {}),
+                    **(dict(group_contexts=group_contexts) if group_contexts is not None else {}),
                     should_stop=_stop_requested,
                     partial_dir=None,
                     partial_dirs=[entry[0]["partial_dir"] for entry in window],
+                    checkpoint_factory=checkpoint_factory,
                     group_keys=[(entry[1], entry[2]) for entry in window],
-                    previous_parts=_previous_audio(window),
+                    previous_parts=_previous_audio(window, _stop_requested, output_profile=output_profile),
                     index_rows=[entry[0].setdefault("_index_rows", {}) for entry in window],
                     context_breaks=context_breaks,
                 )
+                if deferred is not None:
+                    for g in outcome.get("retry_pending_groups", []):
+                        entry=window[g]
+                        next_retry_tasks.append((entry[0],entry[1],entry[2]))
+                    retry_status()
+                if resolution_errors:
+                    raise resolution_errors[0]
+                if targeted:
+                    unmatched=outcome.get("retry_unmatched") or []
+                    for mismatch in unmatched:
+                        entry=window[int(mismatch["group_index"])]
+                        with _JOBS_LOCK:
+                            job=entry[0]["job"]
+                            job["retry_unmatched_count"]=int(job.get("retry_unmatched_count") or 0)+1
+                    # Keep the original failure unresolved when current frontend
+                    # part identity no longer matches; do not invent another row.
                 with _JOBS_LOCK:
                     for ctx in window_contexts:
                         ctx["job"].pop("batch", None)
@@ -3655,7 +4535,7 @@ def _run_contexts(
             _fail_if_writer_failed()
             for entry, result in zip(batch_entries, results):
                 _fail_if_writer_failed()
-                write_queue.put(
+                _enqueue(
                     (
                         entry[0],
                         entry[1],
@@ -3667,15 +4547,26 @@ def _run_contexts(
                     )
                 )
 
+        if phase_limit=="first_pass" and deferred_out is not None and not stopped:
+            deferred_out.extend(next_retry_tasks)
         status = "stopped" if stopped else "done"
         message = "已停止" if stopped else "已全部生成"
     except Exception as exc:  # noqa: BLE001  任务线程不能把异常吞掉，必须报告给页面
         status = "error"
         message = f"{type(exc).__name__}: {exc}"[:500]
     finally:
+        if "deferred" in locals() and deferred is not None and shared_retry is None:deferred.close_audio_capture()
+        if "retry_status" in locals():
+            try:
+                retry_status("idle" if phase_limit is None else None)
+            except Exception:
+                logger.exception("Failed to persist deferred retry summary")
+        drain_started = time.perf_counter()
+        performance.set_pipeline_phase("producer","drain",queue_depth=write_queue.qsize())
         write_queue.put(None)
         write_queue.join()
         writer.join(timeout=5.0)
+        performance.record_pipeline("writer_drain", (time.perf_counter()-drain_started)*1000)
         for ctx in contexts:
             if "_index_rows" in ctx:
                 partials.refresh_index(ctx["partial_dir"], ctx.pop("_index_rows"))
@@ -3683,6 +4574,20 @@ def _run_contexts(
             err = writer_errors[0] if writer_errors else RuntimeError("写入朗读语料失败")
             status = "error"
             message = f"{type(err).__name__}: {err}"[:500]
+        waiting_ids = ({id(e[0]) for e in next_retry_tasks}
+                       if status=="done" and phase_limit=="first_pass" else set())
+        if status == "done" and deferred is not None:
+            # Never mark a whole book complete when no terminal failure
+            # explains an unpublished chunk, including frontend mismatch.
+            incomplete = [ctx for ctx in contexts
+                          if id(ctx) not in waiting_ids and not ctx.get("failure_count")
+                          and int(ctx["job"].get("done") or 0)<int(ctx.get("task_total") or 0)]
+            if incomplete:
+                status="error"
+                message="Synthesis ended with an unpublished chunk and no final QC failure"
+        if status == "error" and batch is not None:
+            with _BATCH_LOCK:
+                batch["shared_error"] = message
         with _JOBS_LOCK:
             for ctx in contexts:
                 job = ctx["job"]
@@ -3692,12 +4597,30 @@ def _run_contexts(
                     job.pop("batch", None)
                     _save_job(ctx["book_id"], ctx["variant"], job)
                     continue
-                if status == "done":
+                if id(ctx) in waiting_ids and status == "done":
+                    job["current"]=None
+                    job.pop("batch",None)
+                    job["updated_at"]=now_iso()
+                    _save_job(ctx["book_id"],ctx["variant"],job)
+                    continue
+                own_failures = int(ctx.get("failure_count") or 0)
+                targeted_partial = "retry_selection" in ctx and int(job.get("done") or 0)<int(ctx.get("task_total") or 0)
+                if status == "done" and not own_failures and not targeted_partial:
                     _settle_job_done(job)
                     _save_job(ctx["book_id"], ctx["variant"], job)
                     continue
-                job["status"] = status
-                job["message"] = message
+                job["status"] = "completed_with_failures" if (own_failures or targeted_partial) and status == "done" else status
+                if targeted_partial and status == "done" and not own_failures:
+                    job["message"] = "选中片段已处理；部分分块还有未选择或未完成片段，未发布为完整语料。"
+                elif own_failures and status != "error":
+                    prefix = "已停止；" if status == "stopped" else "已处理完毕；"
+                    job["message"] = prefix + f"{own_failures} 个片段失败，详情见质检失败列表。"
+                elif own_failures and status == "error":
+                    job["message"] = message + f"；已记录 {own_failures} 个失败片段。"
+                elif status == "error" and len(contexts) > 1:
+                    job["message"] = "共享合成任务中断，当前书尚未完成；未定位到本书的具体失败句。查看批量任务日志。"
+                else:
+                    job["message"] = message
                 job["current"] = None
                 job.pop("batch", None)
                 job["updated_at"] = now_iso()
@@ -3714,7 +4637,7 @@ def _run_contexts(
                 _save_job(ctx["book_id"], ctx["variant"], job)
         for ctx in contexts:
             final_status = str(ctx["job"].get("status") or "")
-            if final_status in {"stopped", "error"} or (
+            if final_status in {"stopped", "error", "completed_with_failures"} or (
                 final_status == "done" and not ctx.get("_notified_done")
             ):
                 _notify_context_done(ctx, final_status)
@@ -3742,17 +4665,60 @@ def _save_chunk(
     bitrate = int(output_profile.get("bitrate") or 0)
     path = chunk_audio_path(book_id, variant, chapter, chunk, fmt)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # 同目录临时文件 + 原子替换：中途被杀不会留下半截音频。
+    manifest_path = chunk_manifest_path(book_id, variant, chapter, chunk)
+    prior_manifest = pool_corpus.read_manifest(manifest_path)
+    shared = None
     encode_started = time.perf_counter()
-    audio.save_encoded(path, result.audio, result.sample_rate, fmt, bitrate)
+    direct = getattr(result,"pool_recipe",None)
+    # A durable checkpoint must publish the exact same compressed assets.
+    # Historical physical data is preserved but the new manifest wins.
+    if direct is not None:
+        # Metadata-only results are valid only for a pinned durable recipe.
+        pcm = result.audio
+        count = getattr(result, "sample_count", len(pcm) if pcm is not None else None)
+        gain = getattr(result, "pool_gain", None)
+        if (getattr(result, "pending_checkpoint", None) is None
+                or type(count) is not int or count <= 0
+                or (pcm is not None and len(pcm) != count)
+                or direct.get("count") != count
+                or type(result.sample_rate) is not int or result.sample_rate <= 0
+                or direct.get("sample_rate") != result.sample_rate
+                or gain is None or not math.isfinite(gain) or gain < 0
+                or direct.get("gain") != gain):
+            raise ValueError("持久断点最终采样数与时间轴不一致")
+        tick=time.perf_counter()
+        shared=pool_corpus.prepare(result,manifest_path,fmt,bitrate)
+        if shared is None:
+            raise RuntimeError("持久断点未能发布，保留原引用以便续跑")
+        performance.record_pipeline("pool_prepare",(time.perf_counter()-tick)*1000,
+                                    items=len(getattr(result,"reusable_parts",())))
+    elif result.audio is None:
+        raise ValueError("A non-durable chunk requires actual PCM")
+    elif not any((path.parent / f"{path.stem}.{ext}").is_file() for ext in _AUDIO_EXT_ORDER):
+        tick = time.perf_counter()
+        if pool_corpus.enabled() and getattr(result,"pool_pcm",None) is not None:
+            performance.set_pipeline_phase("writer","pool_prepare")
+        try:
+            shared = pool_corpus.prepare(result, manifest_path, fmt, bitrate)
+        except (OSError, ValueError, RuntimeError, reuse_index.sqlite3.Error):
+            logger.warning("共享语料池发布失败，保留传统音频块格式", exc_info=True)
+        if shared:
+            performance.record_pipeline("pool_prepare", (time.perf_counter()-tick)*1000,
+                                        items=len(getattr(result, "reusable_parts", ())))
+    if shared is None:
+        tick = time.perf_counter()
+        performance.set_pipeline_phase("writer","legacy_encode")
+        audio.save_encoded(path, result.audio, result.sample_rate, fmt, bitrate)
+        performance.record_pipeline("legacy_encode", (time.perf_counter()-tick)*1000,
+                                    items=len(sentences),bytes=path.stat().st_size)
+        # Only the established physical-chunk path removes older encodings.
+        for other in path.parent.glob(f"{path.stem}.*"):
+            if other != path and other.suffix.lower().lstrip(".") in _AUDIO_EXT_ORDER:
+                try:
+                    other.unlink()
+                except OSError:
+                    pass
     encode_ms = int(round((time.perf_counter() - encode_started) * 1000))
-    # 换格式跑完之后，把同一块的其它格式旧文件清掉，避免一份内容占两遍。
-    for other in path.parent.glob(f"{path.stem}.*"):
-        if other != path and other.suffix.lower().lstrip(".") in _AUDIO_EXT_ORDER:
-            try:
-                other.unlink()
-            except OSError:
-                pass
 
     segments = []
     for position, seg in enumerate(result.segments):
@@ -3813,7 +4779,8 @@ def _save_chunk(
                     "kind": part["kind"],
                 }
             )
-    duration_ms = int(round(len(result.audio) / result.sample_rate * 1000)) if result.sample_rate else 0
+    sample_count = count if direct is not None else len(result.audio)
+    duration_ms = int(round(sample_count / result.sample_rate * 1000)) if result.sample_rate else 0
     synth_ms = max(0, int(getattr(result, "elapsed_ms", 0) or 0))
     cached = bool(getattr(result, "cached", False))
     manifest = {
@@ -3835,7 +4802,7 @@ def _save_chunk(
         "format": fmt,
         "ext": audio.FORMAT_EXT[fmt],
         "bitrate": bitrate,
-        "bytes": path.stat().st_size,
+        "bytes": shared["logical_bytes"] if shared else path.stat().st_size,
         "engine": result.engine,
         "variant_id": variant,
         "voice_id": voice.voice_id,
@@ -3849,7 +4816,18 @@ def _save_chunk(
         "reused_parts": getattr(result, "reused_parts", 0),
         "segments": segments,
     }
-    _atomic_write_json(chunk_manifest_path(book_id, variant, chapter, chunk), manifest)
+    if shared:
+        manifest.update(shared)
+    # A newly published generation is pinned before the manifest becomes visible.
+    # A crash may leave references for audit, but can never leave a missing asset.
+    publish_started = time.perf_counter()
+    performance.set_pipeline_phase("writer","manifest_publish")
+    _atomic_write_json(manifest_path, manifest)
+    if pool_corpus.is_virtual(prior_manifest) and (not shared or prior_manifest.get("pool_generation")!=shared.get("pool_generation")):
+        try:
+            pool_corpus.release(prior_manifest, manifest_path)
+        except (OSError, ValueError, RuntimeError, reuse_index.sqlite3.Error):
+            logger.warning("保留共享语料旧引用，等待安全回收", exc_info=True)
 
     summary = _read_summary(book_id, variant, chapter) or {}
     chapter_hash = (meta.get("chapters") or {}).get(str(chapter), {}).get("hash")
@@ -3869,12 +4847,22 @@ def _save_chunk(
         "duration_ms": duration_ms,
         "bytes": manifest["bytes"],
         "updated_at": manifest["created_at"],
+        **({**shared, "format": fmt} if shared else {}),
     }
     summary["duration_ms"] = sum(int(v.get("duration_ms", 0)) for v in summary["chunks"].values())
     summary["bytes"] = sum(int(v.get("bytes", 0)) for v in summary["chunks"].values())
     summary["updated_at"] = manifest["created_at"]
     _write_summary(book_id, variant, chapter, summary)
     _touch_variant(book_id, variant)
+    # Both atomic manifest and chapter summary are durable. Only now release
+    # pending owners; final manifest refs already pin every asset.
+    if shared and shared.get("pending_checkpoint"):
+        try:
+            pool_corpus.release_checkpoint(shared["pending_checkpoint"])
+        except (OSError,ValueError,RuntimeError,reuse_index.sqlite3.Error):
+            logger.warning("已发布分块的持久断点引用暂留",exc_info=True)
+    performance.record_pipeline("manifest_publish", (time.perf_counter()-publish_started)*1000,
+                                items=1)
     return manifest
 
 
@@ -3886,6 +4874,13 @@ def _purge_chapter_files(book_id: str, chapter: int) -> None:
     避免留下对不上号的孤儿音频，或让续跑误用旧章节的片段。"""
     data = _load_voices(book_id)
     directory = locate(book_id)
+    if directory is not None:
+        copies = [("legacy", directory / "chapters", False), ("legacy", directory / "partial", True)]
+        for variant in (data.get("voices") or {}):
+            variant = validate_variant(variant)
+            base = directory / "voices" / variant
+            copies += [(variant, base / "chapters", False), (variant, base / "partial", True)]
+        reuse_index.preserve_chapter(paths.data_dir(), copies, chapter)
     chapters_dirs: list[Path] = []
     if directory is not None:
         chapters_dirs.append(directory / "chapters")  # 迁移前的旧目录
@@ -4026,6 +5021,8 @@ def _find_book_by_content_md5(
     return None
 
 
+@_serialize_book_registration
+@_guard_pool_migration
 def register(
     book_id: str,
     name: str,
@@ -4099,12 +5096,58 @@ def register(
                 source_path=source_path,
             )
         if matched_id:
+            matched_meta = _read_book(matched_id) or {}
+            prior_id = str(matched_meta.get("content_id") or matched_meta.get("id") or matched_id)
+            prior_digest = str(matched_meta.get("md5") or "")
+            if ((matched_meta.get("canonical_ref") and book_id != prior_id)
+                    or (identity.is_md5(prior_digest) and book_id != prior_id
+                        and (book_id == identity.book_id_from_md5(prior_digest)
+                             or (re.fullmatch(r"bk_[a-f0-9]{32}", prior_id)
+                                 and book_id == "bk_"+prior_digest)))):
+                # Different public content ids remain separate. Historical
+                # audio can be reused through keys but its directory is not an
+                # alias of a new splitter-rule revision.
+                matched_id = None
+        if matched_id:
             # 同一本书换 book_id（常见：阅读器用规范 book_id，服务端曾因冲突加过
             # _<md5> 后缀）时复用原语料目录的别名，不再新建 data/readaloud/<id>。
             directory = locate(matched_id)
         if directory is None:
             directory = _storage_dir_for(book_id, source_path)
+            if (directory / "book.json").is_file():
+                token = book_id[:40]
+                base = directory.with_name(directory.stem + "-" + token + directory.suffix)
+                directory, number = base, 1
+                while (directory / "book.json").is_file():
+                    directory = base.with_name(base.stem + f"-{number}" + base.suffix)
+                    number += 1
         _register_index(book_id, directory, name)
+    prior = _read_book(book_id)
+    if prior and prior.get("canonical_ref"):
+        stored = prior.get("chapters") or {}
+        if ((total is not None and int(total) != int(prior.get("total") or len(stored)))
+                or (work_id and UUID(str(prior["canonical_ref"])) != UUID(work_id))
+                or any((stored.get(str(item["index"])) or {}).get("sentences") != item["sentences"]
+                       for item in cleaned)):
+            raise ValueError("规范正文内容ID不可修改；请先在当前SQL书籍中修订")
+        # Legacy registration may confirm the same snapshot but cannot replace
+        # its source, canonical ref, registration metadata or chapter geometry.
+        return status(book_id) or {}
+    if prior:
+        # Do not change chapters of a content id that already represents a
+        # complete edition. Legacy partial registration remains compatible.
+        old_chapters = prior.get("chapters") or {}
+        pinned = (len(old_chapters) == int(prior.get("total") or len(old_chapters))
+                  and bool(old_chapters)
+                  and any(re.fullmatch(r"bk_[a-f0-9]{32}", str(value or ""))
+                          for value in (book_id, prior.get("id"), _canonical_book_id(book_id))))
+        with _JOBS_LOCK:
+            running = any(j.get("status") == "running" and _book_dir_key(k)==_book_dir_key(book_id)
+                          for k,j in _JOBS.items())
+        changes = any((old_chapters.get(str(item["index"])) or {}).get("sentences") != item["sentences"]
+                      for item in cleaned)
+        if changes and (pinned or running):
+            raise ValueError("已钉住的内容ID/运行任务不可修改；请登记新正文版本")
     directory.mkdir(parents=True, exist_ok=True)
     # 目录刚建好：先把旧版 `chapters/` 迁移成默认音色版本，后面改文本才能一起清。
     _load_voices(book_id)
@@ -4204,6 +5247,8 @@ def _find_book_by_signature(
 
 
 def _work_id(meta: dict) -> str:
+    if meta.get("canonical_ref"):
+        return meta["canonical_ref"]
     if meta.get("work_id"):
         return meta["work_id"]
     digest = meta.get("md5")
@@ -4231,12 +5276,15 @@ def similar_edition(chapters: list[dict]) -> dict | None:
     return best
 
 
+@_serialize_book_registration
 def link_edition(book_id: str, parent: str) -> dict:
     key = validate_id(book_id)
     meta = _read_book(key)
     base = _read_book(validate_id(parent))
     if not meta or not base:
         raise ValueError("找不到对应书目")
+    if meta.get("canonical_ref"):
+        raise ValueError("规范书籍归属由SQL决定，不能在合成库修改")
     meta["work_id"] = base.get("work_id") or str(uuid5(NAMESPACE_URL,"urn:novel-tts:book:" + base["md5"]))
     _write_book(key, meta)
     return {"work_id":meta["work_id"]}
@@ -4266,6 +5314,124 @@ def import_edition_zip(raw: bytes) -> dict:
                             expected=expected, origin="上传 ZIP")
 
 
+@_serialize_book_registration
+def import_canonical_text(filename: str, data: bytes, *, name: str | None,
+                          canonical_ref: str, expected_md5: str,
+                          canonical_revision: str, expected_book_id: str,
+                          content_sha256: str, origin: str = "本机规范书库") -> dict:
+    """Internal SQL-current snapshot import: derived sentence geometry only.
+
+    The authoritative SQL catalog determines the current revision. This worker
+    stores immutable content snapshots and never guesses a current revision
+    from arrival order (revision is a SHA256, not a monotonic counter).
+    """
+    ref = str(canonical_ref or "")
+    try:
+        UUID(ref)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("无效的规范书籍 work_id") from exc
+    digest = str(expected_md5 or "").lower()
+    revision = str(canonical_revision or "").lower()
+    proof = str(content_sha256 or "").lower()
+    raw = bytes(data or b"")
+    if (not identity.is_md5(digest) or not re.fullmatch(r"[a-f0-9]{64}", revision)
+            or not re.fullmatch(r"[a-f0-9]{64}", proof)):
+        raise ValueError("规范正文指纹或修订号无效")
+    # SQL revision includes its parser/metadata identity, while the separate
+    # content proof validates the exact UTF-8 payload sent by the gateway.
+    if not raw or hashlib.sha256(raw).hexdigest() != proof:
+        raise ValueError("规范正文内容SHA256不一致")
+    contract = identity.book_id_contract()
+    derived_id = identity.book_id_from_md5(digest, **contract)
+    if str(expected_book_id or "") != derived_id:
+        raise ValueError("规范内容ID或分句规则版本不一致")
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeError as exc:
+        raise ValueError("规范正文必须为UTF-8") from exc
+    rows = book_import.chapters_for_register(book_import.parse_book(text))
+    if not rows or any(int(row["index"]) != i for i,row in enumerate(rows)):
+        raise ValueError("规范正文章节为空或编号不连续")
+    chapters = {
+        str(row["index"]): {
+            "index": int(row["index"]), "title": str(row.get("title") or ""),
+            "sentences": list(row["sentences"]),
+            "chars": sum(len(t) for t in row["sentences"]),
+            "hash": _hash_sentences(row["sentences"]),
+        } for row in rows
+    }
+    if identity.book_md5(chapters) != digest:
+        raise ValueError("规范正文与当前内容MD5不一致，请检查分句规则")
+    book_id = derived_id
+    book_name = str(name or Path(str(filename or "")).stem or "未命名").strip() or "未命名"
+
+    def same_geometry(meta):
+        existing = meta.get("chapters") or {}
+        return (set(existing) == set(chapters)
+                and all((existing[k] or {}).get("sentences") == chapters[k]["sentences"] for k in chapters))
+
+    direct_dir = locate(book_id)
+    meta = _read_book(book_id)
+    if direct_dir is not None and (meta is None or not same_geometry(meta)):
+        raise ValueError("目标内容ID已登记不同的语料几何，保留旧数据并拒绝覆盖")
+    directory = direct_dir
+    # No search/adoption by a bare geometry MD5: an old rule version or
+    # historic id has its own manifest/job namespace. Existing identical
+    # sentence assets remain globally reusable without directory aliasing.
+    if directory is None:
+        directory = _root() / book_id
+        orphan = directory / "book.json"
+        if orphan.is_file():
+            try:
+                prior = json.loads(orphan.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError("内容目录存在无法验证的旧快照") from exc
+            if (not isinstance(prior,dict) or not same_geometry(prior)
+                    or str(prior.get("content_id") or prior.get("id") or "") != book_id):
+                raise ValueError("内容目录存在不同的旧快照，拒绝覆盖")
+            meta = prior
+        elif directory.exists() and any(directory.iterdir()):
+            raise ValueError("内容目录非空且缺少可验证快照，拒绝覆盖")
+    directory.mkdir(parents=True, exist_ok=True)
+    reused = meta is not None
+    meta = copy.deepcopy(meta) if meta else {
+        "created_at": now_iso(), "chunk_sentences": _chunk_sentences_default(),
+        "voice_id": "", "voice_name": "", "speed": 1.0,
+    }
+    if meta.get("canonical_ref") and meta["canonical_ref"] != ref:
+        raise ValueError("该规范正文已归属另一 work_id，请核对SQL书目")
+    # Preserve existing voice directories, hashes, chunk layout, and prior
+    # source metadata for diagnostics, but never use it as mutable authority.
+    prior_source = meta.get("source") or {}
+    if prior_source and prior_source.get("kind") != "canonical_sql":
+        meta.setdefault("legacy_source", prior_source)
+    meta.update(id=book_id, content_id=book_id, id_version=2, book_id_contract=contract,
+                name=book_name, work_id=ref, canonical_ref=ref,
+                canonical_revision=revision, canonical_content_sha256=proof,
+                chapters=chapters, total=len(chapters),
+                source={"kind":"canonical_sql","storage":"derived","work_id":ref},
+                file_md5=hashlib.md5(raw).hexdigest(),
+                text_md5=identity.text_md5(text), file_size=len(raw),
+                updated_at=now_iso())
+    if origin and origin not in meta.setdefault("origins", []):
+        meta["origins"].append(origin)
+    _apply_identity(meta)
+    if meta.get("md5") != digest:
+        raise ValueError("规范正文身份验证失败")
+    # Publish full book.json atomically before the index alias. No partial
+    # chapter registration and no permanent TXT copy. A crash before the
+    # index commit is recoverable from the identical, complete orphan.
+    _atomic_write_json(directory / "book.json", meta)
+    _register_index(book_id, directory, book_name)
+    result = status(book_id) or {}
+    result.update(book_id=book_id, tts_book_id=book_id, book_md5=digest,
+                  work_id=ref, canonical_ref=ref, canonical_revision=revision,
+                  imported=not reused, reused=reused, matched=reused, file="")
+    return result
+
+
+@_serialize_book_registration
+@_guard_pool_migration
 def import_text_book(
     filename: str,
     data: bytes,
@@ -4300,6 +5466,12 @@ def import_text_book(
 
     # 新上传内容与已收录电子书签名一致：直接按那本书处理，不再重复保存/登记。
     matched = _find_book_by_signature(content_md5, raw_md5, text_md5)
+    if matched is not None and (matched[1].get("md5") != content_md5 or matched[0] != book_id):
+        # Same TXT/geometry under a historical id is not the same content
+        # rule-version namespace. Keep its old timed corpus unchanged.
+        # Preserve the existing edition and register the newly parsed one separately.
+        work_id = work_id or _work_id(matched[1]) or None
+        matched = None
     if matched is not None:
         matched_id, matched_meta, matched_by = matched
         changed = origin not in matched_meta.setdefault("origins", [])
@@ -4417,15 +5589,17 @@ def variant_stats(book_id: str, variant: str, meta: dict | None = None, entry: d
             return cached[1]
     view = _with_chunk_sentences(meta, entry)
     rows: list[dict] = []
+    published_ranges={}
     for raw_index in sorted(meta.get("chapters") or {}, key=lambda x: int(x)):
         meta_chapter = meta["chapters"][raw_index]
         try:
             index = int(meta_chapter.get("index", raw_index))
         except (TypeError, ValueError):
             continue
-        rows.append(_chapter_status(book_id, variant, view, index, meta_chapter))
+        rows.append(_chapter_status(book_id, variant, view, index, meta_chapter,published_ranges))
     stats = {
         "chapters": rows,
+        "published_ranges": published_ranges,
         "total_chapters": len(rows),
         "done_chapters": sum(1 for row in rows if row["ready"]),
         "chunks_done": sum(row["chunks_done"] for row in rows),
@@ -5026,7 +6200,8 @@ def chapter_sentence_md5s(
     return list(_chapter_sentence_index(book_id, meta, selected, chapter).values())
 
 
-def status(book_id: str, variant: str | None = None) -> dict | None:
+def status(book_id: str, variant: str | None = None, *, include_checkpoints: bool=False,
+           profile_id: str | None=None) -> dict | None:
     book_id = validate_id(book_id)
     meta = _read_book(book_id)
     if meta is None:
@@ -5039,14 +6214,29 @@ def status(book_id: str, variant: str | None = None) -> dict | None:
         selected = resolve_variant(book_id, variant, data)
     except ValueError:
         # 版本不存在时按"还没有这个音色"处理，页面会退回默认版本
-        selected = resolve_variant(book_id, None, data)
+        selected = "" if include_checkpoints and variant else resolve_variant(book_id,None,data)
     entry = (data.get("voices") or {}).get(selected) or {}
     # selected 为空（刚登记、还没生成）也照常算 rows：页面靠它判断"哪些章已登记"。
     stats = variant_stats(book_id, selected, meta, entry)
     rows = stats["chapters"]
+    job=job_state(book_id, selected) if selected else None
+    coverage_info={}
+    if include_checkpoints:
+        profile=audio.resolve_profile(profile_id=profile_id) if profile_id else reader_profile()
+        scope=(_variant_dir(book_id,selected)/"partial") if selected else None
+        rows=chapter_coverage.augment(rows,meta,entry,job,scope,profile,stats["chunk_sentences"],
+                                      stats["published_ranges"],_hash_sentences)
+        coverage_info=dict(coverage_variant_id=selected or str(variant or ""),
+                           coverage_profile=str(profile.get("id") or ""))
     return {
         "book_id": book_id,
+        "tts_book_id": _md5_book_id(meta),
+        "book_md5": meta.get("md5", ""),
         "work_id": _work_id(meta),
+        "canonical_ref": meta.get("canonical_ref"),
+        "canonical_revision": meta.get("canonical_revision"),
+        "id_version": meta.get("id_version"),
+        "book_id_contract": meta.get("book_id_contract"),
         "name": meta.get("name", ""),
         "md5": meta.get("md5", ""),
         "file_md5": meta.get("file_md5", ""),
@@ -5068,7 +6258,8 @@ def status(book_id: str, variant: str | None = None) -> dict | None:
         "done_chapters": sum(1 for row in rows if row["ready"]),
         "bytes": stats["bytes"],
         "duration_ms": stats["duration_ms"],
-        "job": job_state(book_id, selected),
+        "job": job,
+        **coverage_info,
         "active_job": _active_job(book_id),
         "updated_at": meta.get("updated_at", ""),
     }
@@ -5106,6 +6297,8 @@ def chapter_detail(book_id: str, chapter: int, variant: str | None = None) -> di
                 "ready": item is not None,
                 "duration_ms": item["duration_ms"] if item else 0,
                 "bytes": item["bytes"] if item else 0,
+                **({"storage_kind": pool_corpus.KIND, "format": item.get("format", "opus")}
+                   if item and item.get("storage_kind") == pool_corpus.KIND else {}),
             }
         )
     return {
@@ -5126,7 +6319,7 @@ def chapter_detail(book_id: str, chapter: int, variant: str | None = None) -> di
     }
 
 
-def chapter_manifest(book_id: str, chapter: int, chunk: int, variant: str | None = None) -> dict:
+def chapter_manifest(book_id: str, chapter: int, chunk: int, variant: str | None = None, fmt: str | None = None) -> dict:
     book_id = validate_id(book_id)
     meta = _read_book(book_id)
     if meta is None:
@@ -5150,6 +6343,11 @@ def chapter_manifest(book_id: str, chapter: int, chunk: int, variant: str | None
         raise FileNotFoundError("块索引损坏") from exc
     if not isinstance(data, dict):
         raise FileNotFoundError("块索引损坏")
+    if pool_corpus.is_virtual(data):
+        use_fmt = audio.normalize_format(fmt or "wav")
+        bitrate = reader_bitrate_for(use_fmt)
+        path, use_fmt = pool_corpus.materialize(data, use_fmt, bitrate)
+        data = pool_corpus.public_manifest(data, path, use_fmt, bitrate)
     return _enrich_manifest(data, meta_chapter)
 
 
@@ -5188,6 +6386,17 @@ def transcoded_audio_file(
     源文件是 opus 时转一遍约 1/150 实时。
     """
     fmt = audio.normalize_format(fmt)
+    # Shared manifests materialize directly in the requested format. Do not
+    # create both a WAV cache and another permanent transcode copy.
+    selected = resolve_variant(book_id, variant)
+    if selected:
+        virtual = pool_corpus.read_manifest(chunk_manifest_path(book_id, selected, chapter, chunk))
+        if pool_corpus.is_virtual(virtual):
+            meta = _read_book(book_id) or {}
+            meta_chapter = (meta.get("chapters") or {}).get(str(chapter))
+            if not meta_chapter or chunk not in _valid_chunks(meta_chapter, _read_summary(book_id, selected, chapter)):
+                raise FileNotFoundError("该共享语料块尚未生成")
+            return pool_corpus.materialize(virtual, fmt, reader_bitrate_for(fmt))
     src, src_fmt = chunk_audio_file(book_id, chapter, chunk, variant)
     if fmt == src_fmt:
         return src, src_fmt
@@ -5247,6 +6456,7 @@ def _export_chapters(
     indices: list[int],
     fmt: str | None,
     include_text: bool,
+    pool_export_dir: Path | None = None,
 ) -> tuple[list[dict], list[tuple[Path | bytes, str, int]], dict]:
     """算出一章一章的导出清单，以及 (源文件, zip 内路径, 压缩方式) 列表。"""
     chapters: list[dict] = []
@@ -5274,12 +6484,21 @@ def _export_chapters(
             chapter_row["text"] = "\n".join(sentences)
         for chunk in sorted(valid):
             item = valid[chunk]
-            found = find_chunk_audio(book_id, variant, index, chunk)
-            if found is None:
-                continue
-            src, src_fmt = found
-            use_fmt = src_fmt
-            audio_path = src
+            manifest_path = chunk_manifest_path(book_id, variant, index, chunk)
+            virtual = pool_corpus.read_manifest(manifest_path)
+            if pool_corpus.is_virtual(virtual):
+                use_fmt = fmt or str(virtual.get("format") or "opus")
+                virtual_bitrate = reader_bitrate_for(use_fmt) if fmt else int(virtual.get("bitrate") or reader_bitrate_for(use_fmt))
+                audio_path, src_fmt = pool_corpus.materialize(
+                    virtual, use_fmt, virtual_bitrate, dest_dir=pool_export_dir)
+                src = audio_path
+            else:
+                found = find_chunk_audio(book_id, variant, index, chunk)
+                if found is None:
+                    continue
+                src, src_fmt = found
+                use_fmt = src_fmt
+                audio_path = src
             if fmt and fmt != src_fmt:
                 use_fmt = fmt
                 audio_path = _transcode_dir(book_id, variant) / (
@@ -5303,6 +6522,10 @@ def _export_chapters(
             except (OSError, ValueError):
                 raw_manifest = None
             if isinstance(raw_manifest, dict):
+                if pool_corpus.is_virtual(raw_manifest):
+                    raw_manifest = pool_corpus.public_manifest(raw_manifest, audio_path, use_fmt, virtual_bitrate)
+                    if use_fmt in ("opus","mp3","m4a"):
+                        raw_manifest["export_audio_materialization"] = "lossy_reencode"
                 files.append(
                     (
                         json.dumps(
@@ -5323,14 +6546,14 @@ def _export_chapters(
                     "first": item["first"],
                     "count": item["count"],
                     "duration_ms": item["duration_ms"],
-                    "bytes": item["bytes"],
+                    "bytes": audio_path.stat().st_size,
                     "format": use_fmt,
                     "file": arc_audio,
                     "manifest": arc_manifest,
                 }
             )
             chapter_row["duration_ms"] += item["duration_ms"]
-            chapter_row["bytes"] += item["bytes"]
+            chapter_row["bytes"] += audio_path.stat().st_size
         chapter_row["ready"] = bool(chapter_row["chunks"])
         totals["chapters"] += 1
         totals["chunks"] += len(chapter_row["chunks"])
@@ -5340,6 +6563,7 @@ def _export_chapters(
     return chapters, files, totals
 
 
+@_serialize_pool_audio_read
 def export_zip(
     book_id: str,
     variant: str | None = None,
@@ -5397,8 +6621,11 @@ def export_zip(
     _cleanup_old_exports(out_dir)
     path = out_dir / _safe_name(filename, "readaloud.zip")
 
+    import tempfile
+    # Referenced audio is disposable job-local output, not a second permanent corpus.
+    pool_export_dir = tempfile.TemporaryDirectory(prefix="pool-export-", dir=out_dir)
     chapters_rows, files, totals = _export_chapters(
-        book_id, selected, meta, indices, fmt_norm, include_text
+        book_id, selected, meta, indices, fmt_norm, include_text, Path(pool_export_dir.name)
     )
     if not any(row["chunks"] for row in chapters_rows):
         raise FileNotFoundError("这些章节还没有生成朗读数据")
@@ -5557,6 +6784,7 @@ def export_zip(
             readme,
             compress_type=zipfile.ZIP_DEFLATED,
         )
+    pool_export_dir.cleanup()
     return path, filename
 
 
@@ -5585,7 +6813,16 @@ def ebook_download(book_id: str) -> dict:
             raw = source_path.read_bytes()
         except OSError:
             raw = b""
-        if raw:
+        recorded_file = str(meta.get("file_md5") or "")
+        source_matches = bool(raw and recorded_file
+                              and hashlib.md5(raw).hexdigest()==recorded_file)
+        if raw and not recorded_file:
+            try:
+                parsed=book_import.chapters_for_register(book_import.parse_book(decode_text_bytes(raw)))
+                source_matches=(identity.book_md5({str(r["index"]):r for r in parsed})==meta.get("md5"))
+            except (ValueError, TypeError):
+                source_matches=False
+        if source_matches:
             return {
                 "book_id": canonical,
                 "name": name,
@@ -5646,6 +6883,8 @@ def ebook_download(book_id: str) -> dict:
     }
 
 
+@_serialize_book_registration
+@_guard_pool_migration
 def delete_variant(book_id: str, variant: str) -> None:
     """只删一个音色版本，不动其它版本、不动小说文件。"""
     book_id = validate_id(book_id)
@@ -5669,7 +6908,9 @@ def delete_variant(book_id: str, variant: str) -> None:
         job = _JOBS.get(book_id)
         if job and job.get("status") == "running" and job.get("variant_id") == variant:
             raise RuntimeError("该音色版本正在生成，等当前段合成完再删除")
+    removed_pool = pool_corpus.collect_manifests(_variant_dir(book_id, variant) / "chapters")
     shutil.rmtree(_variant_dir(book_id, variant), ignore_errors=True)
+    pool_corpus.release_removed(removed_pool)
     shutil.rmtree(_transcode_dir(book_id, variant), ignore_errors=True)
     data = _load_voices(book_id)
     data.get("voices", {}).pop(variant, None)
@@ -5691,6 +6932,8 @@ def delete_variant(book_id: str, variant: str) -> None:
         _STATS_CACHE.pop((book_id, variant), None)
 
 
+@_serialize_book_registration
+@_guard_pool_migration
 def delete_chapter(book_id: str, chapter: int, variant: str | None = None) -> None:
     book_id = validate_id(book_id)
     meta = _read_book(book_id)
@@ -5705,14 +6948,15 @@ def delete_chapter(book_id: str, chapter: int, variant: str | None = None) -> No
     entry = (data.get("voices") or {}).get(selected) or {}
     chunk_sentences = _entry_chunk_sentences(entry, meta)
     sentences = meta["chapters"][str(chapter)].get("sentences") or []
+    removed_pool = pool_corpus.collect_manifests(_chapters_dir(book_id, selected), f"{chapter:06d}-*.json")
     for chunk in range(_chunk_count(len(sentences), chunk_sentences)):
         base = _chunk_base(book_id, selected, chapter, chunk)
         for path in base.parent.glob(f"{base.name}.*"):
             path.unlink(missing_ok=True)
-    for transcode_dir in _all_transcode_dirs(book_id):
-        for path in transcode_dir.glob(f"{chapter:06d}-*"):
-            path.unlink(missing_ok=True)
+    for path in _transcode_dir(book_id,selected).glob(f"{chapter:06d}-*"):
+        path.unlink(missing_ok=True)
     chapter_summary_path(book_id, selected, chapter).unlink(missing_ok=True)
+    pool_corpus.release_removed(removed_pool)
     with _SUMMARY_LOCK:
         _SUMMARY_CACHE.pop((book_id, selected, chapter), None)
     with _SENTENCE_INDEX_LOCK:
@@ -5720,6 +6964,8 @@ def delete_chapter(book_id: str, chapter: int, variant: str | None = None) -> No
     _touch_variant(book_id, selected)
 
 
+@_serialize_book_registration
+@_guard_pool_migration
 def delete_collected_book(book_id: str, digest: str) -> list[str]:
     """按列表的整书指纹删除所有别名，只处理合成库管理的文件。"""
     book_id = validate_id(book_id)
@@ -5762,6 +7008,8 @@ def delete_collected_book(book_id: str, digest: str) -> list[str]:
     return ids
 
 
+@_serialize_book_registration
+@_guard_pool_migration
 def delete_book(book_id: str, *, strict: bool = False) -> None:
     book_id = validate_id(book_id)
     directory = locate(book_id)
@@ -5805,7 +7053,11 @@ def delete_book(book_id: str, *, strict: bool = False) -> None:
             except OSError:
                 continue
     if not shared:
+        removed_pool = pool_corpus.collect_manifests(resolved / "chapters")
+        for folder in (resolved / "voices").glob("*/chapters"):
+            removed_pool.extend(pool_corpus.collect_manifests(folder))
         shutil.rmtree(resolved, ignore_errors=not strict)
+        pool_corpus.release_removed(removed_pool)
     shutil.rmtree(paths.cache_dir() / "reader_transcode" / book_id, ignore_errors=True)
     with _INDEX_LOCK:
         idx = _load_index()
@@ -5831,9 +7083,22 @@ def delete_book(book_id: str, *, strict: bool = False) -> None:
 # --------------------------------------------------------------------------- #
 # 后台「语料管理」：电子书 → AI 音色版本 → 章节（只读汇总 + 多选删除）
 # --------------------------------------------------------------------------- #
+from . import corpus_inventory
+
+def _corpus_state(book_id,variant,meta,entry,stats):
+    import sys
+    return corpus_inventory.state(sys.modules[__name__],book_id,variant,meta,entry,stats)[0]
+
 def _corpus_voice_summary(book_id: str, variant: str, entry: dict, meta: dict) -> dict:
     stats = variant_stats(book_id, variant, meta, entry)
+    inventory=_corpus_state(book_id,variant,meta,entry,stats)
     return {
+        "total_chars":sum(r["chars"] for r in stats["chapters"]),
+        "covered_chars":sum(min(r["chars"],r["done_chars"]+inventory.get(r["index"],{}).get("checkpoint_chars",0)) for r in stats["chapters"]),
+        "checkpoint_parts":sum(r["checkpoint_parts"] for r in inventory.values()),
+        "checkpoint_soft":sum(r["checkpoint_soft"] for r in inventory.values()),
+        "checkpoint_bytes":sum(r["checkpoint_bytes"] for r in inventory.values()),
+        "checkpoint_ms":sum(r["checkpoint_ms"] for r in inventory.values()),
         "variant_id": variant,
         "voice_id": entry.get("voice_id", ""),
         "voice_name": entry.get("voice_name", ""),
@@ -5878,6 +7143,8 @@ def corpus_overview() -> list[dict]:
                 "storage_dir": book.get("storage_dir", ""),
                 "voices": voices,
                 "voice_count": len(voices),
+                **{k:sum(v[k] for v in voices) for k in ("checkpoint_parts","checkpoint_soft","checkpoint_ms","checkpoint_bytes")},
+                "deletion_busy":generation_busy(),
                 "chunks_done": sum(int(voice["chunks_done"]) for voice in voices),
                 "bytes": sum(int(voice["bytes"]) for voice in voices),
                 "duration_ms": sum(int(voice["duration_ms"]) for voice in voices),
@@ -5918,11 +7185,15 @@ def corpus_detail(book_id: str) -> dict:
     for variant, entry in entries.items():
         summary = _corpus_voice_summary(book_id, variant, entry, meta)
         stats = variant_stats(book_id, variant, meta, entry)
+        inventory=_corpus_state(book_id,variant,meta,entry,stats)
         cells: dict[str, dict] = {}
         for row in stats["chapters"]:
-            if int(row.get("chunks_done") or 0) <= 0:
+            cp=inventory.get(row["index"],{})
+            if int(row.get("chunks_done") or 0) <= 0 and not cp:
                 continue
             cells[str(row["index"])] = {
+                **cp,
+                "done_chars": row["done_chars"],
                 "chunks_done": row["chunks_done"],
                 "chunks_total": row["chunks_total"],
                 "ready": row["ready"],
@@ -5948,6 +7219,7 @@ def corpus_detail(book_id: str) -> dict:
         "active_job": job,
         "generating": bool(job and job.get("status") == "running"),
         "partial_files": partial_files,
+        "deletion_busy":generation_busy(),
         "partial_bytes": partial_bytes,
     }
 
@@ -5978,6 +7250,8 @@ def _partial_stats(directory: Path | None) -> tuple[int, int]:
     return files, total
 
 
+@_serialize_book_registration
+@_guard_pool_migration
 def delete_partials(book_id: str) -> dict:
     """删除本书所有音色版本下未最终落盘的中间生成数据（`.part` 文件）。"""
     book_id = validate_id(book_id)
@@ -5997,6 +7271,7 @@ def delete_partials(book_id: str) -> dict:
         roots.extend(
             child / "partial" for child in voices_root.iterdir() if child.is_dir()
         )
+    preserved=[row for root in roots for row in pool_corpus.checkpoint_scope(root)]
     deleted_files = 0
     deleted_dirs = 0
     freed_bytes = 0
@@ -6021,12 +7296,25 @@ def delete_partials(book_id: str) -> dict:
         "deleted_files": deleted_files,
         "deleted_dirs": deleted_dirs,
         "freed_bytes": freed_bytes,
+        "pending_chunks_preserved":len(preserved),
+        "pending_refs_preserved":sum(int(row.get("refs") or 0) for row in preserved),
     }
 
 
+@_serialize_book_registration
+@_guard_pool_migration
 def delete_corpus(
     book_id: str, voices: list[str], chapters: list[int] | None = None
 ) -> dict:
+    if not try_acquire_generation_slot():raise RuntimeError("合成或维护任务正在运行，请在结束后删除语料")
+    try:
+        with _POOL_AUDIO_READ_LOCK:
+            if _POOL_AUDIO_LEASES:raise RuntimeError("有正在下载或试听的块文件，请结束播放后再删除")
+            return _delete_corpus_idle(book_id,voices,chapters)
+    finally:
+        release_generation_slot()
+
+def _delete_corpus_idle(book_id,voices,chapters):
     """后台「语料管理」：删除所选音色版本在所选章节下的朗读语料。
 
     - ``chapters`` 为 None：删除所选音色版本的整套语料（等同删音色版本）；
@@ -6065,6 +7353,11 @@ def delete_corpus(
         if not selected:
             raise ValueError("请先勾选要删除的章节")
     whole_voice = chapters is None or selected >= book_chapters
+    directory=locate(book_id)
+    if directory is None:raise FileNotFoundError("书籍不存在")
+    if any(other!=book_id and locate(other) is not None and locate(other).resolve()==directory.resolve()
+           for other in _load_index()["books"]):
+        raise RuntimeError("该语料目录有其他书目别名引用，未执行删除")
     variant_set = set(wanted)
     with _JOBS_LOCK:
         job = _JOBS.get(book_id)
@@ -6082,13 +7375,18 @@ def delete_corpus(
     deleted_chunks = 0
     freed_bytes = 0
     for variant in wanted:
+        inventory=_corpus_state(book_id,variant,meta,entries[variant],stats_by_variant[variant])
         for row in stats_by_variant[variant]["chapters"]:
             index = int(row["index"])
             if whole_voice or index in selected:
-                if int(row.get("chunks_done") or 0) > 0:
+                if int(row.get("chunks_done") or 0) > 0 or index in inventory:
                     deleted_chapters += 1
                     deleted_chunks += int(row.get("chunks_done") or 0)
                     freed_bytes += int(row.get("bytes") or 0)
+    # Release exact scopes only; SQL pins from other books/voices/chapters still protect assets.
+    released=0
+    for variant in wanted:
+        released+=corpus_inventory.release_scope(_variant_dir(book_id,variant)/"partial",None if whole_voice else selected)
     if whole_voice:
         for variant in wanted:
             delete_variant(book_id, variant)
@@ -6102,6 +7400,7 @@ def delete_corpus(
         "book_id": book_id,
         "scope": "voices" if whole_voice else "chapters",
         "deleted_variants": wanted if whole_voice else [],
+        "deleted_checkpoint_parts":released,
         "deleted_chapters": deleted_chapters,
         "deleted_chunks": deleted_chunks,
         "freed_bytes": freed_bytes,
@@ -6412,7 +7711,13 @@ def list_books() -> list[dict]:
         items.append(
             {
                 "book_id": canonical,
+                "tts_book_id": _md5_book_id(meta),
+                "book_md5": meta.get("md5", ""),
                 "work_id": _work_id(meta),
+                "canonical_ref": meta.get("canonical_ref"),
+                "canonical_revision": meta.get("canonical_revision"),
+                "id_version": meta.get("id_version"),
+                "book_id_contract": meta.get("book_id_contract"),
                 "name": meta.get("name") or canonical_entry.get("name", ""),
                 "origins": list(meta.get("origins") or []),
                 "md5": meta.get("md5", ""),
@@ -6427,18 +7732,22 @@ def list_books() -> list[dict]:
                 "updated_at": canonical_entry.get("updated_at", ""),
             }
         )
-    # 外部消费端按自己的 book_id 重复登记同一本书时（内容 md5 相同），列表只保留
-    # 有语料/最近更新的那一本，避免页面把同一本书显示成多本。
+    # Legacy arbitrary aliases can be grouped by geometry, but distinct
+    # versioned content ids must survive the worker list, even if the same
+    # geometry has a larger historical voice corpus. The SQL gateway chooses
+    # current; never let historical counts hide a current v2 registration.
     deduped: list[dict] = []
-    by_md5: dict[str, int] = {}
+    by_md5: dict[tuple[str,str], int] = {}
     for item in items:
         md5 = str(item.get("md5") or "").strip()
         if not md5:
             deduped.append(item)
             continue
-        pos = by_md5.get(md5)
+        content_id=str(item.get("book_id") or "")
+        key=(md5,content_id if re.fullmatch(r"bk_[a-f0-9]{32}",content_id) else "")
+        pos = by_md5.get(key)
         if pos is None:
-            by_md5[md5] = len(deduped)
+            by_md5[key] = len(deduped)
             deduped.append(item)
         else:
             previous = deduped[pos]

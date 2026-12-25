@@ -16,7 +16,7 @@ class PerformanceTests(unittest.TestCase):
 
     def metrics(self):
         path = Path(__file__).resolve().parents[1] / "synthesis/src/novel_tts/engines/performance.py"
-        spec = importlib.util.spec_from_file_location("metrics", path)
+        spec = importlib.util.spec_from_file_location("novel_tts.engines._metrics_isolated", path)
         metrics = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(metrics)
         return metrics
@@ -48,12 +48,113 @@ class PerformanceTests(unittest.TestCase):
         self.assertAlmostEqual(sum(data["stages"].values()), 1)
         self.assertEqual(data["stages"]["decode"], 0.1)
         self.assertEqual(data["stages"]["other"], 0.1)
-        with patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0"), patch.object(m.subprocess, "run") as run:
+        m.record(4, 1, 2, dict(frames=4, batch=2, useful=8, replayed=True,
+                              sample=1, sub=2, assembly=1, talk=2,
+                              eos_checks=2, refill_checks=2, eos_sync_ms=2.5,
+                              eos_interval_checks={2: 2}, refill_eos_interval=2,
+                              refill_wait_frames=2, refill_wait_max_frames=1, refilled=2))
+        data = m.snapshot()
+        self.assertEqual(data["eos_checks"], 2)
+        self.assertEqual(data["refill_checks"], 2)
+        self.assertEqual(data["eos_interval_checks"], {"2": 2})
+        self.assertEqual(data["refill_wait_frames"], 2)
+        self.assertEqual(data["eos_sync_ms"], 2.5)
+        class InlineThread:
+            def __init__(self, target, args=(), daemon=True): self.target, self.args = target, args
+            def start(self): self.target(*self.args)
+        with patch.object(m, "Thread", InlineThread), patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0"), patch.object(m.subprocess, "run") as run:
             run.return_value.stdout = "GPU, 80, 512, 1024, [N/A], 66"
             self.assertEqual(m.gpu_sample()["util"], 80)
             self.assertIsNone(m.gpu_sample()["watts"])
             run.side_effect = FileNotFoundError
             self.assertIsNone(m._gpu_sample(-1))
+
+    def test_sampled_absolute_decode_and_pipeline_aggregation(self):
+        m = self.metrics()
+        m.reset_pipeline()
+        m.record_pipeline("producer_blocked", 15, items=2, queue_depth=3, queue_capacity=4)
+        m.record_pipeline("writer_busy", 25, bytes=100, queue_depth=4, queue_capacity=4)
+        for _ in range(140):
+            m.record_pipeline("scan", 1, items=1)
+        common = dict(frames=10,batch=2,useful=15,sample=10,sub=20,assembly=0,talk=30)
+        m.record(2, 2, 10, dict(common,event_samples=2,kv_tier_frames={256:10},
+            kv_tier_talker_ms={256:6},kv_tier_talker_samples={256:2},kv_context_tokens=300,
+            kv_capacity_tokens=1000,decode_sec=1,codec_audio_sec=5,codec_real_audio_sec=4,
+            codec_cuda_ms=500,codec_cuda_event_expected=2,codec_cuda_event_samples=2,
+            initial_prefill_gpu_ms=3,codec_d2h_bytes=100,codec_d2h_copies=2))
+        m.record(2, 3, 10, dict(common,decode_sec=2,codec_valid_frames=25))
+        m.record(1, 1, 0)  # RTF sample excluded
+        data = m.snapshot()
+        self.assertAlmostEqual(data["rtf_p50"],.25)
+        self.assertAlmostEqual(data["rtf_p95"],.295)
+        self.assertEqual(data["rtf_samples"],2)
+        self.assertEqual(data["absolute_stage_ms"]["talk"],15)
+        self.assertEqual(data["absolute_stage_coverage"]["ratio"],.1)
+        self.assertEqual(data["kv_tier_talker_ms_per_frame"]["256"],
+                         dict(ms_per_frame=3,samples=2,coverage=.2))
+        self.assertEqual(data["kv_capacity_efficiency"]["ratio"],.3)
+        self.assertAlmostEqual(data["decode_rtf"],3/7)
+        self.assertEqual(data["decode_rtf_source"],"mixed_exact_and_estimated_12.5hz")
+        self.assertIsNone(data["decoder_gpu_rtf"])
+        self.assertEqual(data["codec_d2h_bytes"],100)
+        pipe = data["pipeline"]
+        self.assertEqual(pipe["window_events"],128)
+        self.assertEqual(pipe["queue_peak"],4)
+        self.assertEqual(pipe["stages"]["scan"]["calls"],140)
+        self.assertEqual(pipe["window_stages"]["scan"]["calls"],128)
+        self.assertEqual(pipe["writer_busy_ms"],25)
+        self.assertEqual(pipe["producer_blocked_ms"],15)
+        m.finish_pipeline()
+        frozen = m.snapshot()["pipeline"]
+        self.assertFalse(frozen["active"])
+        m.record_pipeline("scan",1000)
+        self.assertEqual(m.snapshot()["pipeline"], frozen)
+        m.reset_pipeline()
+        self.assertTrue(m.snapshot()["pipeline"]["active"])
+        self.assertEqual(m.snapshot()["pipeline"]["stages"],{})
+
+    def test_active_pipeline_phases(self):
+        m = self.metrics()
+        with patch.object(m.time, "perf_counter", side_effect=[10,11,12,13,13,14,14,15,15]):
+            m.reset_pipeline()
+            m.set_pipeline_phase("producer","history_lookup",queue_depth=1)
+            m.set_pipeline_phase("writer","save_chunk",queue_depth=2)
+            m.set_pipeline_phase("producer","history_lookup",queue_depth=3)
+            active = m.snapshot()["pipeline"]
+            self.assertTrue(active["active"])
+            self.assertEqual(active["phases"]["producer"]["phase"],"history_lookup")
+            self.assertGreater(active["phases"]["producer"]["elapsed_ms"], active["phases"]["writer"]["elapsed_ms"])
+            self.assertEqual(active["current_queue_depth"],3)
+            m.finish_pipeline()
+            frozen = m.snapshot()["pipeline"]
+            m.set_pipeline_phase("producer","drain",queue_depth=0)
+            self.assertEqual(m.snapshot()["pipeline"],frozen)
+            self.assertFalse(frozen["active"])
+
+    def test_refill_mixed_queue_counters_and_missing_coverage(self):
+        m = self.metrics()
+        base = dict(frames=2,batch=4,useful=7,sample=1,sub=1,assembly=1,talk=1)
+        m.record(4,1,2,base)
+        data = m.snapshot()
+        for field in ("refill_logical_count","refill_tail_slot_frames",
+                      "refill_prompt_min_tokens","refill_prompt_max_tokens"):
+            self.assertIsNone(data[field])
+        m.count(refill_requested=22,refill_admitted=18,refill_fallbacks=1,
+                generation_cap_hits=2,official_generation_cap_hits=1)
+        m.record(10,1,2,dict(base,refill_logical_count=10,refill_tail_slot_frames=5,
+                             refill_prompt_min_tokens=12,refill_prompt_max_tokens=150))
+        m.record(8,1,2,dict(base,refill_logical_count=8,refill_tail_slot_frames=0,
+                            refill_prompt_min_tokens=22,refill_prompt_max_tokens=240))
+        data = m.snapshot()
+        self.assertEqual(data["refill_logical_count"],18)
+        self.assertEqual(data["refill_tail_slot_frames"],5)
+        self.assertEqual(data["refill_prompt_min_tokens"],12)
+        self.assertEqual(data["refill_prompt_max_tokens"],240)
+        self.assertEqual(data["counts"]["refill_requested"],22)
+        self.assertEqual(data["counts"]["refill_admitted"],18)
+        self.assertEqual(data["counts"]["refill_fallbacks"],1)
+        self.assertEqual(data["counts"]["generation_cap_hits"],2)
+        self.assertEqual(data["counts"]["official_generation_cap_hits"],1)
 
     def test_window(self):
         metrics = self.metrics()
@@ -91,6 +192,83 @@ class PerformanceTests(unittest.TestCase):
             seen.scatter_(1, history[:, n:n+1], True)
             self.assertTrue(torch.equal(penalty(logits, seen, 1.05),
                                         penalty(logits, history[:, :n+1], 1.05)))
+
+    def test_graph_tiers_host_selection_and_refill(self):
+        from novel_tts.engines.graph_tiers import LanePositions, planned_prefixes, select_capacity
+        tiers = (256,512,768,1024)
+        self.assertEqual([select_capacity(p,tiers,1024) for p in (0,255,256,511,512,767,768,1023)],
+                         [256,256,512,512,768,768,1024,1024])
+        self.assertEqual(select_capacity(300,(256,768),1024),768)
+        self.assertEqual(select_capacity(900,(256,768),1024),1024)
+        with self.assertRaises(ValueError):
+            select_capacity(1024,tiers,1024)
+        self.assertEqual(planned_prefixes(1024,64,900),(256,512,768))
+        self.assertEqual(planned_prefixes(2048,64,100),(256,))
+        self.assertEqual(planned_prefixes(2048,300,800),(512,768,1024))
+        lanes=LanePositions(2,64,1024)
+        # Lane 1 is already refilled; lane 0 reaches local position 480.
+        lanes.checkpoint([False,True],[1],400)
+        self.assertEqual(lanes.max_position(416),480)
+        self.assertEqual(select_capacity(lanes.max_position(416),tiers,1024),512)
+        # Lane 0 finishes and is refilled. Both physical write positions <256
+        # even though the global frame counter is already above 256.
+        lanes.checkpoint([True,False],[0],416)
+        self.assertEqual(lanes.max_position(416),80)
+        self.assertEqual(select_capacity(lanes.max_position(416),tiers,1024),256)
+        lanes.checkpoint([True,True],[],440)
+        self.assertEqual(lanes.max_position(440),0)
+
+    def test_actual_graph_tier_metrics(self):
+        m=self.metrics()
+        m.record(2,1,2,dict(frames=8,batch=2,useful=12,replayed=True,
+                           prefix_frames=6,kv_tier_frames={256:4,512:2,1024:2},
+                           kv_tier_switches=3,kv_tier_downgrades=1,
+                           sample=1,sub=1,assembly=1,talk=1))
+        data=m.snapshot()
+        self.assertEqual(data["kv_tier_frames"],{"256":4,"512":2,"1024":2})
+        self.assertEqual(data["prefix_share"],0.75)
+        self.assertEqual(data["kv_tier_downgrades"],1)
+
+    @unittest.skipUnless(importlib.util.find_spec("qwen_tts"), "optional Qwen environment")
+    def test_lane_replay_drops_to_shorter_graph(self):
+        import torch
+        from unittest.mock import Mock
+        from novel_tts.engines.qwen3tts_graph import _TalkerGraph, _TalkerCache, StaticCache
+        graph=_TalkerGraph.__new__(_TalkerGraph)
+        graph.max_len=1024
+        graph.lane_graphs={size:Mock() for size in (256,512,768,1024)}
+        graph.emb=torch.zeros(2,1,8)
+        graph.out_hidden=graph.out_logits=graph.emb.clone()
+        graph.positions=torch.zeros(2,dtype=torch.long)
+        graph.pos=torch.zeros(3,2,1,dtype=torch.long)
+        graph.rope_deltas=torch.zeros(2,1,dtype=torch.long)
+        graph.mask=torch.zeros(2,1,1,1024,dtype=torch.bool)
+        active=torch.tensor([True,True])
+        graph.lane_step(graph.emb,480,torch.tensor([0,400]),True,active=active,max_position=480)
+        self.assertEqual(graph.last_replay_capacity,512)
+        graph.lane_graphs[512].replay.assert_called_once()
+        # Refill clears only the replaced row; old tail remains in physical KV
+        # but no longer in that row's mask.
+        graph.mask[0].zero_()
+        graph.mask[:,0,0,:64]=True
+        graph.lane_step(graph.emb,480,torch.tensor([416,400]),True,active=active,max_position=80)
+        self.assertEqual(graph.positions.tolist(),[64,80])
+        self.assertEqual(graph.last_replay_capacity,256)
+        graph.lane_graphs[256].replay.assert_called_once()
+        # Expired lanes cannot write beyond the chosen tier even if global t grows.
+        graph.lane_step(graph.emb,1200,torch.tensor([0,1140]),True,
+                        active=torch.tensor([False,True]),max_position=60)
+        self.assertEqual(graph.positions.tolist(),[0,60])
+        self.assertEqual(graph.last_replay_capacity,256)
+        cache=_TalkerCache.__new__(_TalkerCache)
+        kv=torch.zeros(2,1,1024,4)
+        with patch.object(StaticCache,"update",return_value=(kv,kv)):
+            for size in (256,512,768,1024):
+                cache.prefix=size
+                key,value=cache.update()
+                self.assertEqual(key.shape[-2],size)
+                self.assertEqual(key.data_ptr(),kv.data_ptr())
+                self.assertEqual(value.data_ptr(),kv.data_ptr())
 
     @unittest.skipUnless(importlib.util.find_spec("qwen_tts"), "optional Qwen environment")
     def test_short_cache_boundary(self):
@@ -239,6 +417,61 @@ class PerformanceTests(unittest.TestCase):
             self.assertIsNone(batch_tuning.validate(report, "Test GPU", 16384))
 
     @unittest.skipUnless(importlib.util.find_spec("qwen_tts"), "optional Qwen environment")
+    def test_refill_multiple_packs_and_first_local_frame(self):
+        import torch
+        from types import SimpleNamespace as N
+        from novel_tts.engines.qwen3tts_graph import _Refill
+        layer = N(keys=torch.zeros(2,1,10,1), values=torch.zeros(2,1,10,1))
+        ready_calls = []
+        def ready(e,m,scratch):
+            ready_calls.append((e.clone(),scratch))
+            scratch = scratch or N(layers=[N(keys=torch.zeros(2,1,2,1),values=torch.zeros(2,1,2,1))])
+            scratch.layers[0].keys[:,0,:,0].copy_(e[:,:,0])
+            scratch.layers[0].values.copy_(scratch.layers[0].keys)
+            return scratch,e[:,-1:],torch.zeros(2,1,dtype=torch.long)
+        tg=N(batch=2,cache=N(layers=[layer]),mask=torch.ones(2,1,1,10,dtype=torch.bool),
+             rope_deltas=torch.zeros(2,1,dtype=torch.long),prefill_ready=ready,
+             talker=N(codec_head=lambda h:h+1))
+        embeds=torch.arange(1,9,dtype=torch.float32).reshape(4,2,1)
+        trailing=torch.arange(10,14,dtype=torch.float32).reshape(4,1,1)
+        refill=_Refill(tg,embeds,torch.ones(4,2,dtype=torch.bool),8,trailing=trailing,scratch_ready=True)
+        self.assertEqual(len(ready_calls),1)
+        current=torch.zeros(2,1,1); logits=current.clone();hidden=current.clone()
+        finished=torch.tensor([True,False]);refill.note_eos(finished,2)
+        refill.advance(tg,4,finished,logits,hidden,None,current)
+        self.assertEqual(current[0].item(),10)
+        self.assertEqual(refill.trailing_for_frame(4,current,torch.tensor([[[99.]]]))[0].item(),10)
+        self.assertEqual(refill.trailing_for_frame(5,current,torch.tensor([[[99.]]]))[0].item(),99)
+        self.assertEqual(refill.ends[0],2)
+        finished[:]=True;refill.note_eos(finished,6)
+        refill.advance(tg,8,finished,logits,hidden,None,current)
+        self.assertEqual(len(ready_calls),2)
+        self.assertIsNotNone(ready_calls[1][1])
+        self.assertEqual(refill.next,3)
+        finished[:]=True;refill.note_eos(finished,10)
+        refill.advance(tg,12,finished,logits,hidden,None,current)
+        self.assertEqual(refill.next,4)
+        finished[:]=True;refill.note_eos(finished,14)
+        self.assertTrue(refill.advance(tg,16,finished,logits,hidden,None,current))
+        refill.finalize(16)
+        self.assertEqual(refill.wait_frames, 8)
+        self.assertEqual(refill.wait_max_frames, 2)
+        self.assertEqual(refill.eos_finalize_checks, 0)
+        self.assertGreaterEqual(refill.eos_sync_ms, 0.0)
+        self.assertEqual(len(refill.starts),6)
+        self.assertEqual(refill.ends[0],2)
+        packed=refill.collect([torch.tensor([i,100+i]) for i in range(16)],-1)
+        self.assertEqual(packed[0,:2].tolist(),[0,1])
+        self.assertTrue(packed[0,2:].eq(-1).all())
+
+    @unittest.skipUnless(importlib.util.find_spec("qwen_tts"), "optional Qwen environment")
+    def test_refill_eos_interval(self):
+        from novel_tts.engines.qwen3tts_graph import _refill_eos_interval
+        for raw, expected in (("2", 2), ("4", 4), ("8", 8), ("1", 4), ("bad", 4)):
+            with patch.dict(os.environ, NOVEL_TTS_REFILL_EOS_INTERVAL=raw):
+                self.assertEqual(_refill_eos_interval(), expected)
+
+    @unittest.skipUnless(importlib.util.find_spec("qwen_tts"), "optional Qwen environment")
     def test_refill_state_and_order(self):
         import torch
         from types import SimpleNamespace as N
@@ -266,9 +499,26 @@ class PerformanceTests(unittest.TestCase):
         self.assertTrue(history[0].all())
         self.assertEqual(logits.flatten().tolist(), [0, 3])
         self.assertFalse(finished.any())
+        self.assertEqual(queue.lane_positions.starts, [0,4])
+        self.assertEqual(queue.lane_positions.max_position(4),6)
         finished[0] = True
         self.assertFalse(queue.advance(tg, 8, finished, logits, hidden, history))
         self.assertEqual(queue.starts, [(0, 0), (1, 0), (1, 4), (0, 8)])
+        self.assertEqual(queue.lane_positions.starts, [8,4])
+        self.assertEqual(queue.lane_positions.max_position(8),6)
         packed = queue.collect([torch.tensor([i, i+100]) for i in range(12)], -1)
         self.assertEqual(packed[:, 0].tolist(), [0, 100, 104, 8])
         self.assertEqual(packed[-1, -1].item(), -1)
+
+
+class CheckpointPhaseTest(unittest.TestCase):
+    def test_checkpoint_wait_phase_restored(self):
+        from novel_tts.engines import performance as p
+        p.reset_pipeline()
+        try:
+            p.set_pipeline_phase("producer","engine_qc")
+            with p.pipeline_phase("producer","checkpoint_wait"):
+                self.assertEqual(p.snapshot()["pipeline"]["phases"]["producer"]["phase"],"checkpoint_wait")
+            self.assertEqual(p.snapshot()["pipeline"]["phases"]["producer"]["phase"],"engine_qc")
+        finally:
+            p.finish_pipeline()

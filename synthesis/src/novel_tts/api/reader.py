@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import threading
 from uuid import UUID
 from starlette.concurrency import run_in_threadpool
@@ -22,6 +23,9 @@ from starlette.background import BackgroundTask
 from ..platform import audio
 from ..services import (
     library,
+    pool_corpus,
+    pool_migration,
+    quality_issues,
     markup_config,
     pauses as pause_service,
     storage,
@@ -31,6 +35,67 @@ from ..services import (
 router = APIRouter(tags=["reader"], prefix="/api/v1/reader")
 
 _NO_STORE = {"cache-control": "no-store"}
+
+
+@router.get("/pool/stats")
+def pool_stats() -> dict:
+    """Shared segment assets only; legacy audio is not included or modified."""
+    return pool_corpus.stats()
+
+
+@router.get("/pool/stats/summary")
+def pool_stats_summary() -> dict:
+    """Nonblocking, time-stamped counts for the live dashboard; never runs the full audit."""
+    return pool_corpus.dashboard_stats()
+
+
+class PoolMigrationRequest(BaseModel):
+    book_md5: str = Field(pattern=r"^[a-f0-9]{32}$")
+    remove_originals: bool = False
+
+
+@router.get("/pool-migration")
+def pool_migration_list() -> dict:
+    return pool_migration.list_migration_status()
+
+
+@router.get("/books/{book_id}/pool-migration")
+def pool_migration_status(book_id: str, book_md5: str = Query(pattern=r"^[a-f0-9]{32}$")) -> dict:
+    try:
+        return pool_migration.migration_status(book_id,book_md5)
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except (ValueError,RuntimeError) as exc:
+        raise _bad_request(exc) from exc
+
+
+def _require_local_migration(request: Request):
+    if request.client is None or request.client.host not in {"127.0.0.1","::1"}:
+        raise HTTPException(403, "旧语料迁移仅允许本机操作")
+
+
+@router.post("/books/{book_id}/pool-migration")
+def pool_migration_start(book_id: str, req: PoolMigrationRequest, request: Request) -> dict:
+    _require_local_migration(request)
+    try:
+        return pool_migration.start_migration(book_id,req.book_md5,req.remove_originals)
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
+@router.post("/books/{book_id}/pool-migration/stop")
+def pool_migration_stop(book_id: str, req: PoolMigrationRequest, request: Request) -> dict:
+    _require_local_migration(request)
+    try:
+        return pool_migration.stop_migration(book_id,req.book_md5)
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
 
 
 class ChapterIn(BaseModel):
@@ -257,6 +322,122 @@ def get_batch_job() -> dict:
     return {"batch": library.batch_state()}
 
 
+@router.get("/batch/failures")
+def get_batch_failures(
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    status: str = "unresolved",
+    book_id: str = "",
+    task_id: str = "",
+) -> dict:
+    """持久质检失败列表；独立分页，不随任务轮询重复传输。"""
+    try:
+        return library.list_failures(offset=offset, limit=limit, status=status,
+                                     book_id=book_id, task_id=task_id)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.get("/batch/quality-issues")
+def get_quality_issues(offset:int=Query(0,ge=0),limit:int=Query(50,ge=1,le=200),
+                       status:str="unresolved",book_id:str="",task_id:str="",kind:str="all") -> dict:
+    """Read-only unified list of actual failed or pending quality records."""
+    try:
+        return quality_issues.list_issues(library,offset=offset,limit=limit,status=status,
+                                          book_id=book_id,task_id=task_id,kind=kind)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.get("/batch/quality-issues/{issue_id}/audio")
+def preview_quality_issue(issue_id:str) -> Response:
+    """Only existing verified pending-candidate PCM or associated failure WAV."""
+    try:
+        blob,mime=quality_issues.preview_issue(library,issue_id)
+    except (FileNotFoundError,ValueError,OSError) as exc:
+        raise HTTPException(status_code=404,detail=str(exc)) from exc
+    return Response(blob,media_type=mime,headers={**_NO_STORE,"X-Content-Type-Options":"nosniff"})
+
+
+class QualityApproveRequest(BaseModel):
+    token: str = Field(min_length=64,max_length=64)
+
+
+@router.post("/batch/quality-issues/{issue_id}/approve")
+def approve_quality_issue(issue_id:str,req:QualityApproveRequest) -> dict:
+    from ..services import quality_review
+    try:
+        return quality_review.approve(library,issue_id,req.token)
+    except (ValueError,RuntimeError,FileNotFoundError,OSError,KeyError,TypeError,IndexError) as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=409,detail="语料事务未完成，请刷新核对候选后重试") from exc
+
+
+@router.get("/batch/quality-issues/{issue_id}/reference")
+def sample_quality_reference(issue_id:str,exclude:str="") -> dict:
+    from ..services import quality_review
+    try:
+        return quality_review.reference(library,issue_id,exclude)
+    except (FileNotFoundError,ValueError,OSError,KeyError,TypeError,IndexError) as exc:
+        raise HTTPException(status_code=404,detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503,detail="语料库暂忙，请重新抽取") from exc
+
+
+@router.get("/batch/quality-references/{token}/audio")
+def preview_quality_reference(token:str) -> Response:
+    from ..services import quality_review
+    try:
+        blob,mime=quality_review.preview_reference(library,token)
+    except (ValueError,FileNotFoundError,OSError,KeyError,TypeError,IndexError) as exc:
+        raise HTTPException(status_code=404,detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503,detail="语料库暂忙，请重新抽取") from exc
+    return Response(blob,media_type=mime,headers={**_NO_STORE,"X-Content-Type-Options":"nosniff"})
+
+
+class FailureSelectionRequest(BaseModel):
+    ids: list[str] = Field(min_length=1,max_length=200)
+
+
+class FailureDeleteRequest(FailureSelectionRequest):
+    token: str
+
+
+@router.post("/batch/failures/retry")
+def retry_batch_failures(req: FailureSelectionRequest) -> dict:
+    try:
+        return library.retry_failures(req.ids)
+    except (ValueError,RuntimeError,FileNotFoundError) as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from exc
+
+
+@router.post("/batch/failures/delete/preview")
+def preview_batch_failure_delete(req: FailureSelectionRequest) -> dict:
+    try:
+        return library.preview_failure_delete(req.ids)
+    except (ValueError,RuntimeError,FileNotFoundError) as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from exc
+
+
+@router.post("/batch/failures/delete")
+def delete_batch_failures(req: FailureDeleteRequest) -> dict:
+    try:
+        return library.apply_failure_delete(req.ids,req.token)
+    except (ValueError,RuntimeError,FileNotFoundError) as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from exc
+
+
+@router.post("/batch/failures/delete/sync")
+def retry_batch_failure_sync(req: FailureSelectionRequest) -> dict:
+    """Repeat only a previously confirmed, durable local revision sync."""
+    try:
+        return library.retry_failure_sync(req.ids)
+    except (ValueError,RuntimeError,FileNotFoundError) as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from exc
+
+
 @router.post("/batch/job/stop")
 def stop_batch_job() -> dict:
     """停止批量任务：不再开始下一本，当前书完成当前块后停下。"""
@@ -268,6 +449,7 @@ def corpus_overview() -> dict:
     """后台「语料管理」：已生成朗读数据的电子书、音色汇总与总大小。"""
     items = library.corpus_overview()
     return {
+        **{k:sum(r[k] for r in items) for k in ("checkpoint_parts","checkpoint_soft","checkpoint_ms","checkpoint_bytes")},
         "books": items,
         "book_count": len(items),
         "voice_count": sum(len(item["voices"]) for item in items),
@@ -360,17 +542,35 @@ async def import_book(
     request: Request,
     filename: str = Query(description="上传的 TXT 文件名"),
     name: str | None = Query(default=None, description="可选书名；不传用文件名词干"),
+    canonical_ref: str | None = Query(default=None),
+    expected_md5: str | None = Query(default=None),
+    canonical_revision: str | None = Query(default=None),
+    expected_book_id: str | None = Query(default=None),
+    content_sha256: str | None = Query(default=None),
 ) -> dict:
     """服务端批量合成页：直接上传 TXT，解析章节并登记成可合成的书。"""
     raw = await request.body()
     if len(raw) > 60 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="TXT 文件超过 60 MB，请拆分后上传")
     try:
-        if filename.lower().endswith(".zip"):
-            return library.import_edition_zip(raw)
         origin = {"clean": "本机清洗书库", "reader": "本机阅读库"}.get(
             request.query_params.get("origin"), "上传 TXT")
-        return library.import_text_book(filename, raw, name=name, origin=origin)
+        proofs = (canonical_ref, expected_md5, canonical_revision, expected_book_id, content_sha256)
+        if any(v is not None for v in proofs):
+            if not all(proofs):
+                raise ValueError("规范正文登记需同时提供work_id、内容MD5、修订SHA256、版本化内容ID及正文SHA256")
+            if request.client is None or request.client.host not in {"127.0.0.1","::1"}:
+                raise HTTPException(403, "规范正文登记仅允许本机网关")
+            if filename.lower().endswith(".zip"):
+                raise ValueError("规范正文登记必须为UTF-8正文")
+            return await run_in_threadpool(library.import_canonical_text, filename, raw, name=name,
+                                           canonical_ref=canonical_ref, expected_md5=expected_md5,
+                                           canonical_revision=canonical_revision,
+                                           expected_book_id=expected_book_id,content_sha256=content_sha256,
+                                           origin=origin)
+        if filename.lower().endswith(".zip"):
+            return library.import_edition_zip(raw)
+        return await run_in_threadpool(library.import_text_book, filename, raw, name=name, origin=origin)
     except ValueError as exc:
         raise _bad_request(exc) from exc
     except OSError as exc:
@@ -389,9 +589,12 @@ def link_version(book_id: str, parent: str) -> dict:
 def book_status(
     book_id: str,
     voice: str | None = Query(default=None, description="音色版本 ID / voice_id / 音色名，默认版本可省略"),
+    include_checkpoints: bool = Query(default=False, description="批量页：额外统计已持久化句级断点"),
+    profile: str | None = Query(default=None, description="批量页选中的生成类型"),
 ) -> dict:
     try:
-        data = library.status(book_id, voice)
+        data=(library.status(book_id,voice,include_checkpoints=True,profile_id=profile)
+              if include_checkpoints else library.status(book_id,voice))
     except ValueError as exc:
         raise _bad_request(exc) from exc
     if data is None:
@@ -412,11 +615,11 @@ def book_estimate(
     overwrite: bool = Query(default=False, description="按全部重新生成计算（否则只算尚未生成部分）"),
     engine: str | None = Query(default=None, description="引擎名；默认使用音色自带引擎"),
     probe: bool = Query(
-        default=True,
-        description="音色没有历史耗时样本时，后台执行一次简单合成评估，完成后预估自动修正",
+        default=False,
+        description="Compatibility parameter; GET estimates never start model inference. Use voice evaluation for explicit calibration.",
     ),
 ) -> dict:
-    """本章与整书剩余生成量、耗时、语料体积（按音色校准，真实合成后自动修正）。"""
+    """Read-only estimate: history and text prediction, never a GPU calibration probe."""
     try:
         return library.estimate_book(
             book_id,
@@ -428,7 +631,7 @@ def book_estimate(
             chapter=chapter,
             overwrite=overwrite,
             engine=engine,
-            probe=probe,
+            probe=False,
         )
     except ValueError as exc:
         raise _bad_request(exc) from exc
@@ -476,6 +679,18 @@ def book_corpus(book_id: str) -> dict:
     except FileNotFoundError as exc:
         raise _not_found(exc) from exc
 
+
+@router.get("/books/{book_id}/corpus/chapters/{chapter}/playlist")
+def corpus_playlist(book_id:str,chapter:int,voice:str,offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=200),after:int=-1,after_part:int=-1):
+    try:return library.corpus_inventory.playlist(library,book_id,voice,chapter,offset,limit,after,after_part)
+    except (FileNotFoundError,ValueError) as exc:raise _not_found(exc) from exc
+
+@router.get("/books/{book_id}/corpus/chapters/{chapter}/parts/{sentence}/{part}/audio")
+def corpus_part_audio(book_id:str,chapter:int,sentence:int,part:int,voice:str,generation:str,asset:str,wav:bool=False):
+    try:
+        blob,mime=library.corpus_inventory.preview(library,book_id,voice,chapter,sentence,part,generation,asset,wav)
+    except (FileNotFoundError,ValueError,OSError) as exc:raise _not_found(exc) from exc
+    return Response(blob,media_type=mime,headers={**_NO_STORE,"X-Content-Type-Options":"nosniff"})
 
 @router.post("/books/{book_id}/corpus/delete")
 def delete_book_corpus(book_id: str, req: CorpusDeleteRequest) -> dict:
@@ -948,6 +1163,18 @@ def chapter_detail(
         raise _not_found(exc) from exc
 
 
+class _LeasedAudioResponse(FileResponse):
+    def __init__(self,*args,release,**kwargs):
+        super().__init__(*args,**kwargs)
+        self._release=release
+
+    async def __call__(self,scope,receive,send):
+        try:
+            await super().__call__(scope,receive,send)
+        finally:
+            self._release()
+
+
 @router.get("/books/{book_id}/chapters/{chapter}/chunks/{chunk}/audio")
 def chunk_audio(
     book_id: str,
@@ -961,18 +1188,13 @@ def chunk_audio(
     ),
 ) -> FileResponse:
     try:
-        if response_format:
-            path, fmt = library.transcoded_audio_file(
-                book_id, chapter, chunk, response_format, voice
-            )
-        else:
-            path, fmt = library.chunk_audio_file(book_id, chapter, chunk, voice)
+        path, fmt, release = library.leased_chunk_audio_file(book_id, chapter, chunk, voice, response_format)
     except ValueError as exc:
         raise _bad_request(exc) from exc
     except FileNotFoundError as exc:
         raise _not_found(exc) from exc
-    return FileResponse(
-        path,
+    return _LeasedAudioResponse(
+        path, release=release,
         media_type=audio.media_type_for(fmt),
         headers={
             **_NO_STORE,
@@ -989,9 +1211,10 @@ def chunk_manifest(
     chapter: int,
     chunk: int,
     voice: str | None = Query(default=None, description="音色版本，默认版本可省略"),
+    response_format: str | None = Query(default=None, alias="format", description="可选物化格式，与音频下载一致"),
 ) -> dict:
     try:
-        return library.chapter_manifest(book_id, chapter, chunk, voice)
+        return library.chapter_manifest(book_id, chapter, chunk, voice, response_format)
     except ValueError as exc:
         raise _bad_request(exc) from exc
     except FileNotFoundError as exc:

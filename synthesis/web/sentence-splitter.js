@@ -2,12 +2,10 @@
  * 电子书朗读分句器（纯函数，无框架依赖，可在浏览器 / Node 中运行）。
  *
  * 规则：
- *   R1 引号 / 括号内部不触发切分
- *   R2 引号 / 括号必须成对、可嵌套、不可交叉；不成对时整段返回且 unbalanced=true
- *   R3 只在引号 / 括号外的句末标点处切分（逗号、顿号、冒号留在句内）
+ *   R1–R3 仅保护已配对区间，句末标点连同闭引号切分。
  *   R4 数字内部的 . , :、文件名中的点、英文缩写（Mr. / Dr. 等）不切
  *   R5 连续句末标点（... / ?! / ？！ 等）作为一个整体切分点
- *   R6 超过 maxSegmentChars 且找不到边界时，只在自然停顿处软切，标记 softSplit=true
+ *   R6 超长时优先自然停顿，最后按码点硬切。
  *   R7 返回 { text, index, softSplit, unbalanced, quoteDepth }
  *
  * 浏览器用法：<script src="sentence-splitter.js"></script> 后使用
@@ -43,8 +41,6 @@
   Object.keys(OPEN_TO_CLOSE).forEach(function (key) {
     CLOSERS[OPEN_TO_CLOSE[key]] = key;
   });
-  // 对称引号：开合同形，靠栈顶判断
-  var SYMMETRIC = { '"': true, "'": true };
   // R3：句末标点。中文句号/问叹号/分号、英文 . ! ? ;、省略号；
   // 逗号、顿号、冒号是句内停顿，不触发切分。
   var BOUNDARY = '。！？!?…‥；;.';
@@ -70,7 +66,7 @@
   }
 
   function isWhitespace(ch) {
-    return !!ch && /\s/.test(ch);
+    return !!ch && /[\p{White_Space}\u001c-\u001f]/u.test(ch);
   }
 
   /** 缓存键用句子规范化；必须与 Python services/tts_cache.py 完全一致。 */
@@ -80,7 +76,7 @@
     out = out.replace(/[“”„‟«»「」『』＂‘’‚‛＇]/g, function (ch) {
       return QUOTE_MAP[ch] || ch;
     });
-    return out.replace(/\s+/g, ' ').trim();
+    return out.replace(/[\p{White_Space}\u001c-\u001f]+/gu, ' ').trim();
   }
 
   function md5Hex(text) {
@@ -163,8 +159,7 @@
     if (ch === "’") {
       // don’t / students’ 这类词内撇号，即使外层是单引号也不能当收尾符
       if (isAlnum(prev) && isAlnum(next)) return true;
-      // 中文单引号的收尾符：只有栈顶正好是 ‘ 时才关闭
-      if (stack.length && stack[stack.length - 1].ch === '‘') return false;
+      if (stack.length && stack[stack.length - 1].expected === '’') return false;
       return isAlnum(prev) || isAlnum(next);
     }
     if (ch !== "'") return false;
@@ -177,75 +172,33 @@
     return false;
   }
 
-  /**
-   * 扫描配对 / 嵌套关系，并记录每个字符前后的引号括号深度。
-   * 返回 { balanced, depthBefore, depthAfter, maxDepth, reason }。
-   */
   function scanStructure(chars) {
     var stack = [];
-    var depthBefore = new Array(chars.length);
-    var depthAfter = new Array(chars.length);
-    var maxDepth = 0;
+    var depth = new Array(chars.length + 1).fill(0);
+    var balanced = true, maxDepth = 0;
+    var aliases = { '"': '”', "'": '’', '＂': '”', '＇': '’' };
     for (var i = 0; i < chars.length; i++) {
-      depthBefore[i] = stack.length;
       var ch = chars[i];
-      if (SYMMETRIC[ch]) {
-        if (isApostrophe(chars, i, stack)) {
-          depthAfter[i] = stack.length;
-          continue;
-        }
-        if (stack.length && stack[stack.length - 1].ch === ch) {
-          stack.pop();
+      if ((ch === "'" || ch === '’') && isApostrophe(chars, i, stack)) continue;
+      if (OPEN_TO_CLOSE[ch]) {
+        stack.push({ ch: ch, expected: OPEN_TO_CLOSE[ch], start: i });
+      } else if (aliases[ch] || CLOSERS[ch]) {
+        var expected = aliases[ch] || ch;
+        if (stack.length && stack[stack.length - 1].expected === expected) {
+          depth[stack.pop().start + 1]++;
+          depth[i + 1]--;
+        } else if (aliases[ch]) {
+          stack.push({ ch: ch, expected: expected, start: i });
         } else {
-          stack.push({ ch: ch, expected: ch });
+          balanced = false;
         }
-      } else if (OPEN_TO_CLOSE[ch]) {
-        stack.push({ ch: ch, expected: OPEN_TO_CLOSE[ch] });
-      } else if (CLOSERS[ch] && ch !== '’') {
-        if (!stack.length || stack[stack.length - 1].expected !== ch) {
-          return {
-            balanced: false,
-            reason: 'unexpected closer',
-            depthBefore: depthBefore,
-            depthAfter: depthAfter,
-            maxDepth: Math.max(maxDepth, stack.length)
-          };
-        }
-        stack.pop();
-      } else if (ch === '’') {
-        if (isApostrophe(chars, i, stack)) {
-          depthAfter[i] = stack.length;
-          continue;
-        }
-        if (!stack.length || stack[stack.length - 1].expected !== ch) {
-          return {
-            balanced: false,
-            reason: 'unexpected closer',
-            depthBefore: depthBefore,
-            depthAfter: depthAfter,
-            maxDepth: Math.max(maxDepth, stack.length)
-          };
-        }
-        stack.pop();
       }
-      depthAfter[i] = stack.length;
-      if (stack.length > maxDepth) maxDepth = stack.length;
     }
-    if (stack.length) {
-      return {
-        balanced: false,
-        reason: 'unclosed opener',
-        depthBefore: depthBefore,
-        depthAfter: depthAfter,
-        maxDepth: maxDepth
-      };
+    for (var j = 1; j < depth.length; j++) {
+      depth[j] += depth[j - 1];
+      maxDepth = Math.max(maxDepth, depth[j]);
     }
-    return {
-      balanced: true,
-      depthBefore: depthBefore,
-      depthAfter: depthAfter,
-      maxDepth: maxDepth
-    };
+    return { balanced: balanced && !stack.length, depthBefore: depth, depthAfter: depth.slice(1), maxDepth: maxDepth };
   }
 
   function wordBefore(chars, dotIndex) {
@@ -293,62 +246,53 @@
     return false;
   }
 
-  function hasSpeakable(text) {
-    // 至少有一个字母或数字（含中文）；纯标点 / 空引号不合成
-    return /[\p{L}\p{N}]/u.test(text);
-  }
+  var SECONDARY = '，,、：:';
 
   var PART_START_OPENERS = "“”‘’\"'「」『』《》〈〉【〔（([{";
   function isPartStart(ch) {
     return !!ch && (/[\p{L}\p{N}]/u.test(ch) || PART_START_OPENERS.indexOf(ch) >= 0);
   }
-  function nextPartStartOk(chars, k) {
-    var j = k;
-    while (j < chars.length && isWhitespace(chars[j])) j++;
-    return j >= chars.length || isPartStart(chars[j]);
-  }
-
-  /**
-   * R6：只在引号 / 括号外部、且位于空白或“的/了/着”之后做软切。
-   * 找不到自然停顿就保持原样，绝不在词中间硬切。
-   */
   function softSplitText(chars, maxChars) {
     if (chars.length <= maxChars) return [{ chars: chars, soft: false }];
-    var parts = [];
-    var start = 0;
+    var depth = scanStructure(chars).depthBefore;
+    var pauses = new Map(), strength = 0, first = 0;
+    for (var j = 0; j < chars.length; j++) {
+      var ch = chars[j];
+      if ((isBoundary(ch) || SECONDARY.includes(ch)) && !isProtectedPunctuation(chars, j)) {
+        if (!strength) first = j;
+        strength = Math.max(strength, isBoundary(ch) ? 5 : 3);
+      } else if (strength && (CLOSERS[ch] || depth[j + 1] < depth[j])) {
+        continue;
+      } else {
+        if (strength) pauses.set(j, [first, strength]);
+        strength = 0;
+      }
+    }
+    if (strength) pauses.set(chars.length, [first, strength]);
+    var parts = [], start = 0;
     while (chars.length - start > maxChars) {
-      var slice = chars.slice(start);
-      var info = scanStructure(slice);
-      var limit = Math.min(maxChars, slice.length - 1);
-      var cut = -1;
-      // 从后往前找，尽量让前段接近上限；必须先确认切点在引号 / 括号外
-      for (var k = limit; k > 0; k--) {
-        if (!info.balanced) {
-          // 理论上不会走到这里；无法确认时宁可不切
-          break;
+      var cut = start + maxChars, best = 0;
+      for (var k = cut; k > start; k--) {
+        var prev = chars[k - 1], rank;
+        var pause = pauses.get(k);
+        if (pause && pause[0] >= start) {
+          rank = pause[1];
+        } else if ((isWhitespace(prev) || PARTICLES.includes(prev)) && isPartStart(chars[k])) {
+          rank = 1;
+        } else {
+          continue;
         }
-        if (info.depthBefore[k] !== 0) continue;
-        var nextChar = slice[k];
-        var prevChar = slice[k - 1];
-        if (isWhitespace(nextChar)) {
-          if (nextPartStartOk(slice, k)) {
-            cut = k;
-            break;
-          }
-        }
-        if (PARTICLES.indexOf(prevChar) >= 0 && isPartStart(nextChar)) {
+        if (!depth[k]) rank++;
+        if (rank > best) {
+          best = rank;
           cut = k;
-          break;
         }
       }
-      if (cut <= 0) break;
-      var piece = slice.slice(0, cut).join('').trim();
-      if (piece) parts.push({ chars: Array.from(piece), soft: true });
-      start += cut;
+      parts.push({ chars: chars.slice(start, cut), soft: true });
+      start = cut;
     }
-    var rest = chars.slice(start).join('').trim();
-    if (rest) parts.push({ chars: Array.from(rest), soft: parts.length > 0 });
-    return parts.length ? parts : [{ chars: chars, soft: false }];
+    parts.push({ chars: chars.slice(start), soft: true });
+    return parts;
   }
 
   function buildSegment(text, softSplit, unbalanced, quoteDepth, index) {
@@ -367,72 +311,38 @@
     if (!isFinite(maxChars) || maxChars < 1) maxChars = DEFAULT_MAX;
     maxChars = Math.floor(maxChars);
     var text = rawText == null ? '' : String(rawText);
-    if (!text.trim()) return [];
     var chars = Array.from(text);
     var structure = scanStructure(chars);
-
-    // R2：不成对 / 交叉嵌套时不做任何猜测，整段交给调用方处理
-    if (!structure.balanced) {
-      var trimmed = text.trim();
-      if (!trimmed) return [];
-      return [buildSegment(trimmed, false, true, structure.maxDepth, 0)];
-    }
-
-    var rawSegments = [];
-    var buf = [];
-    var cursor = 0;
-    var n = chars.length;
-    while (cursor < n) {
-      var ch = chars[cursor];
-      // 引号 / 括号外换行也视为段落边界
-      if ((ch === '\n' || ch === '\r') && structure.depthBefore[cursor] === 0) {
-        if (buf.length) {
-          rawSegments.push({ text: buf.join('').trim(), soft: false });
-          buf = [];
+    var depth = structure.depthBefore;
+    var result = [], start = 0, i = 0, n = chars.length;
+    while (i < n) {
+      var ch = chars[i++];
+      if (isBoundary(ch) && !isProtectedPunctuation(chars, i - 1)) {
+        while (i < n) {
+          var c = chars[i];
+          if (isBoundary(c) && !isProtectedPunctuation(chars, i)) i++;
+          else if (CLOSERS[c] || depth[i + 1] < depth[i]) i++;
+          else break;
         }
-        cursor++;
+      } else if (ch !== '\r' && ch !== '\n' && i < n) {
         continue;
       }
-      buf.push(ch);
-      if (structure.depthBefore[cursor] === 0 && isBoundary(ch) && !isProtectedPunctuation(chars, cursor)) {
-        // R5：连续句末标点（... / ?! / ？！ 等）整体消耗
-        var j = cursor + 1;
-        while (
-          j < n &&
-          structure.depthBefore[j] === 0 &&
-          isBoundary(chars[j]) &&
-          !isProtectedPunctuation(chars, j)
-        ) {
-          buf.push(chars[j]);
-          j++;
-        }
-        rawSegments.push({ text: buf.join('').trim(), soft: false });
-        buf = [];
-        cursor = j;
-        continue;
-      }
-      cursor++;
-    }
-    if (buf.length) rawSegments.push({ text: buf.join('').trim(), soft: false });
-
-    var result = [];
-    rawSegments.forEach(function (seg) {
-      if (!seg.text || !hasSpeakable(seg.text)) return;
-      var parts = softSplitText(Array.from(seg.text), maxChars);
-      parts.forEach(function (part) {
-        var partText = part.chars.join('').trim();
-        if (!partText || !hasSpeakable(partText)) return;
+      if (depth[i]) continue;
+      while (i < n && isWhitespace(chars[i])) i++;
+      softSplitText(chars.slice(start, i), maxChars).forEach(function (part) {
         var info = scanStructure(part.chars);
-        result.push(
-          buildSegment(partText, part.soft, false, info.maxDepth, result.length)
-        );
+        result.push(buildSegment(part.chars.join(''), part.soft, !structure.balanced,
+                                 info.maxDepth, result.length));
       });
-    });
-
-    // 重新编号，保证外部看到的 index 连续且只与返回列表有关
-    result.forEach(function (seg, idx) {
-      seg.index = idx;
-    });
+      start = i;
+    }
+    if (start < n) {
+      softSplitText(chars.slice(start), maxChars).forEach(function (part) {
+        var info = scanStructure(part.chars);
+        result.push(buildSegment(part.chars.join(''), part.soft, !structure.balanced,
+                                 info.maxDepth, result.length));
+      });
+    }
     return result;
   }
 
@@ -442,14 +352,27 @@
     });
   }
 
+  function trimSentence(text) {
+    return String(text == null ? "" : text).replace(/^[\p{White_Space}\u001c-\u001f\ufeff]+|[\p{White_Space}\u001c-\u001f\ufeff]+$/gu, "");
+  }
+
+  function chapterSentenceLines(text) {
+    return String(text == null ? "" : text).split(/\r\n|\r|\n/)
+      .map(trimSentence).filter(Boolean)
+      .map(function (line) { return splitTextToStrings(line).map(trimSentence).filter(Boolean); })
+      .filter(function (row) { return row.length; });
+  }
+
   return {
     splitTextToSegments: splitTextToSegments,
+    chapterSentenceLines: chapterSentenceLines,
     splitTextToStrings: splitTextToStrings,
     // 兼容旧调用名
     splitSentences: splitTextToStrings,
     normalizeCacheText: normalizeCacheText,
     sentenceCacheMd5: sentenceCacheMd5,
     md5Hex: md5Hex,
+    SPLITTER_VERSION: 5,
     DEFAULT_MAX_SEGMENT_CHARS: DEFAULT_MAX
   };
 });

@@ -64,6 +64,19 @@ class MockTtsRoundTrip(ApiTestBase):
         else:
             self.fail("Mock worker failed to start")
 
+    def assert_same_canonical_text(self,actual,expected):
+        # Unified SQL renders canonical indentation/newlines. Preserve the
+        # exact normalized paragraph characters, punctuation, headings and MD5.
+        from reader_app import bookid
+        def normalized(text):
+            parsed=bookid.parse_book(text)
+            return (parsed["volumes"],[(c["title"],c["vol"],
+                    [line.strip() for line in c["text"].splitlines() if line.strip()],
+                    bookid.chapter_sentences(c)) for c in parsed["chapters"]])
+        self.assertEqual(normalized(actual),normalized(expected))
+        self.assertEqual(bookid.parse_book_identity(actual)["summary"]["book_md5"],
+                         bookid.parse_book_identity(expected)["summary"]["book_md5"])
+
     def test_ebook_only(self):
         self.start_mock()
         sid = self.register(self.main)
@@ -81,38 +94,41 @@ class MockTtsRoundTrip(ApiTestBase):
         book = books[0]
         self.assertEqual(book["name"], "四季")
         self.assertEqual(book["work_id"], shelf.get_book_raw(key)["work_id"])
-        self.assertEqual(self.session.get(remote + "/books/" + book["book_id"] + "/ebook",
+        self.assert_same_canonical_text(self.session.get(remote + "/books/" + book["book_id"] + "/ebook",
                                           timeout=10).content.decode(), text)
         self.assertFalse(self.api(remote + "/corpus")["books"])
         response = self.session.post(remote + "/ebook-sync/" + "0"*32,
                                      params={"name":"错误"}, data=text.encode(), timeout=10)
         self.assertEqual(response.status_code, 400)
         self.assertEqual(len(self.api(remote + "/books")["books"]), 1)
-        self.assertIn("远端 127.0.0.1 同步", book["origins"])
+        self.assertIn("reader",book["sources"])
         self.assertIn("本机阅读库", self.api(self.base_url + "/api/local-books/origins")[book["md5"]])
         upload = self.session.post(remote + "/import?filename=test.txt", data=text.encode(), timeout=10)
         self.assertTrue(upload.json()["reused"])
         updated = self.api(remote + "/books")["books"]
         self.assertEqual(len(updated), 1)
-        self.assertCountEqual(updated[0]["origins"], [*book["origins"], "上传 TXT"])
+        self.assertIn("reader",updated[0]["sources"])
+        self.assertIn(updated[0]["work_id"],[row["work_id"] for row in self.service.canonical_list()])
         url = remote + "/collection/" + book["book_id"]
         self.assertEqual(self.session.delete(url, params={"md5":"0"*32}, timeout=10).status_code, 409)
-        self.assertTrue(self.session.delete(url, params={"md5":book["md5"]}, timeout=10).ok)
-        self.assertFalse(self.api(remote + "/books")["books"])
-        self.assertEqual(shelf.resolve_user_path(shelf.get_book_raw(key)["book_path"]).read_text("utf8"), text)
+        response=self.session.delete(url,params={"md5":book["md5"]},timeout=10)
+        self.assertIn(response.status_code,(200,404),response.text)
+        # This deletes derived TTS collection data, never the authority book.
+        self.assertEqual(len(self.api(remote+"/books")["books"]),1)
+        self.assertEqual(self.service.canonical_snapshot(key)["book_md5"],book["md5"])
+        self.assert_same_canonical_text(shelf.book_bytes(shelf.get_book_raw(key)).decode("utf8"),text)
         clean_id = self.service.import_txt_book("clean.txt", base64.b64encode(text.encode()).decode())["book"]["id"]
         original = self.service.download_info(clean_id, "original")[0]
         imported = self.session.post(remote + "/import?filename=clean.txt&origin=clean",
                                      data=original.encode(), timeout=10).json()
-        copy = Path(imported["file"])
-        self.assertTrue(copy.is_relative_to(Path(self.tempdir.name)))
-        self.assertTrue(copy.is_file())
+        self.assertTrue(imported.get("book_id"),imported)
         entry = self.api(remote + "/books")["books"][0]
-        self.assertEqual(entry["origins"], ["本机清洗书库"])
-        self.assertTrue(self.session.delete(remote + "/collection/" + entry["book_id"],
-                                            params={"md5": entry["md5"]}, timeout=10).ok)
-        self.assertFalse(copy.exists())
-        self.assertEqual(self.service.download_info(clean_id, "original")[0], original)
+        self.assertIn(entry["work_id"],[row["work_id"] for row in self.service.canonical_list()])
+        response=self.session.delete(remote+"/collection/"+entry["book_id"],
+                                      params={"md5":entry["md5"]},timeout=10)
+        self.assertIn(response.status_code,(200,404),response.text)
+        self.assert_same_canonical_text(self.service.download_info(clean_id,"original")[0],original)
+        self.assertEqual(list(shelf.books_dir.glob("*.txt")),[])
 
     def test_round_trip(self):
         self.start_mock()
@@ -151,8 +167,8 @@ class MockTtsRoundTrip(ApiTestBase):
             target = dst + "/books/" + result["book"]["id"]
             self.assertTrue(result["job"]["download_only"])
             self.wait_for_sync(target, result["job"])
-            self.assertEqual(self.session.get(target + "/text", timeout=10).content.decode(), text)
-            self.assertEqual(result["book"]["work_id"], rows[0]["work_id"])
+            self.assert_same_canonical_text(self.session.get(target + "/text", timeout=10).content.decode(),text)
+            self.assertEqual(result["book"]["book_id"],rows[0]["book_id"])
             self.assertTrue(self.api(download, {})["reused"])
 
             def audio(position, offline=True, status=200):
@@ -190,13 +206,17 @@ class MockTtsRoundTrip(ApiTestBase):
         synthesize(text, ["第一章 春天"], existing=key)
         folder = shelf.resolve_audio(shelf.get_book_raw(key))
         updated = next(folder.glob("voices/edition-*/c0000-000.json"))
-        data = json.loads(updated.read_text())
+        data = json.loads(updated.read_text(encoding="utf8"))
         self.assertEqual(len(data["reusable_parts"]), 3)
         self.assertEqual(data["reused_parts"], 2)
         self.assertTrue((folder / "c0000-000.wav").exists())
 
         revised = "第一卷 测试\n第二章 夏天\n　　蝉鸣。下雨了。\n第三章 秋天\n　　秋风起了。"
         versions = synthesize(revised, ["第三章 秋天"])
-        self.assertEqual(len({v["md5"] for v in versions}), 3)
-        self.assertEqual({v["work_id"] for v in versions}, {rows[0]["work_id"]})
+        self.assertEqual(len({v["work_id"] for v in versions}),len(versions))
+        self.assertEqual({v["work_id"] for v in versions},
+                         {v["work_id"] for v in self.service.canonical_list()})
+        # Old TTS identities remain historical derived assets, not duplicate
+        # current books. Distinct explicitly imported bodies are not merged by title.
+        self.assertGreaterEqual(len(versions),2)
         self.assertFalse(self.api(self.control, {"action":"block"})["running"])

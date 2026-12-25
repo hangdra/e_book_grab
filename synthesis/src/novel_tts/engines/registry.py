@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import os
+import threading
+
+_BOOTSTRAP_LOCK = threading.RLock()
+_BOOTSTRAPPED = False
 
 from .base import TTSEngine
 from .mock import MockEngine
@@ -15,21 +19,26 @@ def register(engine: TTSEngine) -> None:
 
 
 def _bootstrap() -> None:
-    if not _ENGINES:
-        register(MockEngine())
-    try:
-        from .qwen3tts import Qwen3TTSEngine  # noqa: PLC0415
+    global _BOOTSTRAPPED
+    with _BOOTSTRAP_LOCK:
+        if _BOOTSTRAPPED:
+            return
+        if not _ENGINES:
+            register(MockEngine())
+        try:
+            from .qwen3tts import Qwen3TTSEngine  # noqa: PLC0415
 
-        register(Qwen3TTSEngine())
-    except Exception:
-        pass
-    try:
-        from .mlx_engine import MLXEngine, available as mlx_available  # noqa: PLC0415
+            _ENGINES.setdefault("qwen3tts", Qwen3TTSEngine())
+        except Exception:
+            pass
+        try:
+            from .mlx_engine import MLXEngine, available as mlx_available  # noqa: PLC0415
 
-        if mlx_available():
-            register(MLXEngine())
-    except Exception:
-        pass
+            if mlx_available():
+                _ENGINES.setdefault("mlx", MLXEngine())
+        except Exception:
+            pass
+        _BOOTSTRAPPED = True
 
 
 def get_engine(name: str | None = None) -> TTSEngine:

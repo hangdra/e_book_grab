@@ -19,7 +19,8 @@ class TransferTests(ApiTestBase):
         other = s.publish("b","秋日","第一章 秋\n　　开始了。","原版")["id"]
         b = s.get_book_raw(key)
         uid = b["work_id"]
-        self.assertEqual(uid,work_id(b["content"]["book_md5"]))
+        # Stable authority ID no longer changes when the content MD5 changes.
+        self.assertEqual(uid,key)
         s.edit(key,dict(chapter=0,position=0,revision=s.edition(key)["revision"],old="春风来了。",text="春雨来了。"))
         audio = s.resolve_audio(b)
         audio.mkdir(exist_ok=True)
@@ -72,12 +73,14 @@ class TransferTests(ApiTestBase):
         candidate = similar(shelf,shelf.get_book_raw(new))
         self.assertEqual(candidate["id"],key)
         self.assertAlmostEqual(candidate["score"],.99)
-        self.assertEqual(shelf.link_version(new,key)["work_id"],shelf.get_book_raw(key)["work_id"])
+        from reader_app.server import ApiError
+        # Similarity is only a prompt, not permission to merge distinct SQL bodies.
+        with self.assertRaises(ApiError):shelf.link_version(new,key)
 
     def test_version_titles_and_sentence_offset(self):
         shelf = self.admin_server.library
-        ids = [shelf.publish("one", "季节", "第一章 "+title+"\n春天", "原版")["id"]
-               for title in ("春天", "春日")]
+        ids = [shelf.publish("one", "季节"+title, "第一章 "+title+"\n"+body, "原版")["id"]
+               for title,body in (("春天","春天"),("春日","春日来了。"))]
         dest = Shelf(Path(self.tempdir.name)/"dest")
         for kind in ("meta", "txt"):
             path = dest.dir/(kind+".zip")
@@ -89,8 +92,10 @@ class TransferTests(ApiTestBase):
         key = ids[0]
         shelf.edit(key,dict(chapter=0, position=0, revision=shelf.edition(key)["revision"],
                             old="春天", text="夏天"))
-        self.assertEqual(self.get("/api/library/export?kind=txt&ids="+key).content.decode(),
-                         "第一章 春天\n夏天")
+        from reader_app.bookid import parse_book, chapter_sentences
+        parsed=parse_book(self.get("/api/library/export?kind=txt&ids="+key).content.decode())
+        self.assertEqual(parsed["chapters"][0]["title"],"第一章 春天")
+        self.assertEqual(chapter_sentences(parsed["chapters"][0]),["夏天"])
 
     def test_external_files_retained(self):
         shelf = self.admin_server.library
@@ -100,7 +105,8 @@ class TransferTests(ApiTestBase):
         audio.mkdir()
         source.write_text("第一章 春\n春天来了。")
         key = shelf.add_book(dict(book_path=str(source), audio_dir=str(audio), name="春"))["book"]["id"]
-        shelf.delete_book(key)
+        from reader_app.server import ApiError
+        with self.assertRaises(ApiError):shelf.delete_book(key)
         self.assertTrue(source.is_file())
         self.assertTrue(audio.is_dir())
 
@@ -126,7 +132,13 @@ class TransferTests(ApiTestBase):
             self.assertTrue(response.ok,response.text)
             self.assertEqual(self.post(url,data).status_code,409)
             text = text.replace(old,new)
-        self.assertEqual(self.get("/api/library/export?kind=txt&ids="+key).content.decode(),text)
+        from reader_app.bookid import parse_book,chapter_sentences
+        expected=parse_book(text)
+        actual=parse_book(self.get("/api/library/export?kind=txt&ids="+key).content.decode())
+        self.assertEqual(actual["volumes"],expected["volumes"])
+        self.assertEqual([c["title"] for c in actual["chapters"]],[c["title"] for c in expected["chapters"]])
+        self.assertEqual([chapter_sentences(c) for c in actual["chapters"]],
+                         [chapter_sentences(c) for c in expected["chapters"]])
         self.assertEqual(before["work_id"],shelf.get_book_raw(key)["work_id"])
         self.assertEqual(before["content"]["book_md5"],shelf._load_content(shelf.get_book_raw(key))["summary"]["book_md5"])
         self.assertEqual(shelf.edition(key)["changes"],[])

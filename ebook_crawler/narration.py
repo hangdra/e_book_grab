@@ -24,23 +24,15 @@ CREATE TABLE IF NOT EXISTS reading_marks (
     PRIMARY KEY(chapter_id, edition)
 );
 """
-END = re.compile(r"""(?:[。！？!?；;…‥]+|(?<!\d)\.+|\.+(?!\d))[”’」』》）"']*""")
 MAX_BYTES = 32 * 1024 * 1024
 
 
 def sentences(body):
+    from synthesis.src.novel_tts.services.book_import import chapter_sentences
     for line_no, line in enumerate(re.split(r"\r\n?|\n", body)):
-        start = 0
-        for end in [m.end() for m in END.finditer(line)] + [len(line)]:
-            part = line[start:end]
-            while part:
-                size = len(part)
-                if size > 160:
-                    size = max([m.end() for m in re.finditer(r"[，、,:：\s]", part[:160])] or [160])
-                text, part = part[:size].strip(), part[size:]
-                if any(ch.isalnum() for ch in text):
-                    yield line_no, text
-            start = end
+        for text in chapter_sentences({"text": line}):
+            if any(ch.isalnum() for ch in text):
+                yield line_no, text
 
 
 def digest(*values):
@@ -100,7 +92,7 @@ class Narration:
                 (asset, profile, voice, byte_count, remote_key) VALUES(?,?,?,?,?)""",
                 (key, self.profile, self.voice, len(data), remote_key))
 
-    def render(self, key, text):
+    def render(self, key, text, *, force=False, seed=None):
         """Return True only when a request to the speech service was needed."""
         with self.lock:
             with self.db._connection() as con:
@@ -113,7 +105,8 @@ class Narration:
                 with requests.Session() as client:
                     client.trust_env = False
                     with client.post(self.url + "/api/v1/tts", json={
-                        "voice_id": self.voice, "text": text, "format": "wav", "cache": True, "speed": self.speed,
+                        "voice_id": self.voice, "text": text, "format": "wav", "cache": not force, "speed": self.speed,
+                        **({"sampling_params": {"seed": seed}} if seed is not None else {}),
                     }, timeout=(5, 180), allow_redirects=False, stream=True) as result:
                         if result.status_code != 200:
                             raise ApiError(f"合成服务返回 HTTP {result.status_code}，请检查音色与服务配置。", 502)

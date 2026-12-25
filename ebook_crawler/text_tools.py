@@ -212,7 +212,9 @@ def run(service, action, payload):
                     backup = service._backup_before_preprocess([book])
                     if not backup:
                         raise ApiError("无法创建备份，未替换。", 500)
-                    service.db.save_chapter_cleaning_results(key, changes)
+                    service.db.save_chapter_cleaning_results(
+                        key, changes, history_rule=(payload.get("mode", "literal"),
+                                                    payload["pattern"], payload.get("replacement", "")))
                     info["simplified_invalidated"] = service._invalidate_simplified(key)
                     info["backup_dir"] = backup.relative_to(service.data_dir).as_posix()
         results.append(dict(book_id=key, name=book["title"], **info))

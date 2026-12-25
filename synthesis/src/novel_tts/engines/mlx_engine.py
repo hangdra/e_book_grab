@@ -36,6 +36,7 @@ from ..assets import store
 from ..assets.model import VoiceAsset
 from ..platform import audio
 from .base import TTSEngine
+from . import lifecycle
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +263,7 @@ class MLXEngine(TTSEngine):
     def available(self) -> bool:
         return available()
 
+    @lifecycle.inspect
     def describe(self) -> dict[str, Any]:
         return describe()
 
@@ -271,6 +273,7 @@ class MLXEngine(TTSEngine):
         with _LOCK:
             if kind in _MODELS:
                 return _MODELS[kind]
+            lifecycle.resident("mlx", _unload_models)
             # 8 GB Air 同时放两套权重会触发 swap；切音色时主动卸掉另一套。
             for other in list(_MODELS):
                 if other != kind:
@@ -394,6 +397,7 @@ class MLXEngine(TTSEngine):
         _release_cache()
         return self._post(data, sr, sample_rate, speed)
 
+    @lifecycle.scoped
     def synthesize(
         self,
         text: str,
@@ -409,6 +413,7 @@ class MLXEngine(TTSEngine):
             return self._synth_custom(text, voice, speed, sample_rate)
         return self._synth_clone(text, voice, speed, sample_rate)
 
+    @lifecycle.scoped
     def synthesize_batch(
         self,
         jobs: list[tuple[str, VoiceAsset]],
@@ -488,6 +493,7 @@ class MLXEngine(TTSEngine):
             for text, voice in jobs
         ]
 
+    @lifecycle.scoped
     def warmup(self) -> dict[str, bool]:
         result: dict[str, bool] = {}
         try:
@@ -547,3 +553,16 @@ def _first_ref_voice() -> VoiceAsset | None:
     except Exception:
         pass
     return None
+
+
+
+def _unload_models() -> None:
+    """Unload unified-memory model weights only when no task scope is active."""
+    mx = sys.modules.get("mlx.core")
+    with _LOCK:
+        if mx is not None:
+            mx.synchronize()
+        _MODELS.clear()
+        gc.collect()
+        if mx is not None:
+            mx.clear_cache()

@@ -151,15 +151,15 @@
     <div class="player" id="previewPlayer" hidden>
       <div class="player-head">
         <strong>试听</strong>
-        <button type="button" class="small" id="previewPrev" title="上一个块">◀ 上一块</button>
-        <button type="button" class="small" id="previewNext" title="下一个块">下一块 ▶</button>
-        <label class="check"><input type="checkbox" id="previewStep"> 逐块播放</label>
+        <button type="button" class="small" id="previewPrev" title="上一个块">◀ 上一项</button>
+        <button type="button" class="small" id="previewNext" title="下一个块">下一项 ▶</button>
+        <label class="check"><input type="checkbox" id="previewStep"> 连续试听</label>
         <span class="spacer"></span>
         <button type="button" class="small" id="previewStop">停止试听</button>
       </div>
       <div class="player-info" id="previewInfo"></div>
       <audio id="previewAudio" controls preload="none"></audio>
-      <div class="hint">点章节里的音色标签开始试听；勾选「逐块播放」后，每块播完会自动接着播放下一块；不勾选时只播当前块，可点「下一块」继续。</div>
+      <div class="hint">点章节里的音色标签开始试听；勾选「连续试听」后，按原书顺序播放下一条可用音频，跳过未生成与待择优的位置；不勾选时只播当前项，可点「下一项」继续。</div>
     </div>
 
     <div class="action-bar">
@@ -258,16 +258,22 @@
 
   /* ---------------- 电子书列表 ---------------- */
 
+  function checkpointLabel(r) {
+    const n=Number(r.checkpoint_parts||0), soft=Number(r.checkpoint_soft||0);
+    return '已持久 '+fmtInt(n)+' 片（可试听 '+fmtInt(n-soft)+'，待择优 '+fmtInt(soft)+'）';
+  }
+  function blocked(row){return !!(row.generating || row.deletion_busy);}
   function renderTotals() {
     const t = S.totals || {};
     $('#totalSummary').innerHTML =
       '<span class="pill">电子书 <b>' + fmtInt(t.book_count || S.books.length) + '</b></span>' +
       '<span class="pill">音色 <b>' + fmtInt(t.voice_count) + '</b></span>' +
-      '<span class="pill">已生成 <b>' + fmtInt(t.chunks_done) + '</b> 块</span>' +
-      '<span class="pill">总大小 <b>' + esc(fmtBytes(t.bytes)) + '</b></span>' +
-      '<span class="pill">总朗读时间 <b>' + esc(fmtDuration(t.duration_ms)) + '</b></span>';
+      '<span class="pill">已生成 <b>' + fmtInt(t.chunks_done) + '</b> 个已发布块</span>' +
+      '<span class="pill">'+checkpointLabel(t)+'</span>' +
+      '<span class="pill">逻辑语料量 <b>' + esc(fmtBytes(Number(t.bytes||0)+Number(t.checkpoint_bytes||0))) + '</b></span>' +
+      '<span class="pill">总朗读时间 <b>' + esc(fmtDuration(Number(t.duration_ms||0)+Number(t.checkpoint_ms||0))) + '</b></span>';
     $('#overviewHint').textContent = S.books.length
-      ? '已生成朗读语料的电子书共 ' + S.books.length + ' 本。勾选后可批量删除整本语料（只删朗读语料，保留电子书登记，仍可在「批量合成」页选择）；点击书名查看章节列表与 AI 音色明细。'
+      ? '已登记音色的电子书共 ' + S.books.length + ' 本。已发布块与未发布的已持久片段分列；字节按引用估算，不是物理占盘。勾选后可批量删除整本语料（只删朗读语料，保留电子书登记，仍可在「批量合成」页选择）；点击书名查看章节列表与 AI 音色明细。'
       : '还没有已生成的朗读语料。先去「批量合成」生成一套，或从 ebook-library 触发合成。';
   }
 
@@ -295,7 +301,7 @@
     box.innerHTML = S.books.map(book => {
       const active = book.book_id === S.activeBookId;
       const checked = S.selectedBooks.has(book.book_id) ? ' checked' : '';
-      const disabled = (book.generating || S.deleting) ? ' disabled' : '';
+      const disabled = (blocked(book) || S.deleting) ? ' disabled' : '';
       return '<div class="book-row' + (active ? ' active' : '') + '" data-book-row="' + esc(book.book_id) + '">' +
         '<input type="checkbox" data-book-check="' + esc(book.book_id) + '"' + checked + disabled +
           ' title="选中后可批量删除整本朗读语料">' +
@@ -307,9 +313,9 @@
             '<span>book_id：' + esc(book.book_id) + '</span>' +
             '<span>' + fmtInt(book.total) + ' 章</span>' +
             '<span>' + fmtInt(book.voice_count) + ' 个音色</span>' +
-            '<span>' + fmtInt(book.chunks_done) + ' 块</span>' +
-            '<span>' + esc(fmtBytes(book.bytes)) + '</span>' +
-            '<span>' + esc(fmtDuration(book.duration_ms)) + '</span>' +
+            '<span>' + fmtInt(book.chunks_done) + ' 个已发布块</span><span>' + checkpointLabel(book) + '</span>' +
+            '<span>' + esc(fmtBytes(Number(book.bytes||0)+Number(book.checkpoint_bytes||0))) + '</span>' +
+            '<span>' + esc(fmtDuration(Number(book.duration_ms||0)+Number(book.checkpoint_ms||0))) + '</span>' +
             (book.updated_at ? '<span>更新 ' + esc(dateLabel(book.updated_at)) + '</span>' : '') +
           '</div>' +
         '</div>' +
@@ -367,15 +373,16 @@
         (Number(job.total) ? '（' + fmtInt(job.done) + '/' + fmtInt(job.total) + ' 章）' : '') +
         '，生成期间暂不能删除所选音色；可以先试听已生成的块，稍后刷新再删除。';
     } else {
-      notice.hidden = true;
+      notice.hidden=!d.deletion_busy;
+      if(d.deletion_busy)notice.textContent='合成或维护任务进行中。可试听现有语料，结束后可删除。';
     }
     const partialFiles = Number(d.partial_files || 0);
     const partialBytes = Number(d.partial_bytes || 0);
     $('#partialInfo').textContent = partialFiles > 0
-      ? '本地中间生成数据（未最终落盘）：' + fmtInt(partialFiles) + ' 个文件，共 ' +
+      ? '旧式中间文件（不含 SQL 断点）：' + fmtInt(partialFiles) + ' 个文件，共 ' +
         fmtBytes(partialBytes) + (d.generating ? '；本书正在生成，先停止任务后再删除' : '')
-      : '本地中间生成数据（未最终落盘）：无';
-    $('#deletePartialBtn').disabled = S.deleting || d.generating || partialFiles <= 0;
+      : '旧式中间文件（不含 SQL 断点）：无';
+    $('#deletePartialBtn').disabled = S.deleting || blocked(d) || partialFiles <= 0;
     renderVoices();
     renderChapters();
     updateSelection();
@@ -390,9 +397,8 @@
     } else {
       box.innerHTML = d.voices.map(voice => {
         const checked = S.selectedVoices.has(voice.variant_id);
-        const pct = Number(voice.chunks_total) > 0
-          ? Math.min(100, Math.round(Number(voice.chunks_done) / Number(voice.chunks_total) * 1000) / 10)
-          : (Number(voice.chunks_done) > 0 ? 100 : 0);
+        const pct = voice.total_chars ? Math.min(100, Math.round(1000*voice.covered_chars/voice.total_chars)/10)
+          : (voice.chunks_total ? Math.round(1000*voice.chunks_done/voice.chunks_total)/10 : 0);
         const speedTag = Math.abs(Number(voice.speed || 1) - 1) > 1e-6
           ? ' <span class="tag">语速 ' + esc(voice.speed) + '</span>' : '';
         return '<div class="pick-row' + (checked ? ' selected' : '') + '" data-voice-row="' + esc(voice.variant_id) + '">' +
@@ -405,9 +411,9 @@
             '<div class="sub-line">' +
               '<span>' + esc(voice.variant_id) + '</span>' +
               '<span>' + fmtInt(voice.done_chapters) + '/' + fmtInt(voice.total_chapters) + ' 章</span>' +
-              '<span>' + fmtInt(voice.chunks_done) + '/' + fmtInt(voice.chunks_total) + ' 块</span>' +
-              '<span>' + esc(fmtBytes(voice.bytes)) + '</span>' +
-              '<span>' + esc(fmtDuration(voice.duration_ms)) + '</span>' +
+              '<span>' + fmtInt(voice.chunks_done) + '/' + fmtInt(voice.chunks_total) + ' 个已发布块</span><span>'+checkpointLabel(voice)+'</span><span>本地覆盖 '+pct+'%（含待择优）</span>' +
+              '<span>' + esc(fmtBytes(Number(voice.bytes||0)+Number(voice.checkpoint_bytes||0))) + '</span>' +
+              '<span>' + esc(fmtDuration(Number(voice.duration_ms||0)+Number(voice.checkpoint_ms||0))) + '</span>' +
             '</div>' +
             '<span class="progress"><i style="width:' + pct + '%"></i></span>' +
           '</div>' +
@@ -433,13 +439,15 @@
       d.voices.forEach(voice => {
         const cells = voice.chapters || {};
         const cell = cells[String(index)];
-        if (!cell || !(Number(cell.chunks_done) > 0)) return;
+        if (!cell) return;
+        const playable=Number(cell.chunks_done||0)>0 || Number(cell.checkpoint_parts||0)>Number(cell.checkpoint_soft||0);
+        if (!playable){tags.push('<span class="tag accent">'+esc(voiceLabel(voice))+' · '+checkpointLabel(cell)+'</span>');return;}
         const on = S.selectedVoices.has(voice.variant_id) ? ' on' : '';
         tags.push('<button type="button" class="preview-tag voice-tag' + on + '"' +
           ' data-preview-voice="' + esc(voice.variant_id) + '"' +
           ' data-preview-chapter="' + index + '"' +
           ' title="试听《' + esc(voiceLabel(voice)) + '》在本章的朗读内容，可按块逐步试听">▶ ' +
-          esc(voiceLabel(voice)) + ' · ' + fmtInt(cell.chunks_done) + ' 块' +
+          esc(voiceLabel(voice)) + ' · ' + fmtInt(cell.chunks_done) + ' 发布块 · ' + checkpointLabel(cell)+' · '+fmtInt(Math.min(chapter.chars,Number(cell.done_chars||0)+Number(cell.checkpoint_chars||0)))+'/'+fmtInt(chapter.chars)+' 字' +
           (cell.ready ? ' ✓' : '') + '</button>');
       });
       return '<div class="pick-row' + (checked ? ' selected' : '') + '" data-chapter-row="' + index + '">' +
@@ -462,7 +470,7 @@
 
   function selectionStats() {
     const d = S.detail;
-    const out = { pairs: 0, chunks: 0, bytes: 0, voices: 0, chapters: S.selectedChapters.size, wholeVoice: false };
+    const out = { pairs: 0, chunks: 0, parts:0, bytes: 0, voices: 0, chapters: S.selectedChapters.size, wholeVoice: false };
     if (!d) return out;
     out.wholeVoice = d.chapters.length > 0 && S.selectedChapters.size >= d.chapters.length;
     d.voices.forEach(voice => {
@@ -471,10 +479,11 @@
       const cells = voice.chapters || {};
       S.selectedChapters.forEach(index => {
         const cell = cells[String(index)];
-        if (!cell || !(Number(cell.chunks_done) > 0)) return;
+        if (!cell || !(Number(cell.chunks_done)>0 || Number(cell.checkpoint_parts)>0)) return;
         out.pairs += 1;
         out.chunks += Number(cell.chunks_done);
-        out.bytes += Number(cell.bytes || 0);
+        out.parts += Number(cell.checkpoint_parts||0);
+        out.bytes += Number(cell.bytes || 0)+Number(cell.checkpoint_bytes||0);
       });
     });
     return out;
@@ -498,14 +507,14 @@
     });
     const summary = $('#selectionSummary');
     const delBtn = $('#deleteDetailBtn');
-    delBtn.disabled = !d || S.deleting || !!(d && d.generating) ||
+    delBtn.disabled = !d || S.deleting || !!(d && blocked(d)) ||
       stats.voices <= 0 || S.selectedChapters.size <= 0 || stats.pairs <= 0;
     if (!d) {
       summary.textContent = '选择一本电子书查看章节与 AI 音色。';
       return;
     }
-    if (d.generating) {
-      summary.textContent = '这本书正在生成语料，生成期间暂不能删除。';
+    if (blocked(d)) {
+      summary.textContent = '合成或维护任务进行中，可试听，暂不能删除。';
       return;
     }
     if (!stats.voices && !S.selectedChapters.size) {
@@ -529,7 +538,7 @@
       ? ('全部 ' + d.chapters.length + ' 章（整套音色）')
       : (S.selectedChapters.size + ' 章');
     summary.textContent = '已选 ' + scope + ' × ' + stats.voices + ' 个音色：将删除 ' +
-      fmtInt(stats.pairs) + ' 个章节·音色条目，共 ' + fmtInt(stats.chunks) + ' 块、' +
+      fmtInt(stats.pairs) + ' 个章节·音色条目，共 ' + fmtInt(stats.chunks) + ' 发布块、'+fmtInt(stats.parts)+' 已持久片，逻辑量 ' +
       esc(fmtBytes(stats.bytes));
   }
 
@@ -560,6 +569,9 @@
         S.canPlayOpus = false;
       }
     }
+    if(chunk.kind==='part')return '/api/v1/reader/books/'+encodeURIComponent(preview.bookId)+'/corpus/chapters/'+preview.chapter+
+      '/parts/'+chunk.first+'/'+chunk.part+'/audio?voice='+encodeURIComponent(preview.variantId)+'&generation='+encodeURIComponent(chunk.generation)+
+      '&asset='+encodeURIComponent(chunk.asset)+(S.canPlayOpus?'':'&wav=1');
     return base + (S.canPlayOpus ? '' : '&format=m4a');
   }
 
@@ -570,10 +582,10 @@
     box.hidden = false;
     const audio = $('#previewAudio');
     const chunk = p.chunks[p.pos];
-    const total = p.chunks.length;
+    const total = p.total;
     let state = '';
     if (p.finished) {
-      state = (p.pos + 1 >= total) ? ' · 本章已播放完' : ' · 本块播完，点「下一块」继续';
+      state = (p.pos + 1 >= total) ? ' · 本章已播放完' : ' · 当前项播完，点「下一项」继续';
     } else if (audio.paused) {
       state = ' · 已暂停';
     } else {
@@ -583,12 +595,25 @@
       ? (S.detail.name || p.bookId)
       : p.bookId;
     $('#previewInfo').textContent = '试听《' + name + '》' + p.chapterTitle + ' · ' +
-      p.voiceName + ' · 第 ' + (p.pos + 1) + '/' + total + ' 块（块号 ' + chunk.index +
-      '，本块 ' + chunk.count + ' 句）' + state;
+      p.voiceName + ' · 第 ' + (p.pos + 1) + '/' + total + ' 项 · '+(chunk.kind==='part'?'已持久片段：第 '+(chunk.first+1)+' 句，第 '+(chunk.part+1)+' 片':'已发布块 '+chunk.index+'（'+chunk.count+' 句）') + state;
     $('#previewPrev').disabled = p.pos <= 0;
-    $('#previewNext').disabled = p.pos >= total - 1;
+    $('#previewNext').disabled = p.loading || (p.pos >= p.chunks.length-1 && !p.hasMore);
   }
 
+  async function nextPreview(){
+    const p=S.preview;if(!p || p.loading)return;
+    if(p.pos+1<p.chunks.length){playPreviewChunk(p.pos+1);return;}
+    if(!p.hasMore)return;
+    p.loading=true;renderPreview();
+    try{
+      const last=p.chunks[p.chunks.length-1];
+      const data=await api(p.queueUrl+'&after='+last.first+'&after_part='+(last.kind==='chunk'? -1:last.part));
+      if(S.preview!==p)return;
+      p.chunks.push(...(data.items||[]));p.hasMore=!!data.has_more;
+      if(data.items.length)playPreviewChunk(p.pos+1);
+    }catch(err){if(S.preview===p)toast('读取下一页失败：'+err.message,true);}
+    finally{p.loading=false;if(S.preview===p)renderPreview();}
+  }
   function playPreviewChunk(pos) {
     const p = S.preview;
     if (!p || pos < 0 || pos >= p.chunks.length) return;
@@ -612,16 +637,20 @@
     const voice = d.voices.find(v => v.variant_id === variantId);
     const chapter = d.chapters.find(c => Number(c.index) === Number(chapterIndex));
     if (!voice || !chapter) return;
+    stopPreview();
     const token = ++S.previewToken;
     try {
-      const detail = await api('/api/v1/reader/books/' + encodeURIComponent(d.book_id) +
-        '/chapters/' + encodeURIComponent(chapterIndex) +
-        '?voice=' + encodeURIComponent(variantId));
-      if (token !== S.previewToken) return;
-      if (!S.detail || S.detail.book_id !== d.book_id) return;
-      const chunks = (detail.chunks || [])
-        .filter(chunk => chunk.ready)
-        .sort((a, b) => Number(a.index) - Number(b.index));
+      const queueUrl='/api/v1/reader/books/'+encodeURIComponent(d.book_id)+'/corpus/chapters/'+encodeURIComponent(chapterIndex)+'/playlist?voice='+encodeURIComponent(variantId);
+      let detail;
+      try{detail=await api(queueUrl);}catch(err){
+        if(err.message!=='Not Found' && !String(err.message).startsWith('404'))throw err;
+        // Older process may still be serving APIs while the static UI has already updated.
+        const legacy=await api('/api/v1/reader/books/'+encodeURIComponent(d.book_id)+'/chapters/'+chapterIndex+'?voice='+encodeURIComponent(variantId));
+        const items=(legacy.chunks||[]).filter(x=>x.ready).map(x=>Object.assign({kind:'chunk'},x));
+        detail={items,total:items.length,has_more:false};
+      }
+      if (token!==S.previewToken || !S.detail || S.detail.book_id!==d.book_id)return;
+      const chunks=detail.items||[];
       if (!chunks.length) {
         toast('这一章在该音色下还没有可试听的块', true);
         return;
@@ -632,7 +661,7 @@
         voiceName: voiceLabel(voice),
         chapter: Number(chapterIndex),
         chapterTitle: chapterLabel(chapter),
-        chunks: chunks,
+        chunks: chunks,queueUrl:queueUrl,hasMore:!!detail.has_more,total:detail.total,loading:false,
         pos: 0,
         finished: false
       };
@@ -705,7 +734,7 @@
       const byId = new Map(S.books.map(book => [book.book_id, book]));
       S.selectedBooks = new Set(Array.from(S.selectedBooks).filter(id => {
         const book = byId.get(id);
-        return book && !book.generating;
+        return book && !blocked(book);
       }));
       if (!S.activeBookId || !byId.has(S.activeBookId)) {
         S.activeBookId = S.books.length ? S.books[0].book_id : '';
@@ -739,7 +768,7 @@
 
   async function deleteSelectedBooks() {
     if (S.deleting) return;
-    const books = S.books.filter(book => S.selectedBooks.has(book.book_id) && !book.generating);
+    const books = S.books.filter(book => S.selectedBooks.has(book.book_id) && !blocked(book));
     if (!books.length) {
       toast('先勾选要删除的电子书（正在生成的书不能删除）', true);
       return;
@@ -749,7 +778,7 @@
     const names = books.slice(0, 10).map(book => '《' + (book.name || book.book_id) + '》').join('、') +
       (books.length > 10 ? ' 等 ' + books.length + ' 本' : '');
     const message = '确定删除所选 ' + books.length + ' 本电子书的全部朗读语料？\n\n' + names +
-      '\n\n将删除约 ' + fmtBytes(totalBytes) + ' 语料（' + fmtInt(totalChunks) + ' 块）。' +
+      '\n\n将删除约 ' + fmtInt(totalChunks)+' 个已发布块和所选音色的全部 SQL 断点（含待择优和旧配置）。共享音频只收回本书的引用。' +
       '\n只删除朗读语料（各音色版本的音频与块清单），保留电子书登记与章节文本，不动小说源文件；' +
       '删除后这些电子书仍会出现在「批量合成」页的已收录列表里，需要重新合成才能恢复语料。';
     if (!confirm(message)) return;
@@ -794,7 +823,7 @@
 
   async function deleteSelectedCorpus() {
     const d = S.detail;
-    if (!d || S.deleting || d.generating) return;
+    if (!d || S.deleting || blocked(d)) return;
     const variantIds = Array.from(S.selectedVoices)
       .filter(id => d.voices.some(voice => voice.variant_id === id));
     const chapterIds = Array.from(S.selectedChapters).map(Number)
@@ -820,7 +849,7 @@
     const message = '确定删除《' + (d.name || d.book_id) + '》的朗读语料？\n\n' +
       '音色：' + names.join('、') + '\n' + chapterText + '\n\n' +
       '将删除 ' + fmtInt(stats.pairs) + ' 个章节·音色条目，共 ' + fmtInt(stats.chunks) +
-      ' 块、' + fmtBytes(stats.bytes) + '。\n' +
+      ' 已发布块、'+fmtInt(stats.parts)+' 个匹配的已持久片；同范围旧配置断点也会移除。共享音频在最后一处引用移除后才可回收。\n' +
       '只删除所选音色在所选章节下的语料，其它音色、其它章节不受影响；删除后需要重新合成才能恢复。';
     if (!confirm(message)) return;
     S.deleting = true;
@@ -839,7 +868,7 @@
       S.selectedVoices = new Set();
       S.selectedChapters = new Set();
       toast('已删除 ' + fmtInt(res.deleted_chapters) + ' 个章节·音色条目，' +
-        fmtInt(res.deleted_chunks) + ' 块，释放 ' + fmtBytes(res.freed_bytes));
+        fmtInt(res.deleted_chunks) + ' 个已发布块、'+fmtInt(res.deleted_checkpoint_parts)+' 个 SQL 断点片段引用');
     } catch (err) {
       toast('删除失败：' + err.message, true);
     } finally {
@@ -887,7 +916,7 @@
   $('#allBooks').addEventListener('change', e => {
     const checked = e.target.checked;
     if (checked) {
-      S.books.forEach(book => { if (!book.generating) S.selectedBooks.add(book.book_id); });
+      S.books.forEach(book => { if (!blocked(book)) S.selectedBooks.add(book.book_id); });
     } else {
       S.selectedBooks.clear();
     }
@@ -1000,8 +1029,8 @@
     const p = S.preview;
     if (!p) return;
     p.finished = true;
-    if (p.pos + 1 < p.chunks.length && $('#previewStep').checked) {
-      playPreviewChunk(p.pos + 1);
+    if ((p.pos + 1 < p.chunks.length || p.hasMore) && $('#previewStep').checked) {
+      nextPreview();
       return;
     }
     renderPreview();
@@ -1020,7 +1049,7 @@
   });
   $('#previewNext').addEventListener('click', () => {
     const p = S.preview;
-    if (p && p.pos + 1 < p.chunks.length) playPreviewChunk(p.pos + 1);
+    if (p) nextPreview();
   });
   $('#previewStop').addEventListener('click', () => {
     stopPreview();

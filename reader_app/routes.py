@@ -24,7 +24,6 @@ class ReaderRequest(Handler):
             if method == "GET":
                 return self._send_json(worker.state())
             if method == "POST":
-                from urllib.parse import urlsplit
                 origin = self.headers.get("Origin")
                 if (self.client_address[0] not in ("127.0.0.1","::1")
                         or (origin and urlsplit(origin).netloc != self.headers.get("Host"))
@@ -32,6 +31,33 @@ class ReaderRequest(Handler):
                     from .server import ApiError
                     raise ApiError(403,"请从本机管理页面控制合成服务")
                 return self._send_json(worker.control(self._read_json().get("action")))
+        migration = re.fullmatch(r"/api/library/books/([^/]+)/audio-migration(?:/(stop))?", path)
+        if path == "/api/library/audio-migration" or migration:
+            from .server import ApiError
+            from .audio_migration import Gateway
+            # The local listener's configured remote TTS services are never
+            # used for destructive migration. Even LAN page access is read-only.
+            if method in ("POST","DELETE"):
+                origin=self.headers.get("Origin")
+                if (self.client_address[0] not in ("127.0.0.1","::1")
+                    or (origin and urlsplit(origin).netloc!=self.headers.get("Host"))
+                    or (method=="POST" and self.headers.get_content_type()!="application/json")):
+                    raise ApiError(403,"请从本机管理页面明确确认旧语料转换")
+            with self.library.sync_guard:
+                gateway=getattr(self.server,"audio_migration_gateway",None)
+                if gateway is None:
+                    gateway=self.server.audio_migration_gateway=Gateway(self.server)
+            if path=="/api/library/audio-migration" and method=="GET":
+                return self._send_json(gateway.status())
+            if migration:
+                key,stop=migration.groups()
+                key=self.library._resolve_reader_id(key)
+                if method=="GET" and not stop:return self._send_json(gateway.detail(key))
+                if method=="POST" and not stop:return self._send_json(gateway.start(key,self._read_json()))
+                if method=="DELETE" or (method=="POST" and stop):
+                    body=self._read_json() if method=="POST" else {}
+                    return self._send_json(gateway.stop(key,body.get("job_id") or query.get("job_id")))
+            raise ApiError(405,"不支持的迁移操作")
         match = re.fullmatch(r"/api/library/books/([^/]+)/(edition|heading|sentence|sentence-audio|link-version)", path)
         if match:
             key, action = match.groups()
