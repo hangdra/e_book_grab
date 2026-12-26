@@ -1375,6 +1375,86 @@ def chapter_pool_transfer(book_id: str, chapter: int, voice: str, chunks: str, m
         raise _not_found(exc) from exc
 
 
+@router.get("/pool-transfer-v2/capabilities")
+def pool_transfer_v2_capabilities():
+    from ..services import corpus_transfer_v2
+    return corpus_transfer_v2.capabilities()
+
+
+async def _read_pool_transfer_v2_request(request):
+    import json
+    raw=bytearray()
+    length=request.headers.get("content-length")
+    if length and (not length.isdecimal() or len(length)>9 or int(length)>128*1024):
+        raise HTTPException(413,"语料大包选择过大")
+    async for block in request.stream():
+        if len(raw)+len(block)>128*1024:
+            raise HTTPException(413,"语料大包选择过大")
+        raw.extend(block)
+    return json.loads(raw)
+
+
+@router.post("/books/{book_id}/pool-transfer-v2/chapters")
+async def pool_transfer_v2_chapters(book_id: str, request: Request):
+    from ..services import corpus_transfer_v2 as v2
+    try:
+        payload=await _read_pool_transfer_v2_request(request)
+        return await run_in_threadpool(v2.describe,library,book_id,payload)
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except (ValueError,TypeError,UnicodeError) as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.post("/books/{book_id}/pool-transfer-v2")
+async def pool_transfer_v2_prepare(book_id: str, request: Request):
+    from ..services import corpus_transfer_v2 as v2
+    from ..services.corpus_transfer import TransferError
+    try:
+        payload=await _read_pool_transfer_v2_request(request)
+        return await run_in_threadpool(v2.store.prepare,library,book_id,payload)
+    except v2.PackageBusy as exc:
+        raise HTTPException(503, str(exc),headers={"Retry-After":"2"}) from exc
+    except FileNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except (TransferError,ValueError,TypeError,UnicodeError) as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.get("/books/{book_id}/pool-transfer-v2/{package_id}")
+def pool_transfer_v2_download(book_id: str, package_id: str, request: Request):
+    from fastapi.responses import StreamingResponse
+    from ..services import corpus_transfer_v2 as v2
+    try:
+        lease=v2.store.lease(library.validate_id(book_id),package_id,
+                             request.headers.get("range"),request.headers.get("if-range"))
+        # Content-Length is explicit: the unified Reader gateway streams
+        # fixed-length responses without buffering the entire file.
+        return StreamingResponse(lease.chunks(),status_code=lease.status,
+                    media_type="application/zip",headers=lease.headers,background=BackgroundTask(lease.close))
+    except v2.BadRange as exc:
+        raise HTTPException(416,str(exc),headers={"Content-Range":f"bytes */{exc.size}"}) from exc
+    except v2.PackageExpired as exc:
+        raise HTTPException(410,str(exc)) from exc
+    except v2.PackageMissing as exc:
+        raise _not_found(exc) from exc
+    except v2.PackageBusy as exc:
+        raise HTTPException(503,str(exc),headers={"Retry-After":"2"}) from exc
+    except (ValueError,TypeError) as exc:
+        raise _bad_request(exc) from exc
+
+
+@router.delete("/books/{book_id}/pool-transfer-v2/{package_id}")
+def pool_transfer_v2_release(book_id: str, package_id: str):
+    from ..services import corpus_transfer_v2 as v2
+    try:
+        return v2.store.release(library.validate_id(book_id),package_id)
+    except v2.PackageMissing as exc:
+        raise _not_found(exc) from exc
+    except (ValueError,TypeError) as exc:
+        raise _bad_request(exc) from exc
+
+
 class _LeasedAudioResponse(FileResponse):
     def __init__(self,*args,release,**kwargs):
         super().__init__(*args,**kwargs)

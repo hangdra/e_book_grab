@@ -792,6 +792,7 @@
           <p role="status">按需加入当前书库，保留来源版本。只在本机显示。</p>
           <div></div>
         </details>
+    <section id="bookDeletionPending" class="sync-note" hidden aria-live="polite"></section>
     <div class="book-grid" id="books"></div>
     <div class="empty" id="booksEmpty" hidden>
       <div class="big">📚</div>
@@ -881,6 +882,22 @@
       <button type="submit" class="btn primary" id="bookSubmit">保存</button>
     </div>
   </form>
+</dialog>
+
+<!-- 整书永久删除：先核验精确范围，不按书名删除 -->
+<dialog id="bookDeleteDialog" class="wide" style="width:min(690px,calc(100vw - 32px))">
+  <div class="dlg-head"><h2 id="bookDeleteTitle">永久删除电子书</h2><button type="button" class="icon-btn x" data-close title="取消">×</button></div>
+  <div class="dlg-body">
+    <p class="form-error" id="bookDeleteWarning">删除不可恢复。会同时删除本机清洗书库中同一内容 MD5 的精确权威书籍、所有关联新旧朗读语料、阅读进度和书签；其它书仍引用的共享语料和外部文件保留。</p>
+    <div id="bookDeleteStatus" class="sync-note" role="status">正在核验书籍和实际存储引用…</div>
+    <div id="bookDeleteSummary" style="display:grid;gap:8px;margin:10px 0"></div>
+    <div id="bookDeleteError" class="form-error" hidden></div>
+  </div>
+  <div class="dlg-foot">
+    <button type="button" class="btn" data-close>取消</button><span class="spacer"></span>
+    <button type="button" class="btn" id="btnBookDeleteRefresh">重新核验</button>
+    <button type="button" class="btn danger" id="btnBookDeleteCommit" disabled>永久删除（含清洗库）</button>
+  </div>
 </dialog>
 
 <!-- 新增 / 编辑朗读服务 -->
@@ -2501,13 +2518,119 @@
           '<span class="spacer"></span>' +
           ((b.work_id||b.canonical_ref)
             ? ((b.book_id||b.tts_book_id)
-                ? '<a class="btn small danger" href="/#library?book_id='+encodeURIComponent(b.book_id||b.tts_book_id)+'&amp;work_id='+encodeURIComponent(b.work_id||b.canonical_ref)+'" title="按当前 book_id 定位统一正文，删除请在工作台确认">前往工作台管理正文</a>'
+                ? '<a class="btn small" href="/#library?book_id='+encodeURIComponent(b.book_id||b.tts_book_id)+'&amp;work_id='+encodeURIComponent(b.work_id||b.canonical_ref)+'" title="按当前 book_id 定位统一正文">前往工作台管理正文</a>'
                 : '<span class="badge" title="当前正文尚无可核对的 book_id，不能定位同名书">正文 ID 待核对</span>')
-            : '<button class="btn small danger" data-act="delete" title="仅旧独立书库：删除记录及其独立数据">删除旧记录</button>') +
+            : '') +
+          '<button class="btn small danger" data-act="delete" title="预览并永久删除本机电子书、清洗库同一权威正文及全部新旧语料">删除</button>' +
         '</div>' +
       '</article>';
   }
 
+  function bookDeleteRoute(book,action){return '/api/library/books/'+encodeURIComponent(book.id)+'/book-delete/'+action;}
+  function closeBookDelete(){const d=S.bookDelete;if(d?.committing)return false;d?.controller?.abort();return true;}
+  function deleteError(text){const box=$('#bookDeleteError');box.hidden=!text;box.textContent=text||'';}
+  function bookDeleteFacts(p){
+    const a=p.audio||{},id=p.identity||{},clean=p.cleaning;
+    const card=(title,lines)=>'<section style="padding:12px;border:1px solid var(--line);border-radius:9px;background:var(--card-soft)"><strong>'+esc(title)+'</strong>'+lines.map(x=>'<div style="margin-top:5px;color:var(--ink);font-size:12px;overflow-wrap:anywhere">'+esc(x)+'</div>').join('')+'</section>';
+    return card('精确书籍身份',[
+      'Book ID：'+(id.book_id||'未核验'),'Book MD5：'+(id.book_md5||'未核验'),'Revision：'+(id.revision||''),
+      clean?'清洗库：同时永久删除《'+clean.name+'》（'+(clean.matched_by==='unique_content_md5'?'唯一精准同正文MD5匹配':'同一 work / MD5')+'）':'清洗库：没有绑定的同一权威正文，不删除其它书',
+      ...(p.other_same_md5_retained?['另有 '+p.other_same_md5_retained+' 条同MD5但不同权威归属的记录，保留']:[])
+    ])+card('本机新旧朗读语料与阅读缓存',[
+      '当前语料 '+(a.current_scopes||0)+' 个范围 · 历史语料 '+(a.historical_scopes||0)+' 个范围 · '+(a.audio_chunks||0)+' 块',
+      '独立音频文件 '+(a.physical_files||0)+' 个（'+fmtBytes(a.physical_bytes||0)+'） · 索引/清单 '+(a.metadata_files||0)+' 个（'+fmtBytes(a.metadata_bytes||0)+'）',
+      '待回收引用 '+(a.asset_refs||0)+' 个 · 预计回收共享池独占压缩数据 '+fmtBytes(a.reclaimable_blob_bytes||0),
+      '其它书仍引用的共享资产 '+(a.shared_assets||0)+' 个，保留。',
+      '断点片段 '+(a.pending_chunks||0)+' 个；阅读缓存文件 '+(a.cache_files||0)+' 个；阅读语料引用 '+((a.speech_refs||0)+(a.sentence_audio_refs||0))+' 个',
+      ...(a.staged_preserved?['未能证明由本书独占的暂存资产 '+a.staged_preserved+' 个，保留']:[]),
+      ...(a.narration_cache_preserved?['旧全局朗读缓存 '+a.narration_cache_preserved+' 个，缺少独占证明，保留']:[])
+    ])+card('正文和书签',[
+      '专属正文/关联文件 '+(p.text_files||0)+' 个（'+fmtBytes(p.text_bytes||0)+'），同时删除该书本地 SQL 正文'+(clean?'及清洗库记录':'及阅读记录'),
+      '阅读进度 '+(p.reader_state?.progress||0)+' 条，书签组 '+(p.reader_state?.bookmark_groups||0)+' 组',
+      '只删除本机；不会删除远端朗读服务器的书籍或音频。数据库物理磁盘页不会保证立即缩小。',
+      ...(p.retained_external_files||[]).map(s=>'保留：'+s)
+    ]);
+  }
+  function openBookDelete(book){
+    S.bookDelete={book,controller:null,preview:null,committing:false,requestToken:0};
+    $('#bookDeleteTitle').textContent='永久删除《'+book.name+'》';
+    $('#bookDeleteWarning').hidden=false;$('#bookDeleteSummary').innerHTML='';deleteError('');
+    $('#btnBookDeleteCommit').disabled=true;$('#btnBookDeleteCommit').hidden=false;$('#btnBookDeleteRefresh').disabled=false;
+    $('#bookDeleteDialog').showModal();void previewBookDelete();
+  }
+  async function previewBookDelete(){
+    const d=S.bookDelete;if(!d||d.committing)return;
+    d.controller?.abort();const controller=new AbortController();d.controller=controller;
+    const seq=++d.requestToken,valid=()=>S.bookDelete===d&&d.requestToken===seq&&$('#bookDeleteDialog').open&&!controller.signal.aborted;
+    d.preview=null;$('#btnBookDeleteCommit').disabled=true;$('#btnBookDeleteRefresh').disabled=true;
+    $('#bookDeleteSummary').innerHTML='';deleteError('');$('#bookDeleteStatus').textContent='正在核验正文、新老语料、文件及共享引用…';
+    const started=Date.now(),timer=setInterval(()=>{if(valid())$('#bookDeleteStatus').textContent='正在核验实际删除范围 · '+Math.floor((Date.now()-started)/1000)+' 秒（只读预览，尚未删除）';},1000);
+    let timedOut=false;const timeout=setTimeout(()=>{timedOut=true;controller.abort();},600000);
+    try{
+      let p;
+      for(let attempt=0;;attempt++){
+        try{p=await api(bookDeleteRoute(d.book,'preview'),{signal:controller.signal});break;}
+        catch(e){if(attempt>=2||e.status!==409||!/本机正在处理书籍\/合成数据|朗读数据正在处理/.test(e.message)||!valid())throw e;
+          await new Promise(r=>setTimeout(r,300*(attempt+1)));if(!valid())return;}
+      }
+      if(!valid())return;
+      if(!p.can_delete||!p.token||!p.identity?.book_md5)throw new Error('删除范围未得到后端确认');
+      d.preview=p;$('#bookDeleteSummary').innerHTML=bookDeleteFacts(p);
+      $('#bookDeleteStatus').textContent='已核验精确删除范围（5 分钟内确认有效）；尚未执行删除。';
+      $('#btnBookDeleteCommit').textContent=p.cleaning?'永久删除（含清洗库）':'永久删除';$('#btnBookDeleteCommit').disabled=false;
+    }catch(e){
+      if(S.bookDelete!==d||d.requestToken!==seq||!$('#bookDeleteDialog').open)return;
+      if(timedOut||!controller.signal.aborted){deleteError(timedOut?'核验耗时较长，请稍后重新读取。':e.status===404?'本机后台尚未更新或整书删除接口不存在，请重启后刷新。':e.message);$('#bookDeleteStatus').textContent='删除范围未确认，任何数据均未删除。';}
+    }finally{clearInterval(timer);clearTimeout(timeout);if(S.bookDelete===d&&d.requestToken===seq&&!d.committing)$('#btnBookDeleteRefresh').disabled=false;}
+  }
+  async function commitBookDelete(){
+    const d=S.bookDelete;if(!d||d.committing||!d.preview?.can_delete||!d.preview.token)return;
+    d.committing=true;$('#bookDeleteDialog').querySelectorAll('[data-close]').forEach(b=>b.disabled=true);
+    $('#btnBookDeleteCommit').disabled=true;$('#btnBookDeleteRefresh').disabled=true;deleteError('');
+    $('#bookDeleteStatus').textContent='正在删除经确认的正文和全部关联语料，请勿关闭或重复提交…';
+    const token=d.preview.token;d.preview=null;
+    const started=Date.now(),timer=setInterval(()=>{if(d.committing&&S.bookDelete===d)$('#bookDeleteStatus').textContent='正在按照已确认范围清理 · '+Math.floor((Date.now()-started)/1000)+' 秒。请勿重复提交。';},1000);
+    try{
+      const r=await apiRaw(bookDeleteRoute(d.book,'commit'),'POST',{token,confirm:true});
+      clearInterval(timer);
+      if(!r.ok){
+        const info=r.data||{};throw new Error((info.error||info.message||'删除请求未完成')+(info.partial?'（部分清理已进行，请重新核验；勿误认为已全部删除）':''));
+      }
+      const x=r.data;if(!x.ok)throw new Error(x.error||'未获删除完成确认');
+      const a=x.audio||{};
+      $('#bookDeleteSummary').innerHTML='';$('#btnBookDeleteCommit').hidden=true;
+      $('#bookDeleteStatus').textContent='已删除《'+d.book.name+'》'+(x.cleaning_deleted?'及清洗库同一正文':'')+'；释放 '+(a.released_refs||0)+' 个已授权引用。';
+      if(x.cleanup_pending||x.retained_external_files?.length)deleteError([...(x.cleanup_errors||[]),...(x.retained_external_files||[]).map(v=>'保留：'+v)].join('；')||'部分清理待完成，请核对。');
+      else toast('已永久删除电子书及关联语料');
+      await refreshBookDeletionPending();
+      await load(true);
+      if(S.browse){if(String(S.browse.localBookId||'')===String(d.book.id))S.browse.localBookId='';S.browse.books=[];S.browse.localBooks=[];S.browse.detail=null;}
+      if(S.voices?.book?.id===d.book.id){if($('#voicesDialog').open)$('#voicesDialog').close();S.voices=null;}
+    }catch(e){deleteError(e.message);$('#bookDeleteStatus').textContent='删除未获完整成功确认，请重新核验。';await refreshBookDeletionPending();}
+    finally{clearInterval(timer);d.committing=false;$('#bookDeleteDialog').querySelectorAll('[data-close]').forEach(b=>b.disabled=false);$('#btnBookDeleteRefresh').disabled=$('#btnBookDeleteCommit').hidden;}
+  }
+  let pendingBookDeletes=[];
+  async function refreshBookDeletionPending(){
+    try{
+      const result=await api('/api/library/book-deletion/pending');
+      pendingBookDeletes=result.pending||[];
+      const box=$('#bookDeletionPending');box.hidden=!pendingBookDeletes.length;
+      box.innerHTML=pendingBookDeletes.length?'<strong>整书删除暂存待收尾</strong>'+pendingBookDeletes.map(p=>
+        '<div style="display:flex;gap:10px;align-items:center;justify-content:space-between;margin-top:8px"><span style="overflow-wrap:anywhere">'+esc((p.work_id||p.cleanup_id)+'：'+p.reason)+(p.files!=null?'（'+p.files+' 文件 / '+fmtBytes(p.bytes||0)+'）':'')+'</span>'+
+        ((p.can_finalize||p.can_restore)?'<button type="button" class="btn small '+(p.can_restore?'':'danger')+'" data-book-finalize="'+esc(p.cleanup_id)+'" style="white-space:nowrap">'+(p.can_restore?'恢复正文':'重试暂存清理')+'</button>':'')+'</div>').join(''):'';
+    }catch(e){/* Older/remote servers may not provide the local-only recovery list. */}
+  }
+  async function retryBookDeletionStage(key,button){
+    const p=pendingBookDeletes.find(x=>x.cleanup_id===key);if(!p||!(p.can_finalize||p.can_restore))return;
+    if(!confirm(p.can_restore?'恢复经核验的暂存原正文？已合法删除的语料不会恢复。完成后重新预览整书删除。':'清理已确认提交删除后剩余的精确暂存文件？不会删除其它文件。'))return;
+    button.disabled=true;
+    try{
+      const r=await jsonApi('/api/library/book-deletion/finalize','POST',{cleanup_id:p.cleanup_id,stamp:p.stamp,confirm:true,action:p.can_restore?'restore':'finalize'});
+      toast(r.cleanup_pending?'仍有暂存需要核验：'+(r.cleanup_errors||[]).join('；'):r.restored?'已恢复正文，重新预览后可继续删除':'已完成删除暂存收尾',!!r.cleanup_pending);
+      await refreshBookDeletionPending();await load(true);
+    }catch(e){toast('暂存处理未完成：'+e.message,true);}
+    finally{button.disabled=false;}
+  }
   async function onBookAction(ev) {
     const btn = ev.target.closest('[data-act]');
     if (!btn) return;
@@ -2560,33 +2683,7 @@
         toast(msg, warnings.length > 0);
         await load(true);
       } else if (act === 'delete') {
-        if(book.work_id||book.canonical_ref){toast('统一正文删除请前往电子书工作台确认。',true);return;}
-        if (!confirm('永久删除《' + book.name + '》？\n\n' +
-            '会删除这条记录、阅读库专属目录内的电子书和朗读数据（外部文件保留），' +
-            '以及对应的阅读进度和书签。\n\n删除后无法恢复。')) return;
-        const r = await api('/api/library/books/' + encodeURIComponent(id), { method: 'DELETE' });
-        const warnings = (r && r.warnings) || [];
-        toast(
-          warnings.length ? '已移除书目。' + warnings.join('；')
-            : '已删除电子书及其朗读数据',
-          warnings.length > 0
-        );
-        await load(true);
-        await loadRemoteStatus(true);
-        // 本地记录和电子书文件已经删除：清掉「查看朗读服务」里缓存的本地匹配，
-        // 这样服务端那本书会立刻变回「本地没有」，可以重新一键下载。
-        if (S.browse) {
-          if (String(S.browse.localBookId || '') === String(id)) S.browse.localBookId = '';
-          S.browse.books = [];
-          S.browse.localBooks = [];
-          S.browse.detail = null;
-          if ($('#browseDialog').open) await loadBrowseBooks();
-        }
-        if (S.voices && S.voices.book && String(S.voices.book.id) === String(id)) {
-          const voicesDialog = $('#voicesDialog');
-          if (voicesDialog && voicesDialog.open) voicesDialog.close();
-          S.voices = null;
-        }
+        openBookDelete(book);
       }
     } catch (err) {
       toast(err.message, true);
@@ -6173,6 +6270,11 @@
     });
   });
 
+  $('#bookDeletionPending').addEventListener('click',e=>{const b=e.target.closest('[data-book-finalize]');if(b&&!b.disabled)void retryBookDeletionStage(b.dataset.bookFinalize,b);});
+  $('#btnBookDeleteRefresh').addEventListener('click',previewBookDelete);
+  $('#btnBookDeleteCommit').addEventListener('click',commitBookDelete);
+  $('#bookDeleteDialog').addEventListener('cancel',e=>{if(!closeBookDelete())e.preventDefault();});
+  $('#bookDeleteDialog').addEventListener('close',()=>{if(!$('#bookDeleteDialog').open)S.bookDelete?.controller?.abort();});
   // 关闭对话框
   $$('[data-close]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -6180,6 +6282,7 @@
       if (dlg && dlg.id === 'syncDialog' && !closeSyncDialog()) return;
       if (dlg && dlg.id === 'voicesDialog' && !closeVoicesDialog()) return;
       if (dlg && dlg.id === 'browseDialog' && !closeBrowseDialog()) return;
+      if (dlg && dlg.id === 'bookDeleteDialog' && !closeBookDelete()) return;
       if (dlg) dlg.close();
     });
   });
@@ -6190,6 +6293,7 @@
       if (dlg.id === 'syncDialog' && !closeSyncDialog()) return;
       if (dlg.id === 'voicesDialog' && !closeVoicesDialog()) return;
       if (dlg.id === 'browseDialog' && !closeBrowseDialog()) return;
+      if (dlg.id === 'bookDeleteDialog' && !closeBookDelete()) return;
       dlg.close();
     });
   });
@@ -6206,6 +6310,7 @@
   } catch (e) {}
   load();
   loadHealth();
+  void refreshBookDeletionPending();
 
   // 定时静默刷新（有对话框打开时不打断）
   setInterval(() => {

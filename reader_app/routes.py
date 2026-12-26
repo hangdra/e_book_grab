@@ -41,6 +41,36 @@ class ReaderRequest(Handler):
                     from .server import ApiError
                     raise ApiError(403,"请从本机管理页面控制合成服务")
                 return self._send_json(worker.control(self._read_json().get("action")))
+        if path in ("/api/library/book-deletion/pending","/api/library/book-deletion/finalize"):
+            from .server import ApiError
+            from .book_deletion import pending,finalize
+            origin=self.headers.get("Origin")
+            if (self.client_address[0] not in ("127.0.0.1","::1") or
+                (origin and urlsplit(origin).netloc!=self.headers.get("Host")) or
+                (method=="POST" and self.headers.get_content_type()!="application/json")):
+                raise ApiError(403,"请从本机管理页面确认整书删除收尾")
+            if method=="GET" and path.endswith("/pending"):return self._send_json(pending(self.server),cache="no-store")
+            if method=="POST" and path.endswith("/finalize"):return self._send_json(finalize(self.server,self._read_json()),cache="no-store")
+            raise ApiError(405,"不支持的整书删除收尾操作")
+        book_delete=re.fullmatch(r"/api/library/books/([^/]+)/book-delete/(preview|commit)",path)
+        if book_delete:
+            from .server import ApiError
+            from .book_deletion import Gateway
+            key,action=book_delete.groups();origin=self.headers.get("Origin")
+            if (self.client_address[0] not in ("127.0.0.1","::1") or
+                (origin and urlsplit(origin).netloc!=self.headers.get("Host")) or
+                (method=="POST" and self.headers.get_content_type()!="application/json")):
+                raise ApiError(403,"请从本机管理页面明确确认整书删除")
+            guard=self.library.sync_guard
+            if not guard.acquire(timeout=.25):raise ApiError(409,"朗读数据正在处理，请稍后")
+            try:
+                gateway=getattr(self.server,"book_delete_gateway",None)
+                if gateway is None:gateway=self.server.book_delete_gateway=Gateway(self.server)
+            finally:guard.release()
+            key=unquote(key)
+            if method=="GET" and action=="preview":return self._send_json(gateway.preview(key),cache="no-store")
+            if method=="POST" and action=="commit":return self._send_json(gateway.delete(key,self._read_json()),cache="no-store")
+            raise ApiError(405,"不支持的整书删除操作")
         historical_cleanup=re.fullmatch(r"/api/library/books/([^/]+)/historical-audio/(scopes|preview|delete)",path)
         if historical_cleanup:
             from .server import ApiError

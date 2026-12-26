@@ -2698,8 +2698,10 @@ class Database:
             ).fetchone()
         return {key: int(row[key] or 0) for key in row.keys()}
 
-    def delete_book(self, book_id: str) -> bool:
-        with self._connection() as connection:
-            cursor = connection.execute("DELETE FROM books WHERE id = ?", (book_id,))
-            connection.execute("DELETE FROM tasks WHERE book_id = ?", (book_id,))
-            return cursor.rowcount > 0
+    def delete_book(self, book_id: str, *, connection=None) -> bool:
+        if connection is None:
+            with self._connection() as own:
+                return self.delete_book(book_id, connection=own)
+        cursor = connection.execute("DELETE FROM main.books WHERE id = ?", (book_id,))
+        connection.execute("DELETE FROM main.tasks WHERE book_id = ?", (book_id,))
+        return cursor.rowcount > 0

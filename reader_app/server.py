@@ -3773,9 +3773,10 @@ class Library:
 
     def _tts_bytes(self, base: str, path: str, timeout: int = TTS_META_TIMEOUT,
                    limit: int = 64 * 1024 * 1024, method: str = "GET",
-                   payload: dict | bytes | None = None) -> tuple[bytes, dict]:
+                   payload: dict | bytes | None = None, *, allow_redirects: bool = True) -> tuple[bytes, dict]:
         url = base.rstrip("/") + path
         pool_wire="/pool-transfer?" in path
+        strict_pool=pool_wire or "/pool-transfer-v2" in path
         request_started=time.perf_counter() if pool_wire else None
         body = None
         headers = {
@@ -3793,7 +3794,7 @@ class Library:
             # All configured speech services use explicit direct HTTP, not
             # hostname-dependent proxy inference. Exact corpus downloads
             # additionally reject redirects (both LAN and public addresses).
-            opened=direct_urlopen(req,timeout=timeout,allow_redirects=not pool_wire)
+            opened=direct_urlopen(req,timeout=timeout,allow_redirects=allow_redirects and not strict_pool)
             with opened as resp:
                 headers_ready=time.perf_counter() if pool_wire else None
                 data = resp.read(limit + 1)
@@ -3821,8 +3822,11 @@ class Library:
                        limit: int = 64 * 1024 * 1024) -> tuple[bytes, dict]:
         return self._tts_bytes(base, path, timeout=timeout, limit=limit)
 
-    def _tts_get_json(self, base: str, path: str, timeout: int = TTS_META_TIMEOUT) -> dict:
-        data, _ = self._tts_get_bytes(base, path, timeout=timeout)
+    def _tts_get_json(self, base: str, path: str, timeout: int = TTS_META_TIMEOUT, *, strict: bool = False) -> dict:
+        if strict:
+            data, _ = self._tts_bytes(base, path, timeout=timeout, allow_redirects=False)
+        else:
+            data, _ = self._tts_get_bytes(base, path, timeout=timeout)
         return self._tts_decode_json(data)
 
     def _tts_post_json(self, base: str, path: str, payload: dict,
@@ -6900,9 +6904,31 @@ class Library:
         pool,_materialize,_root=_pool_backend(create=True,expected_root=data/"readaloud"/"asset-pool")
         timings={}
         try:
-            writer=ahead.receiver(transfer.ReceiveWriter) if ahead is not None else None
-            rows=transfer.receive(pool,raw,remote_id,remote_index,chapter_md5,voice,
-                                  expected,chapter_index,audio,atomic_write_bytes,writer=writer,metrics=timings)
+            # The controlled 85 Mbps A/B did not establish an end-to-end
+            # improvement from centralizing legacy v1 small packages. Keep
+            # the original v1 writer by default; the explicit experiment
+            # shares the same bounded v2 writer implementation.
+            shared_v1=str(os.environ.get("EBOOK_POOL_V1_SHARED_WRITER") or "").lower() in {"1","true","yes"}
+            session=ahead.receiver(lambda:transfer.shared_receiver(pool)) if ahead is not None and shared_v1 else None
+            writer=ahead.receiver(transfer.ReceiveWriter) if ahead is not None and not shared_v1 else None
+            def admission():
+                if not self._pool_prefetch_allowed(job_id):return False
+                self._assert_pool_sync_revision(job_id,book)
+                return True
+            while True:
+                try:
+                    rows=transfer.receive(pool,raw,remote_id,remote_index,chapter_md5,voice,
+                                          expected,chapter_index,audio,atomic_write_bytes,session=session,writer=writer,
+                                          allowed=admission if session is not None else None,metrics=timings)
+                    break
+                except transfer.ReceiveDeferred:
+                    # A queued package was paused/cancelled before BEGIN. Only
+                    # its job owner may wait for resume; never block the shared
+                    # writer or affect other books.
+                    if not self._job_wait_while_paused(job_id):raise SyncCancelled()
+                    self._assert_pool_sync_revision(job_id,book)
+        except SyncCancelled:
+            raise
         except transfer.ReceiveWriterError as exc:
             self._record_pool_transfer(job_id,failed_persists=1)
             raise ApiError(409,str(exc),{"fatal_pool_transfer":True}) from exc
@@ -7099,6 +7125,23 @@ class Library:
                 )
             voice=str(job.get("variant_id") or "")
             items=job["chapters"]
+            from .pool_download_v2 import execute as download_v2
+            def v2_result(item,result):
+                nonlocal done,skipped,downloaded_chunks
+                done+=1;downloaded_chunks+=as_int(result.get("downloaded_chunks"),0)
+                if result.get("skipped"):skipped+=1
+                self._job_update(job_id,done=done+failed,failed=failed,skipped=skipped,
+                                 downloaded_chunks=downloaded_chunks,current=None)
+            def v2_error(item,exc):
+                nonlocal failed
+                failed+=1
+                self._job_add_error(job_id,as_int(item.get("index"),-1),str(item.get("title") or ""),str(getattr(exc,"message",exc)))
+                self._job_update(job_id,done=done+failed,failed=failed,skipped=skipped,
+                                 downloaded_chunks=downloaded_chunks,current=None)
+            if download_v2(self,job_id,job,book,base,identity,audio,index,chapter_map,items,voice,
+                lambda task:remote_id,voice_id=str(job.get("voice_id") or ""),voice_name=str(job.get("voice_name") or ""),
+                voice_key=voice_key,mode=mode,on_result=v2_result,on_error=v2_error):
+                items=[]
             for pos,item in enumerate(items):
                 if not self._job_wait_while_paused(job_id):
                     status = "cancelled"
@@ -8382,6 +8425,30 @@ class Library:
                 "请更换朗读数据目录，或先删除本地数据再重新下载",
             )
         remaining = list(tasks)
+        from .pool_download_v2 import execute as download_v2
+        def remote_for(task):
+            return str(task.get("book_id") or voice_state.get("synth_book_id") or
+                       (job.get("synth") or {}).get("book_id") or job.get("remote_book_id") or "")
+        def v2_result(task,result):
+            voice_state["done"]=as_int(voice_state.get("done"),0)+1
+            voice_state["downloaded_chunks"]=as_int(voice_state.get("downloaded_chunks"),0)+as_int(result.get("downloaded_chunks"),0)
+            if result.get("skipped"):voice_state["skipped"]=as_int(voice_state.get("skipped"),0)+1
+            if task.get("synth"):voice_state["synth_downloaded"]=as_int(voice_state.get("synth_downloaded"),0)+1
+            if task in remaining:remaining.remove(task)
+            self._refresh_progress(job)
+        def v2_error(task,exc):
+            voice_state["failed"]=as_int(voice_state.get("failed"),0)+1
+            self._job_add_error(job_id,as_int(task.get("index"),-1),str(task.get("title") or ""),str(getattr(exc,"message",exc)))
+            if task in remaining:remaining.remove(task)
+            self._refresh_progress(job)
+        try:
+            if download_v2(self,job_id,job,book,base,identity,audio,index,chapter_map,tasks,
+                    str(voice_state.get("variant_id") or ""),remote_for,
+                    voice_id=str(voice_state.get("voice_id") or ""),voice_name=str(voice_state.get("voice_name") or ""),
+                    voice_key=voice_key,mode=mode,on_result=v2_result,on_error=v2_error):
+                return
+        finally:
+            voice_state["tasks"]=remaining
         ahead=DownloadAhead(lambda:self._pool_prefetch_allowed(job_id))
         try:
             for pos,task in enumerate(tasks):

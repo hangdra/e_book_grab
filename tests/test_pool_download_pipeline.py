@@ -37,6 +37,11 @@ class PoolDownloadPipelineTest(unittest.TestCase):
         self.enterContext(patch.object(lib,"_read_local_sync_index",side_effect=local))
         self.enterContext(patch.object(self.reader,"_pool_backend",return_value=(self.dest,self.assets.materialize_manifest,self.dest.root)))
         self.enterContext(patch.object(lib,"_tts_get_json",return_value=self.detail))
+        # This fixture represents an older peer with the exact v1 endpoint.
+        # The genuine v2 HTTP contract is verified by its dedicated tests.
+        from reader_app import pool_download_v2
+        self.enterContext(patch.object(pool_download_v2,"capabilities",return_value=None))
+        self.enterContext(patch.dict(os.environ,EBOOK_POOL_V1_SHARED_WRITER="0",EBOOK_POOL_TRANSFER_MODE="v1"))
         return lib,job,voice
 
     def run_voice(self,lib,job,voice):

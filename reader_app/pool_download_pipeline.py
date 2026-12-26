@@ -1,4 +1,4 @@
-"""One bounded read-only transport prefetch; all pool writes remain on the job owner."""
+"""One bounded read-only transport prefetch and the job's write session."""
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import time
@@ -42,7 +42,7 @@ class DownloadAhead:
         return future.result()
 
     def receiver(self,factory):
-        """Lazy write session; only the original download owner calls this."""
+        """Lazy write session or shared-writer lease; called by the job owner."""
         if self.closed:raise RuntimeError("download session is closed")
         if self._receiver is None:self._receiver=factory()
         return self._receiver

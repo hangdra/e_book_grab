@@ -32,7 +32,7 @@ flowchart TD
 | 用户要做什么 | 入口 | 规则详情 |
 |---|---|---|
 | 阅读、听书、书签、改句、改章节 | [阅读](http://127.0.0.1:8111/reader) | [阅读与迁移](docs/reader.md) |
-| 导入导出、音色/语料同步、朗读服务、本机合成 | [管理](http://127.0.0.1:8111/manage) | [阅读库](docs/reader.md)、[本机旧语料 Update](docs/local-reader-pool-migration.md) |
+| 导入导出、音色/语料同步、朗读服务、本机合成 | [管理](http://127.0.0.1:8111/manage) | [阅读库](docs/reader.md)、[本机旧语料 Update](docs/local-reader-pool-migration.md)、[局域网大包同步](docs/pool-transfer-v2.md) |
 | 抓取、上传 TXT、清洗、替换、分句预测、推送定稿 | [电子书工作台](http://127.0.0.1:8111/#library) | [工作台](docs/crawler.md)、[替换历史](docs/replacement-history.md) |
 | 选服务、进入批量合成/语料管理/朗读台/音色工坊 | [语料合成](http://127.0.0.1:8111/#synthesis)、[Batch](http://127.0.0.1:8111/tts/batch) | [语料与质检](docs/narration.md)、[性能](docs/tts-performance.md) |
 | 数据结构、消费端协议 | [数据模型](docs/data-model.md)、[统一书籍权威与动态 ID](docs/canonical-books.md) | [Readify 接入](docs/readify-tts.md) |

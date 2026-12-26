@@ -411,14 +411,35 @@ class Shelf(Library):
     def mark_opened(self,book_id):
         return super().mark_opened(self._resolve_reader_id(book_id))
 
+    def _must_have_reader_write_target(self,key):
+        # Keep the common persisted-reader record fast. A canonical-only
+        # projection may not have been materialized yet. Neither route may
+        # resurrect progress/bookmarks for a deleted work or old alias.
+        actual=self._resolve_reader_id(key)
+        doc=read_json_file(self.books_file,{})
+        if any(isinstance(b,dict) and b.get("id")==actual and (not b.get("canonical_ref") or self.canonical_service.db.get_book(b["canonical_ref"])) for b in doc.get("books",[])):
+            return actual
+        if self.canonical_service.db.get_book(actual):return actual
+        raise ApiError(404,"电子书已删除或不存在，未保存阅读状态")
+
     def set_progress(self,payload):
         if self.canonical_service is not None:
-            payload=dict(payload)
-            key=str(payload.get("key") or "")
-            bid=str(payload.get("book_id") or "").removeprefix("lib:")
-            if key.startswith("lib:"):payload["key"]="lib:"+self._resolve_reader_id(key[4:])
-            if bid:payload["book_id"]=self._resolve_reader_id(bid)
+            with self.lock:
+                payload=dict(payload);key=str(payload.get("key") or "")
+                bid=str(payload.get("book_id") or "").removeprefix("lib:")
+                if key.startswith("lib:"):payload["key"]="lib:"+self._must_have_reader_write_target(key[4:])
+                if bid:payload["book_id"]=self._must_have_reader_write_target(bid)
+                return super().set_progress(payload)
         return super().set_progress(payload)
+
+    def merge_bookmarks(self,payload):
+        if self.canonical_service is not None and isinstance(payload,dict):
+            with self.lock:
+                key,bid=self._bookmark_key(payload)
+                if key.startswith("lib:"):self._must_have_reader_write_target(key[4:])
+                if bid:self._must_have_reader_write_target(bid)
+                return super().merge_bookmarks(payload)
+        return super().merge_bookmarks(payload)
 
     def delete_progress(self,key):
         key="lib:"+self._resolve_reader_id(key[4:]) if key.startswith("lib:") else key
@@ -674,8 +695,8 @@ class Shelf(Library):
     def delete_book(self,book_id):
         with self.lock:
             book=self.get_book_raw(book_id)
-            if self._canonical_ref(book):
-                raise ApiError(409,"统一书库中的书请在工作台确认全局删除；此处可删除朗读语料")
+            if self.canonical_service is not None:
+                raise ApiError(409,"整书删除必须从书库管理先核验正文、新旧语料及清洗库归属，再明确确认")
             result=super().delete_book(book_id)
             with self.connection() as db:
                 for table,column in (("shelf_speech","book"),("shelf_sentence_audio","book"),
@@ -1188,7 +1209,13 @@ def audio_sentences(body):
     return tuple(bookid.chapter_sentences({"text": body}))
 
 
-def sentence_audio(shelf, narration, key, data):
+def sentence_audio(shelf,narration,key,data):
+    from .book_deletion import audio_access
+    with audio_access(shelf,key):
+        return _sentence_audio(shelf,narration,key,data)
+
+
+def _sentence_audio(shelf, narration, key, data):
     """Only the server's registered speech endpoints can receive library text."""
     from copy import copy
     from ebook_crawler.errors import ApiError as SpeechError
