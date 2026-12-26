@@ -41,6 +41,30 @@ class ReaderRequest(Handler):
                     from .server import ApiError
                     raise ApiError(403,"请从本机管理页面控制合成服务")
                 return self._send_json(worker.control(self._read_json().get("action")))
+        historical_cleanup=re.fullmatch(r"/api/library/books/([^/]+)/historical-audio/(scopes|preview|delete)",path)
+        if historical_cleanup:
+            from .server import ApiError
+            from .historical_audio_cleanup import Gateway
+            key,action=historical_cleanup.groups()
+            if action in ("preview","delete"):
+                origin=self.headers.get("Origin")
+                if (self.client_address[0] not in ("127.0.0.1","::1") or
+                    (origin and urlsplit(origin).netloc!=self.headers.get("Host")) or
+                    (method=="POST" and self.headers.get_content_type()!="application/json")):
+                    raise ApiError(403,"请从本机管理页面明确确认历史语料清理")
+            # This service-specific instance owns one-time previews, not
+            # user data. No shared Reader writer is held on state lookups.
+            guard=self.library.sync_guard
+            if not guard.acquire(blocking=False):raise ApiError(409,"朗读数据正在处理，请稍后")
+            try:
+                gateway=getattr(self.server,"historical_cleanup_gateway",None)
+                if gateway is None:gateway=self.server.historical_cleanup_gateway=Gateway(self.library)
+            finally:guard.release()
+            key=unquote(key)
+            if method=="GET" and action=="scopes":return self._send_json(gateway.scopes(key),cache="no-store")
+            if method=="GET" and action=="preview":return self._send_json(gateway.preview(key,query.get("scope_id")),cache="no-store")
+            if method=="POST" and action=="delete":return self._send_json(gateway.delete(key,self._read_json()),cache="no-store")
+            raise ApiError(405,"不支持的历史语料清理操作")
         migration = re.fullmatch(r"/api/library/books/([^/]+)/audio-migration(?:/(stop))?", path)
         if path == "/api/library/audio-migration" or migration:
             from .server import ApiError

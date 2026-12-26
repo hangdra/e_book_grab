@@ -172,6 +172,10 @@ def _cached(shelf,key,signature,*,read_only=False,payload_sizes=False,snapshot=N
             value=json.loads(row[0]);token=json.loads(row[1]) if row[1] else None
             deps=json.loads(row[2]);token_json=row[1]
             if not isinstance(value,dict) or not isinstance(deps,list):return None
+            if value.get("historical_scope") is True and value.get("known") is False and token is None and not deps:
+                # Only the unchanged index's incompatible identity is cached,
+                # never old audio validity, coverage or size.
+                return value
             if "known" in value and value["known"] is not True:return None
             if token is not None:
                 new=journal.current(token["db"][0],token,deps,timeout=.05 if read_only else 2)
@@ -402,6 +406,16 @@ def _compute_variant(shelf,book,content,audio,key,snapshot,folder,signature,cach
             if snapshot["safe"]:_persist(shelf,cache_key,signature,base,None,[])
             return base
     if yield_check is not None:yield_check()
+    if "index.json" in names and content.get("book_md5"):
+        candidate=srv.read_json_file(folder/"index.json",None)
+        digest=candidate.get("book_md5") if isinstance(candidate,dict) else None
+        if isinstance(digest,str) and srv.re.fullmatch(r"[0-9a-f]{32}",digest) and digest!=content["book_md5"]:
+            # A different explicit geometry cannot contribute to current
+            # coverage. Do not validate old BLOB refs just to exclude it.
+            base.update(known=False,historical_scope=True,error="历史朗读索引属于不同分句版本")
+            if snapshot["safe"] and folder_snapshot(folder,exclude_voices=key=="legacy")["signature"]==snapshot["signature"]:
+                _persist(shelf,cache_key,signature,base,None,[])
+            return base
     valid,token,deps,verified,reason,raw_sizes=_virtual(folder,names,yield_check=yield_check,payload_sizes=payload_sizes)
     if yield_check is not None:yield_check()
     base["known"]=verified;base["error"]=reason
@@ -409,7 +423,7 @@ def _compute_variant(shelf,book,content,audio,key,snapshot,folder,signature,cach
     except srv.ApiError as exc:
         # A physical old-version corpus exists, but cannot be counted towards
         # the current geometry. Failed/incompatible index is never cached.
-        base.update(known=False,error=exc.message)
+        base.update(known=False,error=exc.message,historical_scope=exc.extra.get("historical_scope") is True)
         return base
     base["voice"]={"key":key,"voice_id":str(index.get("voice_id") or ""),"voice_name":str(index.get("voice_name") or "")}
     chapter_rows=index.get("chapters") or []
@@ -483,7 +497,7 @@ def inspect(shelf,book,content,audio=None,*,cache_only=False,defer_writers=False
         except (OSError,TypeError,ValueError):pass
     snapshots,exists=audio_snapshots(audio)
     expected=shelf._expected_chapter_sentences(content)
-    union={ix:[] for ix in expected};voice_rows={};full_voice=None;maps={};verified_maps={};errors=[];hits=misses=0
+    union={ix:[] for ix in expected};voice_rows={};full_voice=None;maps={};verified_maps={};errors=[];current_errors=[];historical_keys=[];hits=misses=0
     data_keys=[];duration=0;has_index=False;size_records=[];size_missing=False;size_pending=False
     need_records=payload_sizes and sum(any(srv.CHUNK_JSON_RE.fullmatch(n) for n in snap["names"]) or "index.json" in snap["names"] for snap in snapshots.values())>1
     for key,snap in snapshots.items():
@@ -497,10 +511,21 @@ def inspect(shelf,book,content,audio=None,*,cache_only=False,defer_writers=False
             size=v.get("_pool_size")
             if size is None or not v.get("known"):size_missing=True
             else:size_records.append(size)
-        if not v.get("known"):errors.append(str(v.get("error") or "朗读统计未核验"))
+        if not v.get("known"):
+            error=str(v.get("error") or "朗读统计未核验");errors.append(error)
+            if v.get("historical_scope"):historical_keys.append(key)
+            else:current_errors.append(error)
         if v.get("local_map"):
             m=v["local_map"];maps[key]=dict(m,chapters={int(k):n for k,n in m["chapters"].items()},details={int(k):n for k,n in m["details"].items()})
-            if v.get("known"):verified_maps[key]=maps[key]
+            if v.get("known"):
+                verified_maps[key]=maps[key]
+                # Cached variants already contain exact covered intervals.
+                # The old and new chunk grid lengths are not comparable.
+                for ix,detail in maps[key]["details"].items():
+                    want=expected.get(ix)
+                    covered=shelf._covered_sentence_count([tuple(x) for x in v["intervals"].get(str(ix),[])])
+                    detail.update(expected_sentences=want,covered_sentences=min(covered,want) if want is not None else None,
+                                  complete=bool(want is not None and covered>=want))
         if not v.get("voice"):continue
         chapter_results={};full=bool(expected and sum(expected.values())>0 and v.get("known"))
         for ix,want in expected.items():
@@ -550,7 +575,8 @@ def inspect(shelf,book,content,audio=None,*,cache_only=False,defer_writers=False
     return dict(exists=exists,size=loose_size+sum(s["size"] for s in snapshots.values()),directory_audio_bytes=loose_audio_bytes+sum(s.get("audio_bytes",0) for s in snapshots.values()),**size_summary,has_data=bool(data_keys),has_index=has_index,
                 legacy_data="legacy" in data_keys,voice_dirs=[k.split("/",1)[1] for k in data_keys if k!="legacy"],
                 duration_ms=duration,coverage=dict(full_cover=full_cover,full_voice=full_voice,voices=voice_rows),
-                local_map=maps,verified_local_map=verified_maps,payload_sizes_pending=size_pending,known=not errors,errors=errors,hits=hits,misses=misses)
+                local_map=maps,verified_local_map=verified_maps,payload_sizes_pending=size_pending,known=not errors,errors=errors,
+                current_known=bool(content.get("book_md5")) and not current_errors,current_errors=current_errors,historical_keys=historical_keys,hits=hits,misses=misses)
 
 def migration_inventory(shelf,book,books,inventory):
     from .local_pool_migration import _root,_deps

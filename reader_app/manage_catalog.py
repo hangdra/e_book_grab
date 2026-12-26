@@ -241,7 +241,9 @@ def _compute_detail(shelf,key,scope,*,cache_only):
         if needs_persist:_confirm_summaries(shelf,{key:header},result)
         if result[0]["detail_state"]=="ready":
             remember_card(shelf,public)
-            public["_local_matrix"]={"map":captured.get("verified_local_map",{}),"known":captured.get("known",False),"errors":captured.get("errors",[])}
+            public["_local_matrix"]={"map":captured.get("verified_local_map",{}),"known":captured.get("current_known",captured.get("known",False)),
+                                     "errors":captured.get("current_errors",captured.get("errors",[])),"historical_keys":captured.get("historical_keys",[]),
+                                     "all_scopes_known":captured.get("known",False)}
             if cache_only and captured.get("payload_sizes_pending"):public["_size_pending"]=True
         return result[0]
     except CachePending:

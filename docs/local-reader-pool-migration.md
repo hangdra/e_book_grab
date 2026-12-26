@@ -105,3 +105,5 @@ flowchart TD
 总耗时降低68.1%，吞吐约3.13倍。额外长短样本完整端到端：68.76秒10句 1.833→0.604秒；329.48秒10句 5.445→2.379秒。为保守覆盖长尾，当前预览估算改为0.014秒/原句 + 0.0068秒/源音频秒，再提供×1.8上界；《昆仑》74.85小时、18,347原句预计约35–63分钟，实际全书运行尚未做，不能当成保证。
 
 新增回归：`python -B -m unittest tests.test_migration_codec_batch tests.test_local_reader_migration tests.test_asset_pool tests.test_corpus_transfer -q`，Mac 23项22通过、1跳过（Mac Reader-only无FastAPI），7.973秒。实测编码期间第二SQL写事务可用、热/冷解码一致、损坏BLOB即使有热缓存仍拒绝、批失败独立回退、错误验证零入库、精确重复资产无额外codec和BLOB、原Update双索引及安全移除不回退。
+
+Update 完成后，如果不再需要旧分句朗读，可从管理页历史版本区域单独预览并确认清理；确切删除规则和共享引用保护见 [历史朗读范围清理](historical-audio-cleanup.md)。系统不会未确认自动丢弃只属于旧分句的内容。

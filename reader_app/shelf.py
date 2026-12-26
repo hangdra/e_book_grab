@@ -894,7 +894,7 @@ class Shelf(Library):
             logging.getLogger(__name__).warning("Canonical reader metadata mirror update failed",exc_info=True)
         return result
 
-    def adopt_remote_split(self,book,remote):
+    def adopt_remote_split(self,book,remote,*,expected_revision=None):
         """Stable work, exact same raw source; update only pinned geometry and isolate media."""
         from ebook_crawler.canonical import install_split_contract
         from . import split_contract
@@ -902,6 +902,8 @@ class Shelf(Library):
         with self.sync_guard,self.lock:
             if self._running_sync_jobs_locked() or self._queued_sync_jobs_locked():raise ApiError(409,"已有同步任务，暂不能更新分句")
             before=self._snapshot_for(book)
+            if expected_revision is not None and before["revision"]!=expected_revision:
+                raise ApiError(409,"本地正文或分句版本已经变化，请重新核验")
             try:proof=split_contract.validate(before["text"].encode("utf8"),remote)
             except (ValueError,TypeError,KeyError,UnicodeError) as exc:raise ApiError(409,str(exc)) from exc
             if proof["book_id"]==before["book_id"]:return False

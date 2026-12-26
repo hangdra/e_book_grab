@@ -163,7 +163,7 @@ def _local_cells(shelf,book,chapters,local,identity):
     from .manage_catalog import details
     try:
         stats=inspect(shelf,dict(book,content=identity),identity,cache_only=True)
-        data=stats.get("verified_local_map",{});known=bool(stats["known"]);errors=stats.get("errors",[])
+        data=stats.get("verified_local_map",{});known=bool(stats.get("current_known",stats["known"]));errors=stats.get("current_errors",stats.get("errors",[]))
         local["local_stats_state"]="ready" if known else "unverified"
     except CachePending:
         # The remote matrix must not wait on a large local corpus cold check.
@@ -175,7 +175,11 @@ def _local_cells(shelf,book,chapters,local,identity):
     for chapter in chapters:
         idx=chapter.get("local_index")
         chapter["local_stats_known"]=known
-        chapter["local_voices"]=[dict(info["voice"],chunks=info["chapters"][idx]) for info in data.values() if idx in info["chapters"] and int(info["chapters"][idx])>0]
+        chapter["local_voices"]=[dict(info["voice"],chunks=info["chapters"][idx],
+            complete=info.get("details",{}).get(idx,{}).get("complete") is True,
+            covered_sentences=info.get("details",{}).get(idx,{}).get("covered_sentences"),
+            expected_sentences=info.get("details",{}).get(idx,{}).get("expected_sentences"))
+            for info in data.values() if idx in info["chapters"] and int(info["chapters"][idx])>0]
     local["local_voices"]=[dict(info["voice"],chapters=len(info["chapters"])) for info in data.values()];local["local_stats_known"]=known
     if errors:local["error"]="本地朗读数据读取不完整："+errors[0][:200]
 

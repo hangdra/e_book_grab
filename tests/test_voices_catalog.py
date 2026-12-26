@@ -129,7 +129,10 @@ class VoicesCatalogTests(ApiTestBase):
                     c.until("document.querySelector('#voicesChapterData').textContent.includes('测试音色')")
                     c.js("document.querySelector('#voicesDialog [data-close]').click()")
                     c.until("!document.querySelector('#voicesDialog').open");c.js("document.querySelector('.book-card [data-act=view-audio]').click()")
-                    c.until("document.querySelector('#voicesChapterData').textContent.includes('测试音色')");c.js("document.querySelector('[data-voices-tab=voice]').click()")
+                    try:c.until("document.querySelector('#voicesChapterData').textContent.includes('测试音色')")
+                    except AssertionError:
+                        print('reopened modal diagnostics',c.errors,c.js("JSON.stringify({open:document.querySelector('#voicesDialog').open,note:document.querySelector('#voicesNote').textContent,data:document.querySelector('#voicesChapterData').textContent,err:document.querySelector('#voicesError').textContent,count:document.querySelector('#voicesChapterCount').textContent})"),flush=True);raise
+                    c.js("document.querySelector('[data-voices-tab=voice]').click()")
                     time.sleep(.2);self.assertEqual(len(calls),1);release.set()
                     c.until("document.querySelector('#voicesNote').textContent.includes('远端测试失败')")
                     c.js("document.querySelector('[data-voices-tab=chapter]').click()")

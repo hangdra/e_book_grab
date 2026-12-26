@@ -2762,7 +2762,7 @@ class Library:
             index = self._scan_corpus_index(book, corpus_dir, key, verified_virtual_names=verified_virtual_names)
         expected=(book.get("content") or {}).get("book_md5") or book.get("book_md5")
         stored=index.get("book_md5")
-        if expected and stored and stored!=expected:raise ApiError(409,"朗读索引属于不同分句版本，禁止播放")
+        if expected and stored and stored!=expected:raise ApiError(409,"朗读索引属于不同分句版本，禁止播放",{"historical_scope":bool(re.fullmatch(r"[0-9a-f]{32}",str(stored)))})
         if book.get("remote_split") and expected and (not stored or index.get("book_id")!=(book.get("content",{}).get("book_id_candidate") or book.get("book_id"))):raise ApiError(409,"朗读索引不属于当前分句合同，禁止播放")
         index.setdefault("name", book.get("name"))
         index["voice_key"] = key
@@ -4304,7 +4304,10 @@ class Library:
             identity=(header or {}).get("identity") if ready and header is not None else None
             if not identity:identity,identity_error=self.corpus_identity_for_book(book,refresh=refresh)
             else:identity_error=""
-            identity=identity or {};book=dict(book,content=identity)
+            identity=dict(identity or {})
+            if header is not None and ready and identity.get("book_md5")==header.get("book_md5"):
+                identity.setdefault("book_id_candidate",header.get("book_id"))
+            book=dict(book,content=identity)
             stats=inspect(self,book,identity)
             local_map=stats.get("verified_local_map",{})
             public=_public(self,book,header,bool(identity),{},scan=True,stats_precomputed=stats)
@@ -4569,6 +4572,30 @@ class Library:
                     "服务端命中的是章节 md5（整本书内容不完全一致），只下载能按章节 md5 对上的章节。"
                 )
 
+        # Only a read-only, exact raw-source contract proof can permit a
+        # later explicit upgrade. Matching a title or old text MD5 alone is
+        # never authority to download by chapter position.
+        future_chapters={}
+        if (_modal_context is not None and source_matched and payload["remote"]["available"]
+                and remote_book.get("book_id") and remote_book.get("md5") != book_md5):
+            rid=str(remote_book["book_id"]);upgrade={"available":False,"book_id":rid,"book_md5":str(remote_book.get("md5") or "")}
+            try:
+                from .split_contract import validate
+                if not getattr(self,"_canonical_ref",lambda b:False)(book):raise ValueError("本地书籍暂无规范SQL正文")
+                before=self._snapshot_for(book)
+                if before["book_md5"]!=book_md5:raise ValueError("本地正文已变化，请刷新")
+                contract=self._remote_split_contract(base,rid)
+                if contract.get("book_id")!=rid or contract.get("book_md5")!=upgrade["book_md5"]:raise ValueError("远端分句合同与所选书目不一致")
+                proof=validate(before["text"].encode("utf8"),contract)
+                if int(proof["contract"]["splitter_version"])<as_int(identity.get("splitter_version"),0):
+                    raise ValueError("远端分句规则旧于本机，不自动降级；可在远端按本机当前版本合成")
+                future_chapters={int(ch["index"]):ch for ch in proof["summary"]["chapters"]}
+                upgrade.update(available=True,revision=proof["remote_revision"],source_sha256=proof["source_sha256"],local_revision=before["revision"])
+            except ApiError as exc:
+                upgrade["reason"]=str(self._matrix_remote_error(exc,"GET",f"/api/v1/reader/books/{quote(rid,safe='')}/split-contract"))
+            except (ValueError,KeyError,TypeError,UnicodeError) as exc:upgrade["reason"]=str(exc)
+            payload["remote"]["split_upgrade"]=upgrade
+
         # 章节 = 电子书章节 + 本地语料里出现过的章节（电子书暂时不可访问时也能管理）
         chapter_seeds: dict[int, dict] = {}
         for row in local_chapters:
@@ -4603,7 +4630,9 @@ class Library:
         for local_index in sorted(chapter_seeds):
             local = chapter_seeds[local_index]
             md5 = str(local.get("md5") or "")
-            remote_entry = chapter_map.get(md5)
+            future=future_chapters.get(local_index)
+            target_md5=str(future["md5"]) if future else md5
+            remote_entry = chapter_map.get(target_md5)
             cells: list[dict] = []
             local_cells: list[dict] = []
             if remote_entry:
@@ -4637,6 +4666,9 @@ class Library:
                         "voice_id": str(voice.get("voice_id") or ""),
                         "voice_name": str(voice.get("voice_name") or ""),
                         "chunks": int(chunks),
+                        "covered_sentences": detail.get("covered_sentences"),
+                        "expected_sentences": detail.get("expected_sentences"),
+                        "complete": detail.get("complete") is True,
                         "bytes": as_int(detail.get("bytes"), 0),
                         "duration_ms": as_int(detail.get("duration_ms"), 0),
                         "sample": str(detail.get("sample") or ""),
@@ -4653,12 +4685,14 @@ class Library:
                     "volume_title": str(local.get("volume_title") or ""),
                     "remote": (
                         {
-                            "matched": True,
+                            "matched": target_md5==md5,
+                            "upgrade_match": bool(future and target_md5!=md5),
+                            "target_md5":target_md5,
                             "remote_index": remote_entry["index"],
                             "title": remote_entry["title"],
                         }
                         if remote_entry
-                        else {"matched": False, "remote_index": None, "title": ""}
+                        else {"matched": False,"upgrade_match":bool(future),"target_md5":target_md5,"remote_index":None,"title":""}
                     ),
                     "local": local_cells,
                     "voices": cells,
@@ -4711,6 +4745,7 @@ class Library:
                     "name": str(item.get("name") or ""),
                     "source": str(item.get("source") or ""),
                     "engine_hint": str(item.get("engine_hint") or ""),
+                    "server_catalog": True,
                     "status": str(item.get("status") or ""),
                     "attributes": item.get("attributes") or {},
                     "server": {
@@ -5431,18 +5466,26 @@ class Library:
     def _remote_split_contract(self,base,remote_id):
         return self._tts_get_json(base,f"/api/v1/reader/books/{quote(remote_id,safe='')}/split-contract")
 
-    def _ensure_remote_split(self,book,base,remote_id,status=None):
+    def _ensure_remote_split(self,book,base,remote_id,status=None,*,expected_upgrade=None):
         """Before download, upgrade only an exact same-source pinned split contract."""
         local,note=self.identity_for_book(book)
         if not local.get("book_md5"):raise ApiError(409,note or "本地书籍正文指纹不可用")
         status=status or self._tts_get_json(base,f"/api/v1/reader/books/{quote(remote_id,safe='')}/status")
         actual=str(status.get("book_md5") or status.get("md5") or "");current_id=str(local.get("book_id_candidate") or "")
+        if expected_upgrade is not None and (remote_id!=expected_upgrade.get("book_id") or actual!=expected_upgrade.get("book_md5")):
+            raise ApiError(409,"远端分句版本已经变化，请重新核验")
         if actual==local["book_md5"] and (remote_id==current_id or status.get("id_version")!=2):return False
         if not actual:raise ApiError(409,"远端没有可验证的整书分句MD5")
         remote=self._remote_split_contract(base,remote_id)
         if remote.get("book_id")!=remote_id or remote.get("book_md5")!=actual:raise ApiError(409,"远端分句合同与选中书目不一致")
         adopt=getattr(self,"adopt_remote_split",None)
         if not adopt:raise ApiError(409,"本地书库无法保存版本化分句，请更新程序")
+        if expected_upgrade is not None:
+            if any(remote.get(k)!=expected_upgrade.get(k) for k in ("revision","source_sha256")):
+                raise ApiError(409,"远端分句合同已经变化，请重新核验")
+            if as_int((remote.get("book_id_contract") or {}).get("splitter_version"),0)<as_int(local.get("splitter_version"),0):
+                raise ApiError(409,"远端分句规则旧于本机，不自动降级")
+            return adopt(book,remote,expected_revision=expected_upgrade.get("local_revision"))
         return adopt(book,remote)
 
     def download_all_from_service(self, service_id: str,
@@ -5763,7 +5806,7 @@ class Library:
         return key, target, voice_id, voice_name
 
     def _read_local_sync_index(self, book: dict, create: bool = False,
-                               voice_id: str = "", voice_name: str = "", edition_md5: str = ""):
+                               voice_id: str = "", voice_name: str = "", edition_md5: str = "", variant_id: str = ""):
         """读取目标音色的本地索引。
 
         返回 ``(index, 是否有 index.json, 目标语料目录, 目录内文件名集合, 语料 key)``。
@@ -5792,14 +5835,26 @@ class Library:
         audio_files: set[str] = set()
         if edition_md5 and voice_id:
             # Never overwrite a previous edition, even when chapter positions coincide.
-            prior = read_json_file(audio / "index.json", {}).get("book_md5")
-            if prior and prior != edition_md5:
-                token = hashlib.sha256((voice_id + ":" + edition_md5).encode()).hexdigest()[:32]
-                voice_key = f"{VOICES_DIRNAME}/edition-{token}"
-                audio = self._corpus_dir(audio_root, voice_key)
-                index["voice_key"] = voice_key
-                if create:
-                    audio.mkdir(parents=True, exist_ok=True)
+            def compatible(folder):
+                prior=read_json_file(folder/"index.json",{})
+                if not prior:
+                    # No index and no audio/sidecar: empty native namespace.
+                    return not (folder/"index.json").is_file() and not (folder.is_dir() and self._legacy_has_data(folder))
+                return (prior.get("book_md5")==edition_md5 and not prior.get("migration_policy")
+                        and (not variant_id or prior.get("variant_id")==variant_id))
+            if not compatible(audio):
+                # Migration creates one chunk per current sentence; different
+                # variants/editions may also use separate native grids. Never
+                # overwrite their positions under one shared index.
+                seed=voice_id+":"+edition_md5
+                for candidate in (seed,seed+":"+variant_id):
+                    token=hashlib.sha256(candidate.encode()).hexdigest()[:32]
+                    voice_key=f"{VOICES_DIRNAME}/edition-{token}"
+                    audio=self._corpus_dir(audio_root,voice_key)
+                    if compatible(audio):break
+                else:raise ApiError(409,"目标朗读目录已有其它分句/音色版本或迁移语料，禁止覆盖")
+                index["voice_key"]=voice_key
+                if create:audio.mkdir(parents=True,exist_ok=True)
         if audio.is_dir():
             try:
                 audio_files = self._corpus_audio_files(audio)
@@ -7183,7 +7238,10 @@ class Library:
                 )
                 if isinstance(row, dict)
             ]
-            if candidate.get("book_id") and remote_md5s == local_md5s:
+            exact_id=str(identity.get("book_id_candidate") or "")
+            if (candidate.get("book_id") and remote_md5s == local_md5s
+                    and str(candidate.get("md5") or "")==book_md5
+                    and (not exact_id or candidate["book_id"]==exact_id)):
                 result = {
                     "book_id": str(candidate["book_id"]),
                     "md5": str(candidate.get("md5") or book_md5),
@@ -7211,11 +7269,8 @@ class Library:
         )
         remote_book_id = str(status.get("book_id") or book_id)
         remote_md5 = str(status.get("md5") or book_md5)
-        if remote_md5 != book_md5:
-            LOG.warning(
-                "服务端登记后的 book_md5 与本地不一致（%s != %s），以服务端为准",
-                remote_md5, book_md5,
-            )
+        if remote_md5 != book_md5 or remote_book_id != book_id:
+            raise ApiError(409,"远端登记的书籍ID或分句MD5与本机当前版本不一致，禁止合成；请确认远端版本已更新")
         result = {"book_id": remote_book_id, "md5": remote_md5, "registered": True}
         job["synth"] = result
         self._remember_remote_book(book, base, result)
@@ -7324,7 +7379,19 @@ class Library:
         remote_info=corpora.get("remote") or {};base=normalize_service_url(self._service_raw(service_id).get("url"))
         requested_remote=clean_text(payload.get("remote_book_id"),120);candidate=requested_remote or str(remote_info.get("book_id") or "")
         matched=set(remote_info.get("matched_by") or [])
-        if candidate and (requested_remote or matched & {"file_md5","text_md5","book_md5","remote_book_md5"}):
+        upgrade=payload.get("remote_upgrade")
+        if payload.get("modal_geometry"):
+            # A modal may use verified matching chapters without adopting a
+            # different edition. Upgrade requires explicit user agreement
+            # and the exact contract pinned by the read-only preview.
+            if upgrade is not None:
+                if not isinstance(upgrade,dict) or payload.get("confirm_upgrade") is not True:
+                    raise ApiError(409,"请先确认远端分句升级")
+                if not all(isinstance(upgrade.get(k),str) and upgrade[k] for k in ("book_id","book_md5","revision","source_sha256","local_revision")):
+                    raise ApiError(409,"远端分句升级证明不完整，请刷新")
+                if self._ensure_remote_split(book,base,upgrade["book_id"],expected_upgrade=upgrade):
+                    book=self.get_book_raw(book_id);corpora=self.readaloud_corpora(book_id,service_id);identity=corpora.get("identity") or {}
+        elif candidate and (requested_remote or matched & {"file_md5","text_md5","book_md5","remote_book_md5"}):
             if self._ensure_remote_split(book,base,candidate):
                 book=self.get_book_raw(book_id);corpora=self.readaloud_corpora(book_id,service_id);identity=corpora.get("identity") or {}
         if not identity.get("book_md5") or not identity.get("chapters"):
@@ -7397,6 +7464,8 @@ class Library:
             if effective_voice_id in seen_voice_ids:
                 raise ApiError(400, f"音色「{effective_voice_id}」选重了")
             seen_voice_ids.add(effective_voice_id)
+            if payload.get("modal_geometry") and not chosen and not catalog.get(effective_voice_id,{}).get("server_catalog"):
+                raise ApiError(409,"所选音色在远端目录中不可用，请刷新音色列表")
 
             selected = self._parse_chapter_selection(item, local_chapters)
             local_keys = local_voice_keys.get(effective_voice_id, set())
@@ -7422,20 +7491,19 @@ class Library:
                 )
                 if cell_remote_index < 0 and remote_index is not None:
                     cell_remote_index = int(remote_index)
-                local_chunks = 0
+                local_complete = False
                 for local_cell in (chapter_row or {}).get("local") or []:
                     if not isinstance(local_cell, dict):
                         continue
                     if (str(local_cell.get("voice_id") or "") != effective_voice_id
                             and str(local_cell.get("key") or "") not in local_keys):
                         continue
-                    local_chunks = max(
-                        local_chunks, as_int(local_cell.get("chunks"), 0)
-                    )
+                    local_complete |= local_cell.get("complete") is True
                 chunks_done = as_int(cell.get("chunks_done"), 0) if cell else 0
                 chunks_total = as_int(cell.get("chunks_total"), 0) if cell else 0
-                if not resync_mode and chunks_total > 0 and local_chunks >= chunks_total:
-                    # 本地已经拿齐这一章；即使服务端只合成了部分，也不用再合成/下载。
+                if not resync_mode and local_complete:
+                    # Verified coverage is in exact current sentence positions,
+                    # independent of migration/remote chunk layout.
                     continue
                 remote_complete = bool(
                     cell
@@ -7443,14 +7511,11 @@ class Library:
                     and chunks_done > 0
                     and self._remote_cell_complete(cell)
                 )
-                expected_chunks = (
-                    chunks_done if resync_mode
-                    else max(0, chunks_done - local_chunks)
-                )
+                # Candidate remote chunk count, not subtracting unrelated local
+                # chunk grids. The destination's own verified manifest geometry
+                # is checked by the actual download loop before fetching.
+                expected_chunks = chunks_done
                 if remote_complete:
-                    if not resync_mode and local_chunks >= chunks_done:
-                        # 本地已经包含服务端当前的全部已合成块。
-                        continue
                     tasks.append(
                         {
                             "index": chapter_index,
@@ -7471,7 +7536,7 @@ class Library:
                 elif download_only or resync_mode:
                     # 仅下载 / 重新同步：服务端已有一部分音频也照样下载，但不合成缺失章节。
                     if (cell and cell_remote_index >= 0
-                            and chunks_done > (0 if resync_mode else local_chunks)):
+                            and chunks_done > 0):
                         tasks.append(
                             {
                                 "index": chapter_index,
@@ -8301,6 +8366,7 @@ class Library:
             voice_id=str(voice_state.get("voice_id") or ""),
             voice_name=str(voice_state.get("voice_name") or ""),
             edition_md5=identity.get("book_md5", ""),
+            variant_id=str(voice_state.get("variant_id") or ""),
         )
         voice_state["voice_key"] = voice_key
         voice_state["dir_abs"] = str(audio)

@@ -29,7 +29,12 @@ def _context(shelf,key):
         identity=shelf._cached_identity(row)
         _,sig=shelf._public_book_signature(row)
         if not sig or not identity or int(identity.get("file_size") or -1)!=sig[0]:identity=None
-    identity=identity or {}
+    identity=dict(identity or {})
+    if header is not None and identity.get("book_md5") and identity.get("book_md5")==header.get("book_md5"):
+        # The raw canonical snapshot and compact SQL header may expose
+        # book_id_candidate differently. The content ID itself is authoritative
+        # and must not change a geometry token just because a read warmed it.
+        identity["book_id_candidate"]=header.get("book_id") or identity.get("book_id_candidate")
     chapters=[{k:x.get(k) for k in _FIELDS} for x in identity.get("chapters") or [] if isinstance(x,dict)]
     public=catalog._public(shelf,row,header,bool(identity),{},scan=False)
     revision=(header or {}).get("revision") or row.get("revision")
@@ -64,7 +69,9 @@ def _local_view(public,identity,chapters,matrix,*,known,previous):
             detail=(info.get("details") or {}).get(ix) or {}
             group["local"]["chapters"]+=1
             local_chapters.setdefault(int(ix),[]).append(dict(**voice,chunks=int(n),bytes=as_int(detail.get("bytes"),0),
-                 duration_ms=as_int(detail.get("duration_ms"),0),sample=str(detail.get("sample") or ""),chapter_md5=detail.get("md5")))
+                 duration_ms=as_int(detail.get("duration_ms"),0),sample=str(detail.get("sample") or ""),chapter_md5=detail.get("md5"),
+                 verified=not previous,covered_sentences=detail.get("covered_sentences"),expected_sentences=detail.get("expected_sentences"),
+                 complete=detail.get("complete") is True and not previous))
     out=[]
     for row in chapters:
         ix=as_int(row.get("index"),-1)
@@ -73,7 +80,9 @@ def _local_view(public,identity,chapters,matrix,*,known,previous):
     local=dict(voices=local_voices,has_data=bool(local_voices),bytes=public.get("audio_directory_bytes",public.get("audio_size")),
                duration_ms=public.get("audio_duration_ms"),pool_logical_bytes=public.get("audio_pool_logical_bytes"),pool_unique_bytes=public.get("audio_pool_unique_bytes"))
     return dict(book=public,identity={**identity,"chapters":chapters},chapters=out,local=local,local_stats_known=known and not previous,
-                local_previous=previous,local_error="；".join((matrix or {}).get("errors",[])[:2]),voices=[],available_voices=list(by_voice.values()),
+                local_previous=previous,local_proof_ready=not previous,all_scopes_known=bool((matrix or {}).get("all_scopes_known",known)),
+                historical_scope_count=len((matrix or {}).get("historical_keys",[])),
+                local_error="；".join((matrix or {}).get("errors",[])[:2]),voices=[],available_voices=list(by_voice.values()),
                 remote=dict(available=False,pending=True,book_id=""),registration={},warnings=[],error="")
 
 

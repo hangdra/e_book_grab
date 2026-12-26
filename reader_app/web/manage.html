@@ -487,6 +487,13 @@
   }
   .voices-col{ display:flex; flex-direction:column; min-height:0; min-width:0; }
   .voices-col-head{ margin:0 0 6px; }
+  #voicesHistoryPanel{flex:1 1 0;min-height:250px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:8px;scrollbar-gutter:stable;}
+  .history-scope{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;padding:12px 10px;border-bottom:1px solid var(--line);}
+  .history-scope:last-child{border-bottom:none;}
+  .history-scope strong{display:block;font-size:13px;margin-bottom:4px;}
+  .history-scope small{display:block;color:var(--muted);overflow-wrap:anywhere;line-height:1.55;}
+  .history-scope .history-state{color:var(--accent-deep);margin-top:4px;}
+  .history-scope .btn{white-space:nowrap;}
   .voices-col .voices-list, .voices-col .sync-chapters{ flex:1 1 auto; max-height:none; min-height:0; }
   #voicesChapterList,#voicesChapters{display:block;scrollbar-gutter:stable;overflow-anchor:none;}
   #voicesChapterList .sync-chapter,#voicesChapters .sync-chapter{height:58px;box-sizing:border-box;margin:0 0 5px;overflow:hidden;}
@@ -1078,6 +1085,7 @@
     <div class="voices-tabs">
       <button type="button" class="voices-tab active" data-voices-tab="chapter">按章节</button>
       <button type="button" class="voices-tab" data-voices-tab="voice">按 AI 音色</button>
+      <button type="button" class="voices-tab" data-voices-tab="history">历史版本 <span id="voicesHistoryCount"></span></button>
       <span class="spacer" style="flex:1 1 auto"></span>
       <button type="button" class="btn small" id="btnVoicesRefresh">重新读取</button>
     </div>
@@ -1122,6 +1130,10 @@
         <div class="sync-chapters" id="voicesChapters"></div>
       </section>
     </div>
+    <section id="voicesHistoryPanel" hidden>
+      <div class="voices-hint">历史语料属于不同分句版本，与当前章节独立管理。只删除所选旧版本，保留其它音色、当前版本及被引用的共享资产。</div>
+      <div id="voicesHistoryList"></div>
+    </section>
     <div class="sync-progress" id="voicesProgress" hidden>
       <div class="bar"><div class="fill" id="voicesProgressFill"></div></div>
       <div class="sync-progress-head">
@@ -1138,6 +1150,7 @@
     <button type="button" class="btn" id="btnVoicesPause" hidden title="暂停或继续合成、下载">暂停</button>
     <button type="button" class="btn danger" id="btnVoicesCancel" hidden>取消任务</button>
     <button type="button" class="btn danger" id="btnVoicesDelete" hidden>删除本地</button>
+    <button type="button" class="btn" id="btnVoicesDownloadOnly" hidden>仅下载现有</button>
     <button type="button" class="btn primary" id="btnVoicesStart">下载所选音色</button>
   </div>
 </dialog>
@@ -3617,7 +3630,8 @@
       data: null,
       directory: null,
       directoryPicked: false,
-      localData:null,localReady:false,localStatus:'目录待读取',localController:null,
+      localData:null,localReady:false,localFresh:false,localStatus:'目录待读取',localController:null,
+      historyData:null,historyLoading:false,historyToken:0,historyBusy:false,historyController:null,
       remoteData:null,remoteReady:false,remoteStatus:'未读取',remoteController:null,remoteToken:0,remoteLoading:false,
       virtual:{chapter:null,voice:null},
       tab: 'chapter',
@@ -3640,6 +3654,8 @@
     $('#voicesTotalDuration').textContent = '—';
     $('#btnVoicesStart').hidden = true;
     $('#btnVoicesStart').disabled = true;
+    $('#btnVoicesDownloadOnly').hidden=true;
+    $('#voicesHistoryList').textContent='';$('#voicesHistoryCount').textContent='';
     $('#btnVoicesStart').textContent = '下载所选音色';
     $('#btnVoicesPause').hidden = true;
     $('#btnVoicesCancel').hidden = true;
@@ -3721,13 +3737,14 @@
     const html=rows.slice(start,end).map(row=>{
       const i=Number(row.index),local=row.local||[],picked=i===Number(s.selectedChapter),checked=s.selectedChapters.has(i);
       const confirmed=!!(s.localReady&&s.data?.local_stats_known),previous=!!s.data?.local_previous;
+      const positive=!!(s.localFresh&&local.some(c=>c.verified??confirmed));
       const names=local.map(c=>c.voice_name||c.voice_id||c.key).filter(Boolean).join('、');
       const bytes=local.reduce((sum,c)=>sum+(Number(c.bytes)||0),0);
       const localInfo=local.length?(previous?'上次核验 · ':'')+local.length+' 个音色'+(bytes?' · 索引 '+fmtBytes(bytes):'')+(names?' · '+names:''):confirmed?'暂无朗读数据':'本地语料待核验';
-      if(kind==='chapter')return '<label class="sync-chapter'+(picked?' picked':'')+'"><input type="radio" name="voicesChapterPick" data-voices-chapter="'+i+'"'+(picked?' checked':'')+(s.running?' disabled':'')+'><span class="info"><strong title="'+esc(chapterLabel(row))+'">'+esc(chapterLabel(row))+'</strong><span class="sub"><span>'+esc(localInfo)+'</span></span></span><span class="tag '+(local.length&&confirmed?'ok':'')+'">'+(local.length?(confirmed?'本地':previous?'上次':'待核验'):confirmed?'无数据':'待核验')+'</span></label>';
+      if(kind==='chapter')return '<label class="sync-chapter'+(picked?' picked':'')+'"><input type="radio" name="voicesChapterPick" data-voices-chapter="'+i+'"'+(picked?' checked':'')+(s.running?' disabled':'')+'><span class="info"><strong title="'+esc(chapterLabel(row))+'">'+esc(chapterLabel(row))+'</strong><span class="sub"><span>'+esc(localInfo)+'</span></span></span><span class="tag '+(local.length&&positive?'ok':'')+'">'+(local.length?(positive?'本地':previous?'上次':'待核验'):confirmed?'无数据':'待核验')+'</span></label>';
       const remote=row.remote||{},cells=(row.voices||[]).filter(c=>Number(c.chunks_done)>0);
       const remoteLabels=s.remoteReady?(cells.map(c=>c.voice_name||c.voice_id).filter(Boolean).join('、')||'服务端无匹配'):'远端状态待核验';
-      const tag=s.remoteReady?(remote.matched?'已对齐':'未对齐'):'待核验';
+      const tag=s.remoteReady?(remote.upgrade_match?'待升级对齐':remote.matched?'已对齐':'未对齐'):'待核验';
       return '<div class="sync-chapter"><label class="chapter-main"><input type="checkbox" data-voice-chapter="'+i+'"'+(checked?' checked':'')+(s.running?' disabled':'')+'><span class="info"><strong title="'+esc(chapterLabel(row))+'">'+esc(chapterLabel(row))+'</strong><span class="sub"><span>'+esc(localInfo)+'</span><span>'+esc(remoteLabels)+'</span></span></span><span class="tag '+(s.remoteReady&&remote.matched?'ok':'')+'">'+tag+'</span></label><button type="button" class="btn small chapter-pick-after" data-voice-chapter-from="'+i+'"'+(s.running?' disabled':'')+' title="只勾选此章及之后">选此章及之后</button></div>';
     }).join('');
     box.innerHTML='<div class="voices-virtual-spacer" style="height:'+(start*VOICES_ROW_HEIGHT)+'px"></div>'+html+'<div class="voices-virtual-spacer" style="height:'+((rows.length-end)*VOICES_ROW_HEIGHT)+'px"></div>';
@@ -3747,7 +3764,7 @@
     (remote?.available_voices||[]).forEach(v=>groups.set(v.voice_id,{...v,local:{has_data:false,keys:[],chapters:0}}));
     (local?.available_voices||[]).forEach(v=>{const old=groups.get(v.voice_id);groups.set(v.voice_id,{...v,...(old||{}),local:v.local});});
     s.data={...(remote||{}),...(local||{}),book:local?.book||dir.book||s.book,identity:{...(local?.identity||dir.identity||{}),chapters},chapters,
-      local:local?.local||{},local_stats_known:!!(s.localReady&&local?.local_stats_known),local_previous:!!local&&(!s.localReady||local.local_previous),
+      local:local?.local||{},local_stats_known:!!(s.localReady&&local?.local_stats_known),local_previous:!!local&&(!s.localFresh||local.local_previous),
       voices:remote?.voices||[],available_voices:[...groups.values()],remote:remote?.remote||{available:false,pending:true},registration:remote?.registration||{},warnings:remote?.warnings||[]};
     s.selectedVoices=new Set([...s.selectedVoices].filter(id=>groups.has(id)||s.remoteLoading||s.loading));
     const chapterIds=new Set(chapters.map(r=>Number(r.index)));s.selectedChapters=new Set([...s.selectedChapters].filter(i=>chapterIds.has(i)));
@@ -3769,7 +3786,7 @@
     const s=S.voices;if(!s||(s.running&&!force))return;
     if(s.localController)s.localController.abort();const controller=new AbortController();s.localController=controller;
     const token=++s.requestToken,current=()=>S.voices===s&&token===s.requestToken&&$('#voicesDialog').open&&!controller.signal.aborted;
-    s.loading=true;s.localReady=false;s.localStatus='当前本地语料待核验';
+    s.loading=true;s.localReady=false;s.localFresh=false;s.localStatus='当前本地语料待核验';
     $('#voicesError').hidden=true;$('#btnVoicesStart').disabled=true;$('#btnVoicesDelete').disabled=true;
     if(s.directory)renderVoicesDirectory();else{$('#voicesChapterList').innerHTML='<div class="sync-empty">正在读取当前章节目录…</div>';}
     try{
@@ -3786,7 +3803,8 @@
         if(!current())return;initial=false;
         if(d.directory?.geometry_token&&!s.directory.geometry_token){s.directory=d.directory;}
         if(d.detail_state==='ready'){
-          s.localReady=!!d.local_stats_known;s.localData=d;s.loading=false;s.localStatus=s.localReady?'本地朗读数据已核验':d.local_error||'部分本地语料身份待核验';
+          s.localReady=!!d.local_stats_known;s.localFresh=!!(d.local_proof_ready??d.local_stats_known);s.localData=d;s.loading=false;s.localStatus=s.localReady?'当前版本朗读数据已核验':d.local_error||'部分当前语料待核验，已验证的版本可单独操作';
+          if(d.historical_scope_count){s.localStatus+='；另有 '+d.historical_scope_count+' 个历史语料目录';$('#voicesHistoryCount').textContent='('+d.historical_scope_count+')';}
           if(!s.directory.geometry_token){s.directory={...s.directory,geometry_token:d.geometry_token,chapters:d.chapters,identity:d.identity};}
           renderVoicesDirectory();if(s.tab==='voice'&&!s.remoteReady&&!s.remoteLoading)void loadVoicesRemote(false);return;
         }
@@ -3883,8 +3901,9 @@
 
     const note=$('#voicesNote');note.className='sync-note';
     const localStatus=s.localStatus||'本地语料待核验';
-    note.textContent=s.tab==='chapter'?localStatus+'；切换音色标签可独立查看服务端。':localStatus+'；'+(s.remoteStatus||'服务端待核验');
+    note.textContent=s.tab==='chapter'?localStatus+'；切换音色标签可独立查看服务端。':s.tab==='history'?localStatus+'；历史分句独立管理，删除需预检确认。':localStatus+'；'+(s.remoteStatus||'服务端待核验');
     if(s.tab==='voice'&&s.remoteReady&&remote.book_id)note.textContent+='；已匹配服务端《'+(remote.name||'')+'》。';
+    if(s.tab==='voice'&&remote.split_upgrade)note.textContent+=remote.split_upgrade.available?' 已核验相同原文的新分句版，可确认升级后下载；现有语料保留。':' 远端分句无法安全升级：'+(remote.split_upgrade.reason||'版本合同未核验')+'；仅可使用精确匹配章节。';
     if(data.local_previous)note.textContent+=' 当前显示上次已核验值，确认后才可操作。';
     if(data.local_error&&!s.localReady)note.textContent+=' '+data.local_error;
     (data.warnings||[]).forEach(w=>{if(s.tab==='voice')note.textContent+='\n提示：'+w;});
@@ -3956,15 +3975,56 @@
   function setVoicesTab(tab) {
     const s = S.voices;
     if (!s) return;
-    s.tab = tab === 'voice' ? 'voice' : 'chapter';
+    s.tab = ['voice','history'].includes(tab)?tab:'chapter';
     $$('.voices-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.voicesTab === s.tab);
     });
     $('#voicesChapterPanel').hidden = s.tab !== 'chapter';
     $('#voicesVoicePanel').hidden = s.tab !== 'voice';
-    if(s.tab==='chapter'&&s.remoteLoading){s.remoteController?.abort();++s.remoteToken;s.remoteLoading=false;}
+    $('#voicesHistoryPanel').hidden=s.tab!=='history';
+    if(s.tab!=='voice'&&s.remoteLoading){s.remoteController?.abort();++s.remoteToken;s.remoteLoading=false;}
     if(s.data)renderVoicesCorpora();else updateVoicesSelection();
     if(s.tab==='voice'&&!s.remoteReady&&!s.remoteLoading&&s.directory?.geometry_token)void loadVoicesRemote(false);
+    if(s.tab==='history'&&$('#voicesDialog').open)void loadHistoryScopes(false);
+  }
+
+  function renderHistoryScopes(s){
+    const list=$('#voicesHistoryList'),rows=s.historyData?.scopes||[];
+    $('#voicesHistoryCount').textContent=rows.length?'('+rows.length+')':'';
+    const pending=(s.historyData?.pending_cleanup||[]).map(x=>'<div class="sync-empty">旧范围清理暂存：'+esc(x.reason||x.phase||'尚待处理')+'</div>').join('');
+    if(!rows.length){list.innerHTML=pending+'<div class="sync-empty">'+esc(s.historyError|| (s.historyLoading?'正在读取历史版本…':'没有独立的历史语料版本。'))+'</div>';return;}
+    list.innerHTML=rows.map(x=>'<div class="history-scope"><span><strong>'+esc(x.voice_name||x.voice_id||'历史音色')+' <span class="history-state">'+(x.residual_only?'仅残存索引':'历史分句版本')+'</span></strong><small>书籍 ID：'+esc(x.book_id)+' · MD5：'+esc(x.book_md5)+'</small><small>'+esc(x.voice_key)+' · '+Number(x.chapters||0)+' 章 / '+Number(x.chunks||0)+' 个旧索引块 · 实体 '+esc(fmtBytes(x.physical_bytes||0))+' · 共享池 '+Number(x.virtual_chunks||0)+' 块'+(x.missing_chunks?' · 缺失 '+Number(x.missing_chunks)+' 块':'')+'</small>'+(x.reason?'<small>'+esc(x.reason)+'</small>':'')+'</span><button class="btn small danger" data-history-scope="'+esc(x.scope_id)+'"'+(!x.can_preview||s.running||s.historyBusy?' disabled':'')+'>预览删除</button></div>').join('');
+    if(s.historyError)list.insertAdjacentHTML('afterbegin','<div class="sync-empty">'+esc(s.historyError)+'</div>');
+    if(pending)list.insertAdjacentHTML('afterbegin',pending);
+  }
+  async function loadHistoryScopes(refresh){
+    const s=S.voices;if(!s||s.historyBusy||s.tab!=='history')return;
+    if(s.historyLoading&&!refresh||s.historyData&&!refresh){renderHistoryScopes(s);return;}
+    s.historyController?.abort();const controller=new AbortController();s.historyController=controller;
+    const token=++s.historyToken,current=()=>S.voices===s&&s.historyToken===token&&$('#voicesDialog').open&&!controller.signal.aborted;
+    s.historyLoading=true;s.historyError='';renderHistoryScopes(s);
+    try{
+      const route='/api/library/books/'+encodeURIComponent(s.book.id)+'/historical-audio/scopes';
+      const d=await voicesRequest(route,controller);if(current())s.historyData=d;
+    }catch(e){if(current())s.historyError='历史语料未核验：'+(e.status===404?'本机后台尚未更新或历史接口不存在':e.message);}
+    finally{if(current()){s.historyLoading=false;renderHistoryScopes(s);}}
+  }
+  async function deleteHistoryScope(scope){
+    const s=S.voices;if(!s||s.running||s.historyBusy||!s.historyData?.scopes?.some(x=>x.scope_id===scope&&x.can_preview))return;
+    const route='/api/library/books/'+encodeURIComponent(s.book.id)+'/historical-audio';
+    const controller=new AbortController();s.historyBusy=true;s.historyError='';renderHistoryScopes(s);
+    try{
+      const p=await voicesRequest(route+'/preview?'+new URLSearchParams({scope_id:scope}),controller,30000);
+      if(S.voices!==s||!$('#voicesDialog').open)return;
+      if(!p.can_delete||p.scope_id!==scope||!p.token)throw new Error('历史范围未通过删除预检，请刷新');
+      if(!confirm('确定删除旧版本「'+(p.voice_name||'历史音色')+'」？\nMD5：'+p.book_md5+'\n'+p.chapters+' 章 / '+p.chunks+' 块，实体文件 '+p.physical_files+' 个（'+fmtBytes(p.physical_bytes||0)+'），清单 '+p.manifest_files+' 个。\n共享资产保留：'+(p.shared_assets||0)+'，预计可回收压缩语料 '+fmtBytes(p.reclaimable_blob_bytes||0)+'。数据库磁盘页可能不会立即缩小。\n只移除本旧范围的引用，不删除当前版本或其它书仍引用的资产。'))return;
+      const r=await jsonApi(route+'/delete','POST',{scope_id:scope,token:p.token,confirm:true});
+      toast('旧版本已释放 '+(r.released_refs||0)+' 引用；保留共享资产 '+(r.preserved_shared_assets||0)+(r.cleanup_pending?'；部分文件仍待清理：'+(r.cleanup_errors||[]).join('；'):'；删除 '+(r.removed_files||0)+' 文件'),!!r.cleanup_pending);
+      s.historyData=null;
+      await load(true,{ids:[s.book.id]});
+      if(S.voices===s&&$('#voicesDialog').open){s.historyBusy=false;await loadHistoryScopes(true);await loadVoicesCorpora(true);}
+    }catch(e){if(S.voices===s)s.historyError='历史语料清理失败：'+e.message;}
+    finally{if(S.voices===s){s.historyBusy=false;renderHistoryScopes(s);updateVoicesSelection();}}
   }
 
   function renderReadaloudChapterPanel(updateList=true) {
@@ -4011,6 +4071,7 @@
           '<span class="sub">' +
             '<span>' + esc(keyLabel) + '</span>' +
             '<span>' + (Number(cell.chunks) || 0) + ' 块</span>' +
+            (cell.covered_sentences!=null&&cell.expected_sentences!=null?'<span>'+Number(cell.covered_sentences)+' / '+Number(cell.expected_sentences)+' 句'+(cell.complete?' · 已齐':' · 部分')+'</span>':'') +
             (Number(cell.bytes) ? '<span title="索引字节记录，非实际共享SQL去重占用">索引 ' + esc(fmtBytes(cell.bytes)) + '</span>' : '') +
             (Number(cell.duration_ms) ? '<span>' + esc(fmtDuration(cell.duration_ms)) + '</span>' : '') +
           '</span>' +
@@ -4018,7 +4079,7 @@
         '</span>' +
         '<button type="button" class="btn small danger" data-delete-chapter-voice="' +
           esc(cell.key) + '" data-delete-chapter="' + index + '"' +
-          (s.running||!s.localReady||!s.data.local_stats_known ? ' disabled' : '') + '>删除</button>' +
+          (s.running||!s.localFresh||!(cell.verified??s.localReady) ? ' disabled' : '') + '>删除</button>' +
       '</div>';
     }).join('');
   }
@@ -4028,16 +4089,17 @@
     if (!s || !s.data) return [];
     const selectedVoices = new Set(voicesSelectedVoiceIds());
     const keys = [];
-    ((s.data.local && s.data.local.voices) || []).forEach(voice => {
-      if (!voice || !voice.key || !selectedVoices.has(voice.voice_id)) return;
-      if (keys.indexOf(voice.key) < 0) keys.push(voice.key);
-    });
+    const selectedChapters=new Set(voicesSelectedChapterIndices());
+    (s.data.chapters||[]).filter(row=>selectedChapters.has(Number(row.index))).forEach(row=>(row.local||[]).forEach(cell=>{
+      if(!cell.key||!selectedVoices.has(cell.voice_id)||!(cell.verified??s.localReady))return;
+      if(!keys.includes(cell.key))keys.push(cell.key);
+    }));
     return keys;
   }
 
   async function deleteReadaloudData(body, confirmText) {
     const s = S.voices;
-    if (!s || s.running || !s.localReady || !s.data?.local_stats_known) return;
+    if (!s || s.running || !s.localFresh) return;
     if (!confirm(confirmText)) return;
     try {
       const data = await jsonApi('/api/library/books/' + encodeURIComponent(s.book.id) +
@@ -4056,10 +4118,10 @@
 
   function deleteChapterVoice(key, chapterIndex) {
     const s = S.voices;
-    if (!s || !s.data || s.running || !s.localReady || !s.data.local_stats_known || !key) return;
+    if (!s || !s.data || s.running || !s.localFresh || !key) return;
     const chapter = Number(chapterIndex);
     const row = (s.data.chapters || []).find(item => Number(item.index) === chapter) || {};
-    const cell = (row.local || []).find(item => item.key === key);if(!cell)return;
+    const cell = (row.local || []).find(item => item.key === key);if(!cell||!(cell.verified??s.localReady))return;
     const name = cell.voice_name || cell.voice_id || key;
     deleteReadaloudData(
       { chapters: [chapter], voices: [{ key: key }] },
@@ -4070,7 +4132,7 @@
 
   function deleteSelectedVoices() {
     const s = S.voices;
-    if (!s || !s.data || s.running || !s.localReady || !s.data.local_stats_known) return;
+    if (!s || !s.data || s.running || !s.localFresh) return;
     const voiceIds = voicesSelectedVoiceIds();
     const chapters = voicesSelectedChapterIndices();
     if (!voiceIds.length) { toast('先勾选要删除的音色', true); return; }
@@ -4134,17 +4196,11 @@
     return done > 0;
   }
 
-  function localChapterFull(localChunks, cell) {
-    const total = cell ? (Number(cell.chunks_total) || 0) : 0;
-    if (total > 0) return localChunks >= total;
-    return !!(cell && chapterCellComplete(cell) &&
-      localChunks >= (Number(cell.chunks_done) || 0));
-  }
 
   function voicesSelectionStats(chapterIndices) {
     const s = S.voices;
     const stats = {
-      voices: 0, total: 0, synth: 0, ready: 0, download: 0, local: 0,
+      voices: 0, total: 0, synth: 0, ready: 0, download: 0, downloadExisting:0, local: 0, unavailable:0,
       perVoice: new Map()
     };
     if (!s || !s.data) return stats;
@@ -4161,39 +4217,34 @@
         (((map.get(voiceId) || {}).local || {}).keys) || []
       );
       const detail = {
-        voice_id: voiceId, total: 0, synth: 0, ready: 0, download: 0, local: 0
+        voice_id: voiceId, total: 0, synth: 0, ready: 0, download: 0, downloadExisting:0, local: 0, unavailable:0
       };
       chapterIndices.forEach(chapterIndex => {
         detail.total += 1;
         const row = rows.get(Number(chapterIndex));
         if (!row) { detail.synth += 1; return; }
-        let localChunks = 0;
-        (row.local || []).forEach(cell => {
-          if (cell.voice_id !== voiceId &&
-              !(cell.key && localKeys.has(cell.key))) return;
-          localChunks = Math.max(localChunks, Number(cell.chunks) || 0);
-        });
+        const upgrading=!!s.data.remote?.split_upgrade?.available;
+        const localComplete=!upgrading&&(row.local||[]).some(cell=>(cell.voice_id===voiceId||localKeys.has(cell.key))&&(cell.verified??s.localReady)&&cell.complete===true);
         const remote = (row.voices || []).find(cell =>
           cell.voice_id === voiceId &&
           (!variantId || cell.variant_id === variantId) &&
           ((Number(cell.chunks_done) || 0) > 0 ||
             (Number(cell.chunks_total) || 0) > 0 || cell.ready));
-        if (remote && localChapterFull(localChunks, remote)) {
-          detail.local += 1;
-          if (chapterCellComplete(remote)) detail.ready += 1;
-          return;
+        const serverVoice=map.get(voiceId);
+        if(localComplete){detail.local+=1;if(remote&&chapterCellComplete(remote))detail.ready+=1;return;}
+        if(remote&&(row.remote?.matched||row.remote?.upgrade_match)){
+          if(Number(remote.chunks_done)>0)detail.downloadExisting+=1;
+          if(chapterCellComplete(remote)){detail.ready+=1;detail.download+=1;return;}
         }
-        if (remote && chapterCellComplete(remote)) {
-          detail.ready += 1;
-          detail.download += 1;
-          return;
-        }
-        detail.synth += 1;
+        if(serverVoice?.server_catalog||serverVoice?.remote)detail.synth+=1;
+        else detail.unavailable+=1;
       });
       stats.total += detail.total;
       stats.synth += detail.synth;
       stats.ready += detail.ready;
       stats.download += detail.download;
+      stats.downloadExisting += detail.downloadExisting;
+      stats.unavailable += detail.unavailable;
       stats.local += detail.local;
       stats.perVoice.set(voiceId, detail);
     });
@@ -4230,7 +4281,7 @@
     $('#voicesSelectedLabel').textContent =
       '已选 ' + chapterIndices.length + ' 章 · ' + voiceIds.length + ' 个音色';
     const voiceTab = s.tab === 'voice';
-    const remoteOk = !!(s.remoteReady&&s.localReady&&s.data?.local_stats_known&&s.data.remote?.available);
+    const remoteOk = !!(s.remoteReady&&s.localFresh&&s.data?.remote?.available);
     const stats = remoteOk ? voicesSelectionStats(chapterIndices) : null;
     const plan = stats ? synthPlanFor(chapterIndices, stats) : [];
     const hint = $('#voicesMatrixHint');
@@ -4242,7 +4293,9 @@
       text += '：本地已有 ' + stats.local + ' ' + unit +
         '、可直接下载 ' + stats.download + ' ' + unit +
         '、需合成 ' + stats.synth + ' ' + unit +
-        '；服务端已合成 ' + stats.ready + ' ' + unit;
+        '；服务端已合成 ' + stats.ready + ' ' + unit+
+        (stats.unavailable?'；'+stats.unavailable+' 项音色未在远端登记':'')+
+        (s.data.remote?.split_upgrade?.available?'；已核验同原文新分句，操作前需确认升级':'');
       hint.textContent = text;
       hint.title = text +
         (stats.voices > 1 ? '\n多音色按 章 × 音色 累计' : '');
@@ -4260,12 +4313,16 @@
     const noMoreWork = !!(stats && stats.voices &&
       stats.download + stats.synth === 0);
     start.disabled = s.running || s.loading || !voiceTab || !remoteOk ||
-      !voiceIds.length || !chapterIndices.length || noMoreWork;
-    start.textContent = noMoreWork ? '本地已齐'
+      !voiceIds.length || !chapterIndices.length || noMoreWork || !!stats?.unavailable;
+    start.textContent = stats?.unavailable?'远端音色不可用':noMoreWork ? '本地已齐'
       : (plan.length ? '合成并下载' : '下载所选音色');
+    const only=$('#btnVoicesDownloadOnly');
+    only.hidden=s.running||!voiceTab||!plan.length;
+    only.disabled=!remoteOk||!stats?.downloadExisting||!!stats.unavailable;
+    only.title=only.disabled?'所选范围远端没有可直接下载的已合成语料':'只下载远端已经生成的语料，不启动合成';
     const del = $('#btnVoicesDelete');
     del.hidden = !!s.running || !voiceTab;
-    del.disabled = s.running || !s.localReady || !s.data?.local_stats_known || !voiceIds.length || !chapterIndices.length || !voicesSelectedLocalKeys().length;
+    del.disabled = s.running || !s.localFresh || !voiceIds.length || !chapterIndices.length || !voicesSelectedLocalKeys().length;
     del.title = '删除所选音色在所选章节下的本地朗读数据';
     const services = (S.data && S.data.services) || [];
     $('#voicesService').disabled = s.running || !services.length;
@@ -4287,6 +4344,7 @@
     $('#btnVoicesCancel').disabled = false;
     $('#btnVoicesCancel').textContent = '取消任务';
     $('#btnVoicesStart').hidden = running;
+    $('#btnVoicesDownloadOnly').hidden=running;
     $('#btnVoicesDelete').hidden = running;
     $('#btnVoicesRefresh').disabled = running;
     $$('#voicesChapterData [data-delete-chapter-voice]').forEach(btn => { btn.disabled = running; });
@@ -4396,22 +4454,29 @@
     appendVoicesLog(job.message || line);
   }
 
-  async function startVoicesSync() {
+  async function startVoicesSync(only=false) {
     const s = S.voices;
-    if (!s || s.running || !s.data || !s.localReady || !s.data.local_stats_known || !s.remoteReady) return;
+    if (!s || s.running || !s.data || !s.localFresh || !s.remoteReady || !s.data.remote?.available) return;
     if (!s.serviceId) { toast('请先在「朗读服务」里添加服务端地址', true); return; }
     const chapterIndices = voicesSelectedChapterIndices();
     const voiceIds = voicesSelectedVoiceIds();
     if (!voiceIds.length) { toast('先勾选要下载的音色', true); return; }
     if (!chapterIndices.length) { toast('先勾选要下载的章节', true); return; }
     const stats = voicesSelectionStats(chapterIndices);
-    const payload = confirmSynth => ({
+    if(stats.unavailable||only&&!stats.downloadExisting||!only&&!stats.synth&&!stats.download)return;
+    const upgrade=s.data.remote?.split_upgrade?.available?s.data.remote.split_upgrade:null;
+    const downloadOnly=only||!stats.synth;
+    if(upgrade&&!confirm('远端为相同原文的新分句版本，校验通过。继续会更新本书分句ID（不修改原文），现有旧语料仍独立保留。确认升级后'+(downloadOnly?'下载已有语料':'合成并下载')+'？'))return;
+    if(!downloadOnly&&!confirm('所选范围有 '+stats.synth+' 章 × 音色在服务端尚未合成完成，确认启动合成并下载？'))return;
+    const payload = {
       service_id: s.serviceId,
       modal_geometry:s.directory?.geometry_token||'',
       mode: 'missing',
-      confirm_synth: !!confirmSynth,
+      download_only:downloadOnly,
+      confirm_synth:!downloadOnly,
+      ...(upgrade?{remote_upgrade:upgrade,confirm_upgrade:true}:{}),
       voices: voiceIds.map(voiceId => ({ voice_id: voiceId, chapters: chapterIndices }))
-    });
+    };
     const url = '/api/library/books/' + encodeURIComponent(s.book.id) + '/readaloud/voices/sync';
     setVoicesRunningUI(true);
     $('#voicesError').hidden = true;
@@ -4424,14 +4489,7 @@
     s.logKeys = new Set();
     s.jobId = null;
     try {
-      let res = await apiRaw(url, 'POST', payload(false));
-      if (!res.ok && res.status === 409 && res.data && res.data.confirm_required) {
-        const unit = stats.voices > 1 ? '项' : '章';
-        const synthTotal = Number(res.data.total_chapters) || stats.synth;
-        toast('服务端需新合成 ' + synthTotal + ' ' + unit +
-          '，已开始在后台处理。\n可随时暂停或取消，关闭本窗口不影响任务。');
-        res = await apiRaw(url, 'POST', payload(true));
-      }
+      const res = await apiRaw(url, 'POST', payload);
       if (!res.ok) {
         const message = (res.data && (res.data.error || res.data.message)) ||
           (res.status + ' 请求失败');
@@ -4551,7 +4609,9 @@
     if(s.directory)renderVoicesDirectory();if(s.tab==='voice')void loadVoicesRemote(true);
   });
   $('#btnVoicesRefresh').addEventListener('click', () => {
-    if (S.voices && !S.voices.running) loadVoicesCorpora(true);
+    if (S.voices && !S.voices.running) {
+      if(S.voices.tab==='history')void loadHistoryScopes(true);else void loadVoicesCorpora(true);
+    }
   });
   $$('.voices-tab').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -4605,12 +4665,17 @@
     if(next*VOICES_ROW_HEIGHT<box.scrollTop||((next+1)*VOICES_ROW_HEIGHT)>box.scrollTop+box.clientHeight)box.scrollTop=next*VOICES_ROW_HEIGHT;
     renderReadaloudChapterPanel();box.querySelector('[data-voices-chapter="'+s.selectedChapter+'"]')?.focus({preventScroll:true});
   });
-  $('#btnVoicesStart').addEventListener('click', startVoicesSync);
+  $('#btnVoicesStart').addEventListener('click',()=>startVoicesSync(false));
+  $('#btnVoicesDownloadOnly').addEventListener('click',()=>startVoicesSync(true));
   $('#btnVoicesDelete').addEventListener('click', deleteSelectedVoices);
+  $('#voicesHistoryList').addEventListener('click',e=>{const b=e.target.closest('[data-history-scope]');if(b&&!b.disabled)void deleteHistoryScope(b.dataset.historyScope);});
   $('#btnVoicesPause').addEventListener('click', toggleVoicesPause);
   $('#btnVoicesCancel').addEventListener('click', cancelVoicesSync);
   $('#voicesDialog').addEventListener('close', () => {
-    if(S.voices){++S.voices.requestToken;++S.voices.remoteToken;S.voices.localController?.abort();S.voices.remoteController?.abort();}
+    // A queued close event from the previous dialog must not abort a newly
+    // opened book's fresh directory and matrix requests.
+    if($('#voicesDialog').open)return;
+    if(S.voices){++S.voices.requestToken;++S.voices.remoteToken;++S.voices.historyToken;S.voices.localController?.abort();S.voices.remoteController?.abort();S.voices.historyController?.abort();}
     if (S.voices && S.voices.poll) {
       clearTimeout(S.voices.poll);
       S.voices.poll = null;
@@ -5085,7 +5150,7 @@
       const result=await browsePhase(base+'local-matrix?geometry='+encodeURIComponent(dir.geometry_token),controller.signal);if(!valid())return;
       if(result.detail_state==='ready'){
         const map=new Map((result.chapters||[]).map(row=>[Number(row.index),row]));
-        for(const row of detail.chapters||[]){const match=row.local_index==null?null:map.get(Number(row.local_index));row.local_voices=match&&match.md5===row.md5?(match.local||[]).map(c=>({key:c.key,voice_id:c.voice_id,voice_name:c.voice_name,chunks:c.chunks})):[];row.local_stats_known=!!result.local_stats_known;}
+        for(const row of detail.chapters||[]){const match=row.local_index==null?null:map.get(Number(row.local_index));row.local_voices=match&&match.md5===row.md5?(match.local||[]).map(c=>({key:c.key,voice_id:c.voice_id,voice_name:c.voice_name,chunks:c.chunks,complete:c.complete===true,covered_sentences:c.covered_sentences,expected_sentences:c.expected_sentences})):[];row.local_stats_known=!!result.local_stats_known;}
         detail.local.local_voices=result.local?.voices||[];detail.local.local_stats_known=!!result.local_stats_known;detail.local.local_stats_pending=false;detail.local.error=result.local_error||'';
         if(valid()){renderBrowseDetail(true);updateSelectedBrowseSummary(b,detail);}return;
       }
@@ -5106,8 +5171,8 @@
       if(row.stats_known!==true||(local&&row.local_stats_known!==true))return;
       for(const cell of row.voices||[]){
         const done=Number(cell.chunks_done)||0;if(done<=0)continue;
-        const localDone=Math.max(0,...(row.local_voices||[]).filter(v=>v.voice_id&&v.voice_id===cell.voice_id).map(v=>Number(v.chunks)||0));
-        const missing=Math.max(0,done-localDone);if(!missing)continue;
+        const complete=(row.local_voices||[]).some(v=>v.voice_id&&v.voice_id===cell.voice_id&&v.complete===true);
+        const missing=complete?0:done;if(!missing)continue;
         chapters.add(row.index);if(cell.voice_id)voices.add(cell.voice_id);
         cells++;chunks+=missing;bytes+=Math.round((Number(cell.bytes)||0)*missing/done);duration+=Math.round((Number(cell.duration_ms)||0)*missing/done);
       }
@@ -5292,16 +5357,12 @@
     picked.forEach(variant => {
       selected.forEach(row => {
         stats.total += 1;
-        let localChunks = 0;
-        (row.local_voices || []).forEach(cell => {
-          if (cell.voice_id !== variant.voice_id) return;
-          localChunks = Math.max(localChunks, Number(cell.chunks) || 0);
-        });
+        const localComplete=(row.local_voices||[]).some(cell=>cell.voice_id===variant.voice_id&&cell.complete===true);
         const remote = (row.voices || []).find(cell =>
           cell.variant_id === variant.variant_id &&
           ((Number(cell.chunks_done) || 0) > 0 ||
             (Number(cell.chunks_total) || 0) > 0 || cell.ready));
-        if (remote && localChapterFull(localChunks, remote)) {
+        if (localComplete) {
           stats.local += 1;
           if (chapterCellComplete(remote)) stats.ready += 1;
           return;
@@ -5312,7 +5373,7 @@
           stats.canDownload += 1;
           return;
         }
-        if (remote && (Number(remote.chunks_done) || 0) > localChunks) {
+        if (remote && (Number(remote.chunks_done) || 0) > 0) {
           // 服务端只合成了部分分块：仅下载模式也可以先下已有的块。
           stats.canDownload += 1;
         }
