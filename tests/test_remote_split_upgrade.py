@@ -78,6 +78,10 @@ class RemoteSplitUpgradeTests(unittest.TestCase):
             self.assertEqual(row["book_id"],self.remote["book_id"]);self.assertFalse(row["identity_pending"])
             self.assertEqual(row["book_id_contract"],self.remote["book_id_contract"])
             ready=details(self.shelf,[self.work])["books"][0]
+            import time
+            deadline=time.monotonic()+5
+            while ready["detail_state"] in ("queued","running") and time.monotonic()<deadline:
+                time.sleep(.04);ready=details(self.shelf,[self.work],poll=True)["books"][0]
             self.assertEqual(ready["book_id"],self.remote["book_id"]);self.assertEqual(ready["detail_state"],"ready")
             self.assertEqual(ready["identity"]["sentences"],2)
 

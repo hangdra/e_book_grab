@@ -399,10 +399,7 @@ class Shelf(Library):
         return super().get_book_raw(book_id)
 
     def get_book_public(self,book_id):
-        if self.canonical_service is not None:
-            self.ensure_canonical_views()
-            return super().get_book_public(self._resolve_reader_id(book_id))
-        return super().get_book_public(book_id)
+        return super().get_book_public(self._resolve_reader_id(book_id))
 
     def state(self):
         self.ensure_canonical_views()
@@ -869,7 +866,10 @@ class Shelf(Library):
             chapters=[dict(c,sentence_lines=c.get("sentence_lines") if snap.get("remote_split") else bookid.chapter_sentence_lines(c)) for c in snap.get("chapters",[])]
             with self.connection() as db:
                 changes=[list(x) for x in db.execute("SELECT chapter,position FROM edited_positions WHERE book=?",(book["id"],))]
-            return dict(self._canonical_payload(snap),chapters=chapters,volumes=snap.get("volumes",[]),changes=changes)
+            edition=dict(self._canonical_payload(snap),chapters=chapters,volumes=snap.get("volumes",[]),changes=changes)
+            from .local_occurrence import remember_edition
+            remember_edition(self,book["id"],edition)
+            return edition
         with self.lock, self.connection() as db:
             row = self._index(db, self.get_book_raw(key))
             chapters = [dict(x) for x in db.execute(
@@ -941,11 +941,13 @@ class Shelf(Library):
             if changed:write_json_file(self.bookmarks_file,marks,backup=False)
             return True
 
-    def resolve_audio(self,book):
-        # Derived from authoritative split state, so a stale JSON mirror after
-        # a crash cannot reattach old media to a new geometry.
+    def resolve_audio(self,book,*,canonical_header=None):
+        # Derived from authoritative split state. Read-only callers already
+        # holding a consistent SQL header must not reacquire the writer lock.
         if self._canonical_ref(book):
-            current=self._canonical_call("canonical_summary",book["canonical_ref"])
+            current=canonical_header if canonical_header is not None else self._canonical_call("canonical_summary",book["canonical_ref"])
+            if canonical_header is not None and current.get("work_id")!=book["canonical_ref"]:
+                raise ApiError(409,"音频目录书目身份不匹配")
             if current.get("remote_split"):
                 return self.readaloud_dir/(safe_filename(str(book["id"]))+"-"+current["book_id"]+".readaloud")
         return super().resolve_audio(book)
@@ -1193,38 +1195,43 @@ def sentence_audio(shelf, narration, key, data):
     if (type(chapter) is not int or type(pos) is not int or pos < 0
             or not isinstance(voice, str) or not voice.strip()):
         raise ApiError(400, "句子或音色无效")
-    with shelf.lock:
-        book=shelf.get_book_raw(key)
-        key=book["id"]
-        if shelf._canonical_ref(book):
-            snap=shelf._snapshot_for(book)
-            if not snap.get("complete"):
-                raise ApiError(409,"书籍章节未完成，不能合成")
-            row={"revision":snap["revision"]}
-            parts=bookid.chapter_sentences(snap["chapters"][chapter]) if 0<=chapter<len(snap["chapters"]) else []
-        else:
-            if shelf.canonical_service is not None:
-                raise ApiError(409,"旧阅读版本未完成统一书库迁移，不能合成")
+    # Public compatibility URL now uses exactly the same revision-bound
+    # sentence geometry and direct formal lookup as the reader local-first route.
+    prepared=None;header=None
+    if shelf.canonical_service is not None:
+        from .manage_catalog import reader_row
+        from .local_occurrence import chapter_geometry
+        book,header,_=reader_row(shelf,key);key=book["id"]
+        if not header or not header.get("complete"):raise ApiError(409,"书籍章节未完成，不能合成")
+        if header.get("revision")!=data.get("revision"):raise ApiError(409,"书籍已更新，请重新打开")
+        row={"revision":header["revision"]}
+        prepared=chapter_geometry(shelf,book,row["revision"],chapter)
+        parts=prepared[2]
+    else:
+        with shelf.lock:
+            book=shelf.get_book_raw(key);key=book["id"]
             with shelf.connection() as db:
                 row=shelf._index(db,book)
                 section=db.execute("SELECT body FROM sections WHERE book=? AND seq=?",(key,chapter)).fetchone()
                 parts=audio_sentences(section[0]) if section else []
-        if row["revision"]!=data.get("revision"):
-            raise ApiError(409,"书籍已更新，请重新打开")
-        if pos>=len(parts):
-            raise ApiError(404,"句子不存在")
+    if row["revision"]!=data.get("revision"):raise ApiError(409,"书籍已更新，请重新打开")
+    if pos>=len(parts):raise ApiError(404,"句子不存在")
     speaker = copy(narration)
     speaker.voice = voice.strip()
     speed = data.get("speed", 1.0)
     if type(speed) not in (int, float) or not 0.25 <= speed <= 4:
         raise ApiError(400, "无效的合成语速")
     speaker.speed = speed
-    for entry in shelf.list_services():
-        if entry["url"].rstrip("/") == data.get("service"):
-            speaker.url = entry["url"].rstrip("/")
-            break
     if data.get("offline"):
-        speaker.url = ""
+        speaker.url=""
+    else:
+        # This is an atomic configuration read, not a state mutation.
+        # Never take the canonical writer lock merely to choose an authorized
+        # configured remote endpoint.
+        for entry in read_json_file(shelf.services_file,shelf._seed_services()).get("services",[]):
+            url=str(entry.get("url") or "").rstrip("/")
+            if url and url==data.get("service"):
+                speaker.url=url;break
     # A repair is occurrence-scoped; do not overwrite a shared sentence asset.
     if data.get("regenerate") is True:
         import uuid
@@ -1263,7 +1270,16 @@ def sentence_audio(shelf, narration, key, data):
             if not batch:
                 return {"key": override[0]}
             continue
-        clip = shelf.clips.find(asset, key)
+        if prepared is not None:
+            from .local_occurrence import lookup_prepared
+            hit=lookup_prepared(shelf,narration,book,header,dict(data,position=index),prepared[0],prepared[1][index*16:index*16+16].hex(),strict_voice=True)
+            clip={k:v for k,v in hit.items() if k in ("url","key","start_ms","end_ms")} if hit.get("found") else None
+            if clip:clip.setdefault("key",asset)
+            else:
+                clip=shelf.clips.find_compatible(asset,key,allow_legacy_scan=not batch and not data.get("skip_formal_clip"))
+        else:
+            # Independent legacy editor keeps its existing clip-cache contract.
+            clip=None if data.get("skip_formal_clip") else shelf.clips.find(asset,key)
         if not clip:
             try:
                 requested = speaker.render(asset, text)

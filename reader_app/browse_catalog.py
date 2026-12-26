@@ -159,39 +159,24 @@ def _align(chapters,remote,book,header,identity,known,error):
 
 def _local_cells(shelf,book,chapters,local,identity):
     if not book or not local or not local.get("mapping_known") or local.get("error"):return
-    data={};errors=[];audio=shelf.resolve_audio(book)
-    identity=identity or {};expected={as_int(ch.get("index"),-1):str(ch.get("md5") or "")
-                                     for ch in identity.get("chapters") or [] if isinstance(ch,dict)}
-    selected={ch.get("local_index") for ch in chapters if ch.get("local_index") is not None}
-    # Read each local voice's index once, not the old readaloud_voices + index
-    # pass; do not treat an unreadable index as a confirmed empty voice.
-    if audio and audio.is_dir():
-        keys=["legacy"] if shelf._legacy_has_data(audio) else []
-        keys.extend(f"{VOICES_DIRNAME}/{d.name}" for d in shelf._iter_voice_dirs(audio))
-        for key in keys:
-            try:index=shelf._read_corpus_index(book,audio,key)
-            except (ApiError,OSError,ValueError) as exc:errors.append(str(exc));continue
-            voice={"key":key,"voice_id":str(index.get("voice_id") or ""),"voice_name":str(index.get("voice_name") or "")}
-            counts={}
-            same_book=bool((identity.get("book_md5") and index.get("book_md5")==identity["book_md5"])
-                          or (identity.get("book_id_candidate") and index.get("book_id")==identity["book_id_candidate"]))
-            for ch in index.get("chapters") or []:
-                if not isinstance(ch,dict):continue
-                idx=as_int(ch.get("index"),-1)
-                if idx not in selected:continue
-                n=len([x for x in ch.get("chunks") or [] if isinstance(x,dict)])
-                stored=str(ch.get("md5") or "");wanted=expected.get(idx)
-                if n and (not wanted or (stored and stored!=wanted) or (not stored and not same_book)):
-                    errors.append(f"第{idx+1}章本地语料分句身份待核对")
-                    continue
-                counts[idx]=n
-            data[key]=(voice,counts)
+    from .stats_cache import inspect,CachePending
+    from .manage_catalog import details
+    try:
+        stats=inspect(shelf,dict(book,content=identity),identity,cache_only=True)
+        data=stats.get("verified_local_map",{});known=bool(stats["known"]);errors=stats.get("errors",[])
+        local["local_stats_state"]="ready" if known else "unverified"
+    except CachePending:
+        # The remote matrix must not wait on a large local corpus cold check.
+        status=details(shelf,[book["id"]],refresh=True)["books"][0]
+        data={};known=False;errors=[];local["local_stats_state"]=status.get("detail_state","waiting")
+        local["local_stats_pending"]=True
+    except (ApiError,OSError,ValueError) as exc:
+        data={};known=False;errors=[str(exc)];local["local_stats_state"]="unverified"
     for chapter in chapters:
         idx=chapter.get("local_index")
-        chapter["local_stats_known"]=not errors
-        chapter["local_voices"]=[dict(voice,chunks=counts[idx]) for voice,counts in data.values() if idx in counts]
-    local["local_voices"]=[dict(voice,chapters=len(counts)) for voice,counts in data.values()]
-    local["local_stats_known"]=not errors
+        chapter["local_stats_known"]=known
+        chapter["local_voices"]=[dict(info["voice"],chunks=info["chapters"][idx]) for info in data.values() if idx in info["chapters"] and int(info["chapters"][idx])>0]
+    local["local_voices"]=[dict(info["voice"],chapters=len(info["chapters"])) for info in data.values()];local["local_stats_known"]=known
     if errors:local["error"]="本地朗读数据读取不完整："+errors[0][:200]
 
 

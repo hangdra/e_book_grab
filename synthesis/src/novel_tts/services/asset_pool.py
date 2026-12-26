@@ -318,6 +318,127 @@ class AssetPool:
                     bitrate=bitrate, stage=token, parts=[r for r, _, _, _ in rows])
 
 
+    def prepare_migration_opus(self,pcm,rate,parts,gain=1.0,bitrate=24000,*,workers=2,group_size=5):
+        """Reader-only, independently encoded whole-sentence assets.
+
+        Reuse only exact PCM matches. The source is already geometry-verified.
+        Batch codec work is bounded, happens outside the SQL writer, and never
+        aliases adjacent audio. Every encoded output has a verified PCM hash.
+        All staged references are committed in one short transaction.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        rate=_integer(rate);bitrate=_integer(bitrate);gain=float(gain)
+        workers=max(1,min(2,_integer(workers)))
+        group_size=max(1,min(5,_integer(group_size)))
+        raw=_quantize(pcm)
+        if rate<=0 or bitrate<=0 or not math.isfinite(gain) or gain<0 or not len(raw):
+            raise ValueError("invalid migration PCM, rate, gain or bitrate")
+        rows=[];unique={};end=0
+        for p in parts:
+            start,n=_integer(p["start"]),_integer(p["count"])
+            if p.get("key") or p.get("reuse_key"):
+                raise ValueError("historical migration must not register synthesis keys")
+            if start!=end or n<=0 or start+n>len(raw):
+                raise ValueError("historical migration must exactly cover PCM")
+            piece=raw[start:start+n];digest=_digest(piece.tobytes())
+            row=dict(start=start,count=n,key="",reuse_key="",variant_slot=0)
+            rows.append((row,digest));end=start+n
+            if digest not in unique:
+                packed=piece.astype(np.float32)/32768.0
+                unique[digest]=dict(raw=piece,rate=rate,fmt="opus",bitrate=bitrate,digest=digest,
+                    partial=_partial_hash(packed),snap=None,encoded=False,reused_asset=False,encode_ms=0.,verify_ms=0.)
+        if not rows or end!=len(raw):raise ValueError("historical migration has uncovered PCM")
+        # Exact raw/decoded hash, independent asset, compatible codec/rate.
+        # Read BLOB snapshots, never hold a writer while decoding existing assets.
+        with closing(self._checkpoint_connection()) as db:
+            for p in unique.values():
+                hits=db.execute("""SELECT a.id FROM assets a JOIN packs p ON p.id=a.pack
+                     WHERE (a.raw_hash=? OR a.decoded_hash=?) AND a.count=? AND a.start=0 AND a.count=p.count
+                     AND p.rate=? AND p.format='opus' AND p.bitrate=?
+                     ORDER BY CASE WHEN a.raw_hash=? THEN 0 ELSE 1 END,a.id""",
+                     (p["digest"],p["digest"],len(p["raw"]),rate,bitrate,p["digest"])).fetchall()
+                for hit in hits:
+                    snap=self._snapshot_asset(db,hit["id"])
+                    if snap is None:continue
+                    try:self._verify_snapshot(snap)
+                    except (OSError,ValueError,RuntimeError):continue
+                    p["snap"]=snap;p["reused_asset"]=True;break
+        missing=[p for p in unique.values() if p["snap"] is None]
+        groups=[];group=[];samples=0;sample_cap=rate*240
+        for p in missing:
+            n=len(p["raw"])
+            if group and (len(group)>=group_size or samples+n>sample_cap):
+                groups.append(group);group=[];samples=0
+            group.append(p);samples+=n
+        if group:groups.append(group)
+
+        def single(p,packed):
+            with tempfile.TemporaryDirectory(dir=self.root) as td:
+                path=Path(td)/"asset.ogg"
+                audio.save_encoded(path,packed,rate,"opus",bitrate)
+                decoded=self._decode(path,rate,len(packed),"opus")
+                return path.read_bytes(),decoded
+
+        def encode_group(batch):
+            pieces=[p["raw"].astype(np.float32)/32768.0 for p in batch]
+            tick=time.perf_counter()
+            if len(batch)>1:
+                try:outputs,enc,verify=audio.encode_verify_opus_batch(pieces,rate,bitrate,self.root)
+                except (OSError,RuntimeError,ValueError):
+                    # A failed batch is never partly committed. Retry each
+                    # independent stream under the same exact checks.
+                    outputs=[single(p,pcm) for p,pcm in zip(batch,pieces)]
+                    enc=(time.perf_counter()-tick)*1000.;verify=0.
+            else:
+                outputs=[single(batch[0],pieces[0])]
+                enc=(time.perf_counter()-tick)*1000.;verify=0.
+            if len(outputs)!=len(batch):raise ValueError("Opus batch result count mismatch")
+            return batch,outputs,enc,verify
+
+        def cache_verified(p,decoded):
+            # This cache is not persistence proof. Every publication read still
+            # re-fetches/validates stored BLOB SHA and exact decoded PCM hash.
+            # It saves only redundant process startup and decoding.
+            snap=p["snap"];cache_key=(snap["pack"],rate,snap["pack_count"],"opus")
+            decoded=np.asarray(decoded,dtype=np.float32)
+            if decoded.nbytes>self._cache_limit:return
+            decoded.flags.writeable=False
+            with self._pcm_cache_lock:
+                old=self._pcm_cache.pop(cache_key,None)
+                if old is not None:self._pcm_cache_bytes-=old.nbytes
+                self._pcm_cache[cache_key]=decoded
+                self._pcm_cache_bytes+=decoded.nbytes
+                while self._pcm_cache_bytes>self._cache_limit:
+                    _,old=self._pcm_cache.popitem(last=False);self._pcm_cache_bytes-=old.nbytes
+
+        # Only two groups are in flight; release decoded result arrays into the
+        # normal bounded 64MiB immutable cache as soon as each wave finishes.
+        if groups:
+            with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="reader-opus") as executor:
+                for i in range(0,len(groups),workers):
+                    futures=[executor.submit(encode_group,g) for g in groups[i:i+workers]]
+                    for future in futures:
+                        batch,outputs,enc,verify=future.result()
+                        for p,(blob,decoded) in zip(batch,outputs):
+                            self._encoded_checkpoint(p,blob,decoded,enc/len(batch),verify/len(batch))
+                            cache_verified(p,decoded)
+                    # Future objects retain their returned decoded arrays; the
+                    # next wave must not also retain this one.
+                    del future,futures,batch,outputs,decoded
+
+        token=uuid.uuid4().hex
+        with self._tx() as db:
+            for p in unique.values():
+                # Revalidate immutable concurrent rows and BLOB checksums;
+                # no codec, temporary files or model work inside this txn.
+                self._insert_checkpoint_asset(db,p)
+                aid=p["snap"]["id"]
+                db.execute("INSERT OR IGNORE INTO staged VALUES(?,?)",(token,aid))
+            for row,digest in rows:row["asset_id"]=unique[digest]["snap"]["id"]
+        return dict(version=1,sample_rate=rate,count=len(raw),gain=gain,format="opus",
+                    bitrate=bitrate,stage=token,parts=[r for r,_ in rows])
+
     def _checkpoint_connection(self):
         db=sqlite3.connect(self.db_path.as_uri()+"?mode=ro",uri=True,timeout=15)
         db.row_factory=sqlite3.Row
@@ -1127,12 +1248,14 @@ class AssetPool:
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
             return False
 
-    def validate_manifests(self, manifests):
+    def validate_manifests(self, manifests, *, payload_metadata=False):
         """Bulk metadata-only equivalent to has_owner + validate.
 
         Each invocation holds one bounded read snapshot, no waveform/BLOB
         retrieval or decode. SQL IN/VALUES blocks are bounded below SQLite's
         variable limit; missing/corrupt recipe rows remain independently false.
+        Optional payload metadata shares this exact geometry query (pack ID,
+        encoded bytes, whole-pack flag); default callers retain boolean list.
         """
         if not 1 <= len(manifests) <= 128:
             raise ValueError("validate_manifests requires 1–128 manifests")
@@ -1152,8 +1275,8 @@ class AssetPool:
                 if not 0<count<=_integer(recipe["count"]):continue
                 prepared[i]=(str(m["pool_owner"]),str(m["pool_generation"]),rate,parts)
             except (KeyError,TypeError,ValueError,OverflowError):continue
-        results=[False]*len(manifests)
-        if not prepared:return results
+        results=[False]*len(manifests);payload={}
+        if not prepared:return (results,payload) if payload_metadata else results
         owners=list(dict.fromkeys((o,g) for o,g,*_ in prepared.values()))
         assets=list(dict.fromkeys(a for _,_,_,parts in prepared.values() for a,_ in parts))
         try:
@@ -1172,14 +1295,17 @@ class AssetPool:
                     block=assets[start:start+400]
                     vals=",".join("?" for _ in block)
                     # SQLite length(BLOB) uses stored length; no BLOB returned.
-                    for r in db.execute("SELECT a.id,a.count,p.rate,length(p.blob),p.bytes,a.start,p.count "
-                                        "FROM assets a JOIN packs p ON a.pack=p.id WHERE a.id IN ("+vals+")",block):
-                        if r[3]==r[4] and r[5]>=0 and r[5]+r[1]<=r[6]:geometry[r[0]]=(r[1],r[2])
+                    for r in db.execute("SELECT a.id,a.count,p.rate,length(p.blob),p.bytes,a.start,p.count"+(",a.pack" if payload_metadata else "")+
+                                        " FROM assets a JOIN packs p ON a.pack=p.id WHERE a.id IN ("+vals+")",block):
+                        if r[3]==r[4] and r[5]>=0 and r[5]+r[1]<=r[6]:
+                            geometry[r[0]]=(r[1],r[2])
+                            if payload_metadata:payload[r[0]]=(r[7],r[4],r[5]==0 and r[1]==r[6])
                 for i,(owner,generation,rate,parts) in prepared.items():
                     results[i]=(owner,generation) in found and all(geometry.get(a)==(n,rate) for a,n in parts)
-            return results
+            return (results,payload) if payload_metadata else results
         except (OSError,ValueError,TypeError,sqlite3.Error):
-            return [False]*len(manifests)
+            failed=[False]*len(manifests)
+            return (failed,{}) if payload_metadata else failed
 
     def publish(self, owner, generation, recipe, *, max_key_assets=None):
         """Pin every occurrence in this generation, consume the staging pin.

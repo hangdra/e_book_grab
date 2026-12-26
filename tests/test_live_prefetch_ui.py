@@ -18,6 +18,9 @@ const state={bookId:'synthetic',libraryId:null,current:0,revision:'revision1',
   sentences:Array.from({length:75},(_,i)=>({text:'test '+i+'.'}))};
 const LIVE_TTS_TIMEOUT_MAX_MS=180000;
 const setModeLine=()=>{}, selectedLiveVoiceId=()=> 'voice-a';
+const serviceTransportBase=base=>base;
+let nextLocal=null;
+const probeCurrentLocal=async(chapter,start,voice,end)=>({first_local:nextLocal!=null&&nextLocal>=start&&nextLocal<end?nextLocal:null,checked_until:end});
 const ensureLiveAudioLegacy=()=>{throw new Error('unexpected legacy path')};
 let serial=0, calls=[], windows=new Map(), delayPost=false, releasePost=null, coldPost=false;
 const response=(body,code=200)=>({ok:code<400,status:code,statusText:'mock',
@@ -100,6 +103,21 @@ globalThis.fetch=async(raw,opts={})=>{
   assert(old.cancelled);
   assert(calls.some(c=>c.method==='DELETE' && c.query.session_id===old.sessionId));
   assert.equal(calls.filter(c=>c.path.endsWith('/audio')).length,n);
+  // Managed reader: don't generate known local audio in a 32-sentence
+  // remote prefetch. Truncate at first verified local occurrence and never
+  // submit a POST when that very first requested sentence is locally ready.
+  delayPost=false;state.libraryId='managed';nextLocal=3;
+  const beforeGap=calls.filter(c=>c.method==='POST').length;
+  const gap=await getPrefetchedAudio(0,0,'voice-a');
+  const generated=calls.filter(c=>c.method==='POST').at(-1);
+  assert.equal(calls.filter(c=>c.method==='POST').length,beforeGap+1);
+  assert.deepEqual(generated.body.items.map(i=>i.id),['0','1','2']);
+  assert.equal(generated.body.context_after,'test 3.');
+  cancelLivePrefetch();
+  const beforeLocal=calls.filter(c=>c.method==='POST').length;
+  await assert.rejects(getPrefetchedAudio(0,3,'voice-a'),e=>e.localAvailable===true);
+  assert.equal(calls.filter(c=>c.method==='POST').length,beforeLocal);
+  cancelLivePrefetch();
   console.log('ok');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """

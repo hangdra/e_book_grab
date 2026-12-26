@@ -1371,7 +1371,7 @@ class Library:
                 continue
         return indexes
 
-    def _book_public(self, book: dict, progress_items: dict, *, audio_scan=True, canonical_header=None) -> dict:
+    def _book_public(self, book: dict, progress_items: dict, *, audio_scan=True, canonical_header=None, audio_cache_only=False, audio_defer_writers=False, audio_payload_sizes=False, audio_stats_out=None, audio_allow_partial_sizes=False, audio_precomputed_stats=None) -> dict:
         raw_book = str(book.get("book_path") or "")
         raw_audio = str(book.get("audio_dir") or "")
         book_abs = self.resolve_user_path(raw_book)
@@ -1399,15 +1399,18 @@ class Library:
         audio_size=audio_duration_ms=0;voice_data_dirs=[]
         coverage={"full_cover":False,"full_voice":None,"voices":{}}
         coverage_known=None;coverage_error="";cache_hits=cache_misses=0
+        directory_audio_bytes=pool_logical_bytes=pool_unique_bytes=pool_pack_count=None;pool_size_reason=""
         content=book.get("content") if isinstance(book.get("content"),dict) else {}
         if audio_scan:
             from .stats_cache import inspect
-            stats=inspect(self,book,content,audio_abs)
+            stats=audio_precomputed_stats if audio_precomputed_stats is not None else inspect(self,book,content,audio_abs,cache_only=audio_cache_only,defer_writers=audio_defer_writers,payload_sizes=audio_payload_sizes,allow_partial_sizes=audio_allow_partial_sizes)
+            if audio_stats_out is not None:audio_stats_out.update(stats)
             audio_exists=stats["exists"];has_data=stats["has_data"];has_index=stats["has_index"]
             legacy_data=stats["legacy_data"];voice_data_dirs=stats["voice_dirs"]
             audio_size=stats["size"];audio_duration_ms=stats["duration_ms"];coverage=stats["coverage"]
             coverage_known=stats["known"];coverage_error=stats["errors"][0] if stats["errors"] else ""
             cache_hits=stats["hits"];cache_misses=stats["misses"]
+            directory_audio_bytes=stats["directory_audio_bytes"];pool_logical_bytes=stats["pool_logical_bytes"];pool_unique_bytes=stats["pool_unique_bytes"];pool_pack_count=stats["pool_pack_count"];pool_size_reason=stats["pool_size_reason"]
         voice_count = (1 if legacy_data else 0) + len(voice_data_dirs)
         bid = str(book.get("id") or "")
         progress = progress_items.get(f"lib:{bid}") if bid else None
@@ -1445,7 +1448,15 @@ class Library:
             "audio_exists": audio_exists,
             "audio_has_data": has_data if audio_scan else None,
             "audio_has_index": has_index if audio_scan else None,
+            # Compatibility: audio_size has always meant directory file
+            # lengths, not logical audio bytes or global SQLite allocation.
             "audio_size": audio_size if audio_scan else None,
+            "audio_directory_bytes": audio_size if audio_scan else None,
+            "audio_directory_audio_bytes":directory_audio_bytes,
+            "audio_pool_logical_bytes":pool_logical_bytes,
+            "audio_pool_unique_bytes":pool_unique_bytes,
+            "audio_pool_pack_count":pool_pack_count,
+            "audio_pool_size_reason":pool_size_reason,
             "audio_duration_ms": audio_duration_ms if audio_scan else None,
             "audio_voice_count": voice_count if audio_scan else None,
             "audio_voice_dirs": voice_data_dirs if audio_scan else None,
@@ -1641,7 +1652,7 @@ class Library:
         }
 
     def _scan_remote_availability(self) -> None:
-        from .manage_catalog import _row_inputs
+        from .manage_catalog import _row_inputs,active_audio_writers
         _,rows=_row_inputs(self,remember=False)
         services_doc=read_json_file(self.services_file, {"version":1,"services":[]})
         services=[copy.deepcopy(s) for s in services_doc.get("services") or [] if isinstance(s,dict)]
@@ -1672,14 +1683,19 @@ class Library:
             # of audio. The bounded details task supplies this summary later.
             identity=(header.get("identity") if header is not None and ready else self._cached_identity(book) if header is None else None)
             if identity and catalogs:
-                from .stats_cache import inspect
-                try:stats=inspect(self,book,identity)
-                except (ApiError,OSError,ValueError) as exc:
+                from .stats_cache import inspect,CachePending
+                active,writing=active_audio_writers(self)
+                try:
+                    if book_id in active:raise CachePending("本书朗读任务运行中")
+                    stats=inspect(self,book,identity,cache_only=True)
+                except (ApiError,OSError,ValueError,CachePending) as exc:
                     stats=dict(coverage={"voices":{}},local_map={},known=False)
                     entry["error"]=str(exc)[:200]
                 coverage=stats["coverage"];local_map=stats["local_map"]
                 entry["checked"]=stats["known"]
-                for service in service_rows:
+                # Unknown local data cannot establish a remote difference;
+                # avoid fetching per-book matrices during active commits.
+                for service in (service_rows if stats["known"] else []):
                     pair=catalogs.get(service["id"])
                     if not pair:
                         entry["checked"]=False
@@ -1778,16 +1794,18 @@ class Library:
         raise ApiError(404, "书库里没有这本书")
 
     def get_book_public(self, book_id: str) -> dict:
-        with self.lock:
-            doc = read_json_file(self.books_file, {"version": 1, "books": []})
-            for book in doc.get("books", []):
-                if isinstance(book, dict) and str(book.get("id")) == str(book_id):
-                    progress_doc = read_json_file(self.progress_file, {"version": 1, "items": {}})
-                    items = progress_doc.get("items") if isinstance(progress_doc.get("items"), dict) else {}
-                    public = self._book_public(book, items)
-                    remote_books = self.remote_status_snapshot().get("books") or {}
-                    return self._apply_remote_status(public, remote_books)
-        raise ApiError(404, "书库里没有这本书")
+        """Exact selected-book public stats for explicit mutation replies.
+
+        HTTP catalogue GET uses a snapshot; internal callers requiring full
+        stats still scan at most this book, outside the global writer lock.
+        """
+        from .manage_catalog import reader_row,_public
+        items=read_json_file(self.progress_file,{"items":{}}).get("items") or {}
+        try:row,header,ready=reader_row(self,book_id)
+        except ApiError:
+            row=self.get_book_raw(book_id);header=None;ready=True
+        value=_public(self,row,header,ready,items,scan=True)
+        return self._apply_remote_status(value,self.remote_status_snapshot().get("books") or {})
 
     # ---- 内容指纹（电子书 / 章节 / 句子 md5） ---------------------------
 
@@ -2841,7 +2859,15 @@ class Library:
         传 ``voice_id`` 时，会删掉该音色在本地的所有语料目录。
         """
         self._check_pool_migration_idle()
-        book = self.get_book_raw(book_id)
+        modal_geometry=payload.get("modal_geometry")
+        modal_identity=None
+        if modal_geometry:
+            from .voices_catalog import _context,_check_token
+            from .manage_catalog import active_audio_writers
+            row,_,modal_identity,_,_,actual=_context(self,book_id);_check_token(str(modal_geometry),actual)
+            if active_audio_writers(self)[1]:raise ApiError(409,"朗读任务正在写入，请完成后删除")
+            book=row
+        else:book = self.get_book_raw(book_id)
         audio = self.resolve_audio(book)
         if audio is None or not audio.is_dir():
             raise ApiError(404, "这本书还没有朗读数据目录")
@@ -2896,6 +2922,25 @@ class Library:
         if not keys:
             raise ApiError(400, "没有找到要删除的本地朗读数据")
 
+        modal_indexes={}
+        if modal_identity is not None:
+            # Do not authorize old-version or unindexed orphan chapter
+            # cleanup from a positional UI selection. Validate every selected
+            # existing cell before removing even the first file.
+            expected={as_int(c.get("index"),-1):str(c.get("md5") or "") for c in modal_identity.get("chapters") or []}
+            if any(not expected.get(i) for i in chapters):raise ApiError(409,"所选章节身份已变化，请刷新")
+            for key in keys:
+                idx=self._read_corpus_index(book,audio,key);same_book=idx.get("book_md5")==modal_identity.get("book_md5")
+                found=self._index_chapter_map(idx)
+                for i in chapters:
+                    ch=found.get(i)
+                    if ch is None:continue
+                    stored=str(ch.get("md5") or "")
+                    if (stored and stored!=expected[i]) or not stored and not same_book:
+                        raise ApiError(409,"所选朗读语料不属于当前章节版本，请刷新")
+                modal_indexes[key]=idx
+            _check_token(str(modal_geometry),_context(self,book_id)[-1])
+            if active_audio_writers(self)[1]:raise ApiError(409,"朗读任务正在写入，请完成后删除")
         deleted_chapters = 0
         deleted_files = 0
         freed_bytes = 0
@@ -2905,7 +2950,7 @@ class Library:
             if not corpus_dir.is_dir():
                 continue
             try:
-                index = self._read_corpus_index(book, audio, key)
+                index = modal_indexes[key] if modal_identity is not None else self._read_corpus_index(book, audio, key)
             except ApiError:
                 continue
             chapter_map = self._index_chapter_map(index)
@@ -2914,6 +2959,7 @@ class Library:
             key_freed = 0
             for chapter_index in chapters:
                 chapter = chapter_map.get(chapter_index)
+                if modal_identity is not None and chapter is None:continue
                 removed, freed = self._remove_local_chapter_files(
                     corpus_dir, chapter_index, chapter
                 )
@@ -2969,6 +3015,9 @@ class Library:
         audio = self._readaloud_audio_dir(book)
         key = str(voice_key or "").strip() or self._default_corpus_key(audio)
         corpus_dir = self._corpus_dir(audio, key)
+        return self._resolve_readaloud_corpus_file(corpus_dir, filename)
+
+    def _resolve_readaloud_corpus_file(self, corpus_dir: Path, filename: str, *, force_virtual: bool=False) -> Path:
         if not corpus_dir.is_dir():
             raise ApiError(404, "这个音色的朗读数据目录不存在")
         name = str(filename or "")
@@ -2977,7 +3026,7 @@ class Library:
         path = (corpus_dir / name).resolve()
         if not is_within(path, corpus_dir):
             raise ApiError(403, "不在朗读数据目录内")
-        if not path.is_file():
+        if force_virtual or not path.is_file():
             manifest = virtual_audio_manifest(path)
             if manifest is None:
                 raise ApiError(404, "文件不存在或共享语料不可用")
@@ -3726,6 +3775,8 @@ class Library:
                    limit: int = 64 * 1024 * 1024, method: str = "GET",
                    payload: dict | bytes | None = None) -> tuple[bytes, dict]:
         url = base.rstrip("/") + path
+        pool_wire="/pool-transfer?" in path
+        request_started=time.perf_counter() if pool_wire else None
         body = None
         headers = {
             "User-Agent": f"{APP_ID}/{APP_VERSION}",
@@ -3742,8 +3793,9 @@ class Library:
             # All configured speech services use explicit direct HTTP, not
             # hostname-dependent proxy inference. Exact corpus downloads
             # additionally reject redirects (both LAN and public addresses).
-            opened=direct_urlopen(req,timeout=timeout,allow_redirects="/pool-transfer?" not in path)
+            opened=direct_urlopen(req,timeout=timeout,allow_redirects=not pool_wire)
             with opened as resp:
+                headers_ready=time.perf_counter() if pool_wire else None
                 data = resp.read(limit + 1)
                 if len(data) > limit:
                     raise ApiError(502, "朗读服务返回的数据超过大小限制")
@@ -3751,13 +3803,16 @@ class Library:
                     "format": resp.headers.get("x-audio-format"),
                     "content_type": resp.headers.get("content-type"),
                 }
+                if pool_wire:
+                    headers.update(pool_headers_wall_ms=(headers_ready-request_started)*1000,
+                                   pool_body_wall_ms=(time.perf_counter()-headers_ready)*1000)
                 return data, headers
         except HTTPError as exc:
             detail = self._tts_error_detail(exc.read(4096) if exc.fp else b"")
             message = f"朗读服务返回 HTTP {exc.code}"
             if detail:
                 message += f"：{detail}"
-            raise ApiError(502, message, {"remote_status": int(exc.code)}) from exc
+            raise ApiError(502, message, {"remote_status": int(exc.code), "remote_detail": detail}) from exc
         except (URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise ApiError(502, f"连接朗读服务失败：{reason}") from exc
@@ -3796,32 +3851,73 @@ class Library:
 
     # ---- 朗读服务：按 md5 发现语料 / 登记 / 合成 -------------------------
 
-    def _remote_voice_catalog(self, base: str) -> list[dict]:
+    @staticmethod
+    def _matrix_remote_error(exc: ApiError, method: str, path: str) -> ApiError:
+        """Required remote matrix capability, never a local gateway error."""
+        status = exc.extra.get("remote_status")
+        route = path.split("?", 1)[0]
+        if status in (404, 405):
+            return ApiError(502, f"远端版本未更新或远端接口不存在（{method} {route} · HTTP {status}），无法核验语料。", exc.extra)
+        return ApiError(exc.status, f"远端请求未确认（{method} {route}）：{exc.message}", exc.extra)
+
+    @staticmethod
+    def _matrix_missing_field(method: str, path: str, field: str) -> ApiError:
+        return ApiError(502, f"远端版本未更新或接口响应不兼容（{method} {path.split('?', 1)[0]} · HTTP 200 缺少有效 {field}），无法核验语料。")
+
+    def _remote_voice_catalog(self, base: str, *, matrix_strict=False) -> list[dict]:
         """服务端音色库（用来提示"可以合成哪些音色"）。"""
+        path = "/api/v1/voices"
         try:
-            payload = self._tts_get_json(base, "/api/v1/voices")
-        except ApiError:
+            payload = self._tts_get_json(base, path)
+        except ApiError as exc:
+            if matrix_strict:
+                raise self._matrix_remote_error(exc, "GET", path) from exc
             return []
         items = payload.get("voices")
         if not isinstance(items, list):
+            if matrix_strict:
+                raise self._matrix_missing_field("GET", path, "voices")
             return []
         return [item for item in items if isinstance(item, dict)]
 
-    def _remote_book_by_md5(self, base: str, md5_value: str, book_id: str = "") -> dict | None:
+    def _remote_book_by_md5(self, base: str, md5_value: str, book_id: str = "", *, matrix_strict=False) -> dict | None:
         if not md5_value:
             return None
         path = f"/api/v1/reader/by-md5/{quote(md5_value, safe='')}"
         if book_id:
             path += "?" + urlencode({"book_id": book_id})
-        return self._tts_try_json(base, path)
+        if not matrix_strict:
+            return self._tts_try_json(base, path)
+        try:
+            payload = self._tts_get_json(base, path)
+        except ApiError as exc:
+            # The published route intentionally returns 404 when this exact
+            # MD5 has no matching book. That is a valid lookup miss.
+            detail = exc.extra.get("remote_detail", "")
+            if exc.extra.get("remote_status") == 404 and detail == f"没有匹配这个 md5 的电子书: {md5_value.lower()}":
+                return None
+            raise self._matrix_remote_error(exc, "GET", path) from exc
+        for field,typ in (("book",dict),("voices",list),("chapters",list)):
+            if not isinstance(payload.get(field),typ):
+                raise self._matrix_missing_field("GET", path, field)
+        return payload
 
-    def _remote_chapters_by_md5s(self, base: str, md5s: list[str], book_id: str = "") -> dict | None:
+    def _remote_chapters_by_md5s(self, base: str, md5s: list[str], book_id: str = "", *, matrix_strict=False) -> dict | None:
         if not md5s:
             return None
         body: dict = {"md5s": list(md5s)[:MAX_CHAPTER_MD5S]}
         if book_id:
             body["book_id"] = book_id
-        return self._tts_post_json(base, "/api/v1/reader/by-chapter-md5", body, timeout=60)
+        path = "/api/v1/reader/by-chapter-md5"
+        try:
+            result = self._tts_post_json(base, path, body, timeout=60)
+        except ApiError as exc:
+            if matrix_strict:
+                raise self._matrix_remote_error(exc, "POST", path) from exc
+            raise
+        if matrix_strict and not isinstance(result.get("by_md5"),dict):
+            raise self._matrix_missing_field("POST",path,"by_md5")
+        return result
 
     def _remote_md5_job(self, base: str, book_md5: str, book_id: str, voice: str) -> dict:
         query = {"book_id": book_id}
@@ -4009,17 +4105,24 @@ class Library:
             status = self._put_registration(base, book_id, name, total, batch, work_id)
         return status
 
-    def _local_corpus_map(self, book: dict, *, indexes: dict | None = None) -> dict:
+    def _local_corpus_map(self, book: dict, *, indexes: dict | None = None,cache_only: bool=False) -> dict:
         """本地已有语料：{voice_key: {voice: {...}, chapters: {chapter_index: chunks}, details: {...}}}。"""
         audio = self.resolve_audio(book)
         out: dict[str, dict] = {}
         if audio is None:
             return out
         if indexes is None:
-            try:
-                listing = self.readaloud_voices(book)
-            except ApiError:
-                return out
+            from .manage_catalog import reader_row
+            from .stats_cache import inspect,CachePending
+            try:row,header,ready=reader_row(self,book["id"])
+            except ApiError:row,header,ready=book,None,False
+            identity=(header or {}).get("identity") if ready and header is not None else self._cached_identity(row)
+            if not identity:
+                if cache_only:return out
+                identity,error=self.corpus_identity_for_book(row)
+            if not identity:return out
+            try:return inspect(self,dict(row,content=identity),identity,cache_only=cache_only).get("verified_local_map",{})
+            except CachePending:return out
         else:
             listing={"voices":[dict(key=key,voice_id=str(idx.get("voice_id") or ""),
                                     voice_name=str(idx.get("voice_name") or ""))
@@ -4172,32 +4275,39 @@ class Library:
         return self.identity_for_book(book,refresh=refresh)
 
     def readaloud_corpus_directory(self,book_id):
-        """Only book/chapter identity; never scan local or remote audio."""
-        book=self.get_book_raw(book_id)
-        identity,error=self.corpus_identity_for_book(book)
-        identity=identity or {}
-        chapters=[{k:r.get(k) for k in ("index","title","md5","chars","sentences","vol","volume_title")}
-                  for r in identity.get("chapters") or [] if isinstance(r,dict)]
-        return {"book":{"id":book["id"],"name":book.get("name","")},
-                "identity":{k:v for k,v in identity.items() if k!="chapters"},
-                "chapters":chapters,"directory_only":True,"error":error}
+        from .voices_catalog import directory
+        return directory(self,book_id)
 
     def readaloud_corpora(self, book_id: str, service_id: str = "",
-                          refresh: bool = False, *, _scan_context=None) -> dict:
+                          refresh: bool = False, *, _scan_context=None, _modal_context=None) -> dict:
         """按内容 md5 发现"同一本书在服务端有哪些音色语料"，并和本地语料对齐。
 
         只读接口：不下载、不合成。管理页的"朗读数据"对话框用它展示 章节 × 音色 矩阵。
         没有朗读服务时仍返回本地语料，只是 remote.available=False。
         """
         service_error=""
-        if _scan_context is None:
-            book=self.get_book_raw(book_id)
+        if _modal_context is not None:
+            book,identity,service,modal_public=_modal_context
+            local_map={};remote_catalog=[];identity_error=""
+        elif _scan_context is None:
+            # Explicit sync planning needs real current coverage and remote
+            # identity, but it need not rebuild all local books or read the
+            # same manifest/index twice. The HTTP compatibility route is
+            # asynchronous; this internal path retains its exact contract.
+            from .manage_catalog import reader_row,_public
+            from .stats_cache import inspect
+            try:book,header,ready=reader_row(self,book_id)
+            except ApiError:book=self.get_book_raw(book_id);header=None;ready=False
             service=None
-            try:service=self._service_raw(service_id)
+            try:service=self._service_snapshot(service_id)
             except ApiError as exc:service_error=exc.message
-            identity,identity_error=self.corpus_identity_for_book(book,refresh=refresh)
-            identity=identity or {}
-            local_map=self._local_corpus_map(book)
+            identity=(header or {}).get("identity") if ready and header is not None else None
+            if not identity:identity,identity_error=self.corpus_identity_for_book(book,refresh=refresh)
+            else:identity_error=""
+            identity=identity or {};book=dict(book,content=identity)
+            stats=inspect(self,book,identity)
+            local_map=stats.get("verified_local_map",{})
+            public=_public(self,book,header,bool(identity),{},scan=True,stats_precomputed=stats)
             remote_catalog=None
         else:
             book,identity,local_map,service,remote_catalog=_scan_context
@@ -4207,9 +4317,20 @@ class Library:
         local_chapters = [row for row in (identity.get("chapters") or []) if isinstance(row, dict)]
         local_md5s = [str(row.get("md5") or "") for row in local_chapters]
         book_md5 = str(identity.get("book_md5") or "")
+        def lookup_book(value,**kwargs):
+            if _modal_context is not None:kwargs["matrix_strict"]=True
+            return self._remote_book_by_md5(base,value,**kwargs)
+        def lookup_chapters(md5s):
+            if _modal_context is None:return self._remote_chapters_by_md5s(base,md5s)
+            merged={}
+            for offset in range(0,len(md5s),MAX_CHAPTER_MD5S):
+                part=self._remote_chapters_by_md5s(base,md5s[offset:offset+MAX_CHAPTER_MD5S],matrix_strict=True)
+                if not isinstance(part,dict) or not isinstance(part.get("by_md5"),dict):raise ApiError(502,"服务端章节语料返回不完整")
+                merged.update(part["by_md5"])
+            return {"by_md5":merged}
 
         payload: dict = {
-            "book": self.get_book_public(book_id) if _scan_context is None else {"id":book_id},
+            "book": modal_public if _modal_context is not None else public if _scan_context is None else {"id":book_id},
             "service": self._service_public(service) if service else {},
             "identity": identity,
             "local": {
@@ -4287,7 +4408,7 @@ class Library:
             found_list: list[tuple[str, str, dict]] = []
             for field, value in candidates:
                 try:
-                    hit = self._remote_book_by_md5(base, value)
+                    hit = lookup_book(value)
                 except ApiError as exc:
                     payload["error"] = str(exc)
                     hit = None
@@ -4321,10 +4442,9 @@ class Library:
                 ]
                 for row in extra_books[:5]:
                     try:
-                        extra = self._remote_book_by_md5(
-                            base, matched_value, book_id=str(row.get("book_id") or "")
-                        )
+                        extra = lookup_book(matched_value, book_id=str(row.get("book_id") or ""))
                     except ApiError:
+                        if _modal_context is not None:raise
                         extra = None
                     if extra:
                         self._absorb_md5_lookup(extra, variant_rows, chapter_map, {})
@@ -4350,8 +4470,9 @@ class Library:
                 missing_md5s = [md5 for md5 in local_md5s if md5 and md5 not in covered]
                 if missing_md5s:
                     try:
-                        grid = self._remote_chapters_by_md5s(base, missing_md5s)
+                        grid = lookup_chapters(missing_md5s)
                     except ApiError:
+                        if _modal_context is not None:raise
                         grid = None
                     if grid and isinstance(grid.get("by_md5"), dict):
                         self._absorb_chapter_hits(
@@ -4367,9 +4488,10 @@ class Library:
             elif local_md5s:
                 # 整本书没命中：退化成"章节 md5"匹配（不同版本/补了序章也能对上）
                 try:
-                    batch = self._remote_chapters_by_md5s(base, local_md5s)
+                    batch = lookup_chapters(local_md5s)
                 except ApiError as exc:
                     payload["error"] = str(exc)
+                    payload["remote"]["available"] = False
                     batch = None
                 if batch:
                     chapter_mode = True
@@ -4573,7 +4695,10 @@ class Library:
         # 音色库：服务端所有音色（含还没生成数据的 → 可提示合成）
         catalog: list[dict] = []
         seen_voice_ids: set[str] = set()
-        for item in self._remote_voice_catalog(base) if payload["remote"]["available"] else []:
+        remote_voices = []
+        if payload["remote"]["available"]:
+            remote_voices = self._remote_voice_catalog(base, matrix_strict=True) if _modal_context is not None else self._remote_voice_catalog(base)
+        for item in remote_voices:
             voice_id = str(item.get("voice_id") or "")
             if not voice_id:
                 continue
@@ -4635,37 +4760,9 @@ class Library:
     # ---- 浏览朗读服务端（只读） -----------------------------------------
 
     def local_books_brief(self) -> list[dict]:
-        """本地书列表 + 已缓存的内容 md5（给"下载到哪本书"用）。"""
-        with self.lock:
-            doc = read_json_file(self.books_file, {"version": 1, "books": []})
-            out: list[dict] = []
-            for book in doc.get("books") or []:
-                if not isinstance(book, dict):
-                    continue
-                public = self._book_public(book, {})
-                identity = self._cached_identity(book)
-                book_md5 = str(identity.get("book_md5") or "")
-                out.append(
-                    {
-                        "id": public["id"],
-                        "work_id": public.get("work_id"),
-                        "name": public["name"],
-                        "book_exists": public["book_exists"],
-                        "book_md5": book_md5,
-                        "book_id_candidate": (
-                            bookid.book_id_from_md5(book_md5) if book_md5 else ""
-                        ),
-                        "file_md5": str(identity.get("file_md5") or ""),
-                        "text_md5": str(identity.get("text_md5") or ""),
-                        "chapters": len(identity.get("chapters") or []),
-                        "identity_cached": bool(identity),
-                        "stale": bool(identity.get("stale")),
-                        "audio_dir_abs": public["audio_dir_abs"],
-                        "audio_has_data": public["audio_has_data"],
-                        "audio_voice_count": public["audio_voice_count"],
-                    }
-                )
-        return out
+        """Legacy local-candidate list aliases the exact current header directory."""
+        from .browse_catalog import local_directory
+        return local_directory(self)
 
     @staticmethod
     def _browse_download_summary(identity: dict, local_corpora: dict,
@@ -5092,69 +5189,14 @@ class Library:
     def _map_local_for_remote(self, local_book_id: str, chapters: list[dict],
                               remote_book_md5: str, remote_file_md5: str = "",
                               remote_text_md5: str = "") -> dict:
-        book = self.get_book_raw(local_book_id)
-        identity, identity_error = self.identity_for_book(book)
-        by_md5 = {
-            str(row.get("md5") or ""): int(row.get("index"))
-            for row in identity.get("chapters") or []
-            if isinstance(row, dict) and row.get("index") is not None
-        }
-        by_index = {
-            int(row.get("index")): row
-            for row in identity.get("chapters") or []
-            if isinstance(row, dict) and row.get("index") is not None
-        }
-        source_match = bool(
-            (remote_file_md5 and remote_file_md5 == str(identity.get("file_md5") or ""))
-            or (remote_text_md5 and remote_text_md5 == str(identity.get("text_md5") or ""))
-        )
-        corpora = self._local_corpus_map(book)
-        aligned_by_source = 0
-        for chapter in chapters:
-            chapter["local_index"] = by_md5.get(str(chapter.get("md5") or ""))
-            chapter["local_voices"] = []
-            if chapter["local_index"] is None:
-                continue
-            for key, info in corpora.items():
-                chunks = info["chapters"].get(chapter["local_index"])
-                if chunks is None:
-                    continue
-                voice = info["voice"]
-                chapter["local_voices"].append(
-                    {
-                        "key": key,
-                        "voice_id": str(voice.get("voice_id") or ""),
-                        "voice_name": str(voice.get("voice_name") or ""),
-                        "chunks": int(chunks),
-                    }
-                )
-        matched = sum(1 for chapter in chapters if chapter.get("local_index") is not None)
-        match_kind = "chapter_md5"
-        if aligned_by_source and aligned_by_source == matched:
-            match_kind = "source_md5"
-        elif aligned_by_source:
-            match_kind = "chapter_md5+source_md5"
-        return {
-            "book_id": str(book.get("id") or ""),
-            "name": str(book.get("name") or ""),
-            "book_md5": str(identity.get("book_md5") or ""),
-            "aligned": bool(
-                remote_book_md5 and str(identity.get("book_md5") or "") == remote_book_md5
-            ),
-            "match_kind": match_kind,
-            "chapters_total": len(chapters),
-            "chapters_matched": matched,
-            "local_voices": [
-                {
-                    "key": key,
-                    "voice_id": str(info["voice"].get("voice_id") or ""),
-                    "voice_name": str(info["voice"].get("voice_name") or ""),
-                    "chapters": len(info["chapters"]),
-                }
-                for key, info in corpora.items()
-            ],
-            "error": identity_error,
-        }
+        from .manage_catalog import reader_row
+        from .browse_catalog import _align,_local_cells
+        book,header,ready=reader_row(self,local_book_id)
+        identity=(header or {}).get("identity") if header is not None and ready else self._cached_identity(book) if header is None else None
+        remote=dict(md5=remote_book_md5,file_md5=remote_file_md5,text_md5=remote_text_md5)
+        local=_align(chapters,remote,book,header,identity,bool(identity),"" if identity else "本地章节身份待核对")
+        _local_cells(self,book,chapters,local,identity)
+        return local
 
     def browse_remote_book(self, service_id: str, remote_book_id: str,
                            local_book_id: str = "", voice: str = "") -> dict:
@@ -6749,7 +6791,7 @@ class Library:
         self._record_pool_transfer(job_id)
         started=time.perf_counter()
         try:
-            raw,_headers=self._tts_get_bytes(base,
+            raw,headers=self._tts_get_bytes(base,
                 f"/api/v1/reader/books/{quote(remote_id,safe='')}/chapters/{remote_index}/pool-transfer?{args}",
                 timeout=TTS_AUDIO_TIMEOUT,limit=transfer.MAX_BUNDLE)
         except ApiError as exc:
@@ -6757,7 +6799,11 @@ class Library:
             if exc.extra.get("remote_status") in (404,405):
                 raise ApiError(409,"目标朗读服务未支持原压缩语料同步，请升级后再下载",{"fatal_pool_transfer":True}) from exc
             raise
-        self._record_pool_transfer(job_id,requests=1,wire_bytes=len(raw),http_wall_ms=(time.perf_counter()-started)*1000)
+        timings={}
+        if isinstance(headers,dict) and "pool_headers_wall_ms" in headers and "pool_body_wall_ms" in headers:
+            timings=dict(http_timed_requests=1,http_headers_wall_ms=headers["pool_headers_wall_ms"],
+                         http_body_wall_ms=headers["pool_body_wall_ms"],http_body_bytes=len(raw))
+        self._record_pool_transfer(job_id,requests=1,wire_bytes=len(raw),http_wall_ms=(time.perf_counter()-started)*1000,**timings)
         return raw
 
     def _queue_pool_chapter(self,ahead,job_id,base,remote_id,chapter_index,remote_index,chapter_md5,voice,mode,existing):
@@ -6784,7 +6830,7 @@ class Library:
         ahead.submit(key,read)
 
     def _download_pool_chunks(self,job_id,base,audio,remote_id,chapter_index,
-                              remote_index,chapter_md5,voice,candidates,*,raw=None,book=None):
+                              remote_index,chapter_md5,voice,candidates,*,raw=None,book=None,ahead=None):
         if not candidates:return {}
         if raw is None:raw=self._fetch_pool_chunks(job_id,base,remote_id,remote_index,chapter_md5,voice,candidates)
         if not self._job_wait_while_paused(job_id):raise SyncCancelled()
@@ -6797,16 +6843,21 @@ class Library:
         # not a reason to silently bind the old chapter to new audio.
         data=Path(os.environ.get("NOVEL_TTS_DATA_DIR") or os.environ.get("EBOOK_TTS_DATA_DIR") or self.dir.parent/"synthesis").expanduser().resolve()
         pool,_materialize,_root=_pool_backend(create=True,expected_root=data/"readaloud"/"asset-pool")
+        timings={}
         try:
+            writer=ahead.receiver(transfer.ReceiveWriter) if ahead is not None else None
             rows=transfer.receive(pool,raw,remote_id,remote_index,chapter_md5,voice,
-                                  expected,chapter_index,audio,atomic_write_bytes)
+                                  expected,chapter_index,audio,atomic_write_bytes,writer=writer,metrics=timings)
+        except transfer.ReceiveWriterError as exc:
+            self._record_pool_transfer(job_id,failed_persists=1)
+            raise ApiError(409,str(exc),{"fatal_pool_transfer":True}) from exc
         except transfer.TransferError as exc:
             self._record_pool_transfer(job_id,failed_persists=1)
             raise ApiError(409,str(exc)) from exc
         except Exception:
             self._record_pool_transfer(job_id,failed_persists=1)
             raise
-        finally:self._record_pool_transfer(job_id,persist_wall_ms=(time.perf_counter()-started)*1000)
+        finally:self._record_pool_transfer(job_id,persist_wall_ms=(time.perf_counter()-started)*1000,**timings)
         if rows:
             self._record_pool_transfer(job_id,committed_bundles=1,committed_chunks=len(rows),
                 committed_wire_bytes=len(raw))
@@ -6912,7 +6963,7 @@ class Library:
                 # transaction+manifest publish owner and check pause/revision.
                 if next_read is not None:next_read()
                 rows=self._download_pool_chunks(job_id,base,audio,remote_id,chapter_index,
-                    remote_index,expected_chapter_md5,voice,batch,raw=raw,book=book)
+                    remote_index,expected_chapter_md5,voice,batch,raw=raw,book=book,ahead=ahead)
                 existing_by_index.update(rows);downloaded+=len(rows)
                 raw=None
                 remaining=[r for r in batch if r["index"] not in rows]
@@ -7059,7 +7110,8 @@ class Library:
             status = "error"
             message = str(getattr(exc, "message", exc))
         finally:
-            ahead.close()
+            close_stats=ahead.close()
+            if close_stats:self._record_pool_transfer(job_id,**close_stats)
             with self.sync_guard:
                 target = self.sync_jobs.get(job_id)
                 if target is not None:
@@ -7233,6 +7285,9 @@ class Library:
         `detail.needs_synth` 列出需要合成的音色/章节；管理页弹确认后带 `confirm_synth=true` 重试。
         """
         self._check_pool_migration_idle()
+        if payload.get("modal_geometry"):
+            from .voices_catalog import _context,_check_token
+            _check_token(str(payload["modal_geometry"]),_context(self,book_id)[-1])
         book = self.get_book_raw(book_id)
         identity_hint, _identity_note = self.identity_for_book(book)
         detach_note = self._detach_shared_audio_dir(
@@ -8355,7 +8410,8 @@ class Library:
                     remaining.remove(task)
                 self._refresh_progress(job)
         finally:
-            ahead.close()
+            close_stats=ahead.close()
+            if close_stats:self._record_pool_transfer(job_id,**close_stats)
             voice_state["tasks"] = remaining
         # 记下本次写入的音色目录，刷新页面后阅读器能直接识别
         if voice_state.get("voice_key"):
@@ -9571,15 +9627,12 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 return
             if path == "/api/library/state":
-                if str(query.get("directory") or "") == "1":
-                    from .manage_catalog import directory
-                    self._send_json(directory(self.library),cache="no-store")
-                else:
-                    self._send_json(self.library.state())
+                from .manage_catalog import directory
+                self._send_json(directory(self.library,with_audio_snapshot=True),cache="no-store")
                 return
             if path == "/api/library/manage-details":
                 from .manage_catalog import details
-                self._send_json(details(self.library,str(query.get("ids") or "").split(",")),cache="no-store")
+                self._send_json(details(self.library,str(query.get("ids") or "").split(","),refresh=query.get("refresh") in ("1","true"),poll=query.get("poll") in ("1","true")),cache="no-store")
                 return
             if path == "/api/library/remote-availability":
                 force = str(query.get("refresh") or "").lower() in ("1", "true", "yes")
@@ -9592,7 +9645,9 @@ class Handler(BaseHTTPRequestHandler):
                 if query.get("directory") in ("1","true"):
                     from .manage_catalog import directory
                     self._send_json({"books":directory(self.library)["books"],"directory_only":True})
-                else:self._send_json({"books": self.library.state()["books"]})
+                else:
+                    from .manage_catalog import directory
+                    self._send_json({"books":directory(self.library,with_audio_snapshot=True)["books"],"directory_only":True})
                 return
             if path == "/api/library/services":
                 self._send_json({"services": self.library.list_services()})
@@ -9642,7 +9697,9 @@ class Handler(BaseHTTPRequestHandler):
                     if query.get("directory") in ("1","true"):
                         from .manage_catalog import book_header
                         self._send_json({"book":book_header(self.library,book_id),"directory_only":True})
-                    else:self._send_json({"book": self.library.get_book_public(book_id)})
+                    else:
+                        from .manage_catalog import book_snapshot
+                        self._send_json({"book":book_snapshot(self.library,book_id),"directory_only":True})
                     return
                 if rest == ["text"]:
                     book = self.library.get_book_raw(book_id)
@@ -9690,56 +9747,82 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     return
                 if rest == ["readaloud","directory"]:
-                    self._send_json(self.library.readaloud_corpus_directory(book_id),cache="no-store")
+                    from .voices_catalog import directory
+                    self._send_json(directory(self.library,book_id),cache="no-store")
                     return
-                if rest == ["readaloud", "corpora"]:
-                    refresh = str(query.get("refresh") or "").lower() in ("1", "true", "yes")
-                    self._send_json(
-                        self.library.readaloud_corpora(
-                            book_id, query.get("service_id") or "", refresh=refresh
-                        ),
-                        cache="no-store",
-                    )
+                if rest in (["readaloud","local-matrix"],["readaloud","remote-matrix"]):
+                    from . import voices_catalog
+                    refresh=query.get("refresh") in ("1","true")
+                    method=voices_catalog.local_matrix if rest[-1]=="local-matrix" else voices_catalog.remote_matrix
+                    args=(self.library,book_id,query.get("geometry") or "")
+                    opts=dict(refresh=refresh)
+                    if rest[-1]=="remote-matrix":opts["service_id"]=query.get("service_id") or ""
+                    self._send_json(method(*args,**opts),cache="no-store")
                     return
-                if rest == ["readaloud", "voices"]:
-                    book = self.library.get_book_raw(book_id)
-                    self._send_json(self.library.readaloud_voices(book), cache="no-store")
+                if rest in (["readaloud","corpora"],["readaloud","matrix"]):
+                    from .voices_catalog import compat_matrix
+                    self._send_json(compat_matrix(self.library,book_id,service_id=query.get("service_id") or "",geometry=query.get("geometry") or "",refresh=query.get("refresh") in ("1","true")),cache="no-store")
                     return
-                if rest == ["readaloud", "index.json"]:
-                    book = self.library.get_book_raw(book_id)
-                    self._send_json(
-                        self.library.readaloud_index(book, query.get("voice") or ""),
-                        cache="no-store",
-                    )
-                    return
-                if len(rest) == 2 and rest[0] == "readaloud":
-                    book = self.library.get_book_raw(book_id)
-                    file_path = self.library.resolve_readaloud_file(
-                        book, rest[1], query.get("voice") or ""
-                    )
+                if len(rest)==3 and rest[:2]==["readaloud","cache-clip"]:
+                    file_path=self.library.clips.resolve_cache_file(book_id,query.get("voice") or "legacy",rest[2],query.get("asset"))
+                    fmt=(query.get("format") or "").strip().lower()
+                    if not fmt and needs_safari_audio_format(self.headers.get("User-Agent") or ""):fmt="m4a"
+                    if fmt:file_path=self.library.readaloud_audio_for_format(file_path,fmt)
+                    self._send_range_file(file_path,cache="no-cache");return
+                if rest[:2] == ["readaloud", "history"]:
+                    from . import historical_audio
+                    from .manage_catalog import reader_row
+                    book,header,_ = reader_row(self.library,book_id)
+                    if header is not None:book=dict(book,book_md5=header["book_md5"])
+                    if len(rest)==2:
+                        self._send_json(historical_audio.listing(self.library,book),cache="no-store");return
+                    token=rest[2]
+                    if len(rest)==4 and rest[3]=="edition":
+                        self._send_json(historical_audio.edition(self.library,book,token),cache="no-store");return
+                    if len(rest)==4 and rest[3]=="sentence":
+                        self._send_json(historical_audio.sentence(self.library,book,token,query.get("chapter"),query.get("position"),query.get("revision")),cache="no-store");return
+                    if len(rest)==5 and rest[3]=="audio":
+                        file_path=historical_audio.audio(self.library,book,token,rest[4],query.get("revision"))
+                        fmt=(query.get("format") or "").strip().lower()
+                        if not fmt and needs_safari_audio_format(self.headers.get("User-Agent") or ""):fmt="m4a"
+                        if fmt:file_path=self.library.readaloud_audio_for_format(file_path,fmt)
+                        self._send_range_file(file_path,cache="no-cache");return
+                    raise ApiError(404,"历史朗读接口不存在")
+                if rest in (["readaloud","voices"],["readaloud","index.json"]):
+                    from .manage_catalog import reader_row
+                    from .local_occurrence import current_voices,current_index
+                    book,header,_=reader_row(self.library,book_id)
+                    if header is not None:
+                        result=(current_voices(self.library,book,header,with_indexes=query.get("with_indexes") in ("1","true"))
+                                if rest[1]=="voices" else current_index(self.library,book,header,query.get("voice") or ""))
+                    else:
+                        result=(self.library.readaloud_voices(book) if rest[1]=="voices"
+                                else self.library.readaloud_index(book,query.get("voice") or ""))
+                    self._send_json(result,cache="no-store");return
+                if len(rest)==2 and rest[0]=="readaloud":
+                    from .manage_catalog import reader_row
+                    book,header,_=reader_row(self.library,book_id)
+                    if header is not None:
+                        if query.get("local_revision") and header.get("revision")!=query["local_revision"]:
+                            raise ApiError(409,"本地语料正文版本已改变")
+                        from .local_occurrence import resolve_current_file
+                        file_path=resolve_current_file(self.library,book,header,rest[1],query.get("voice") or "")
+                    else:file_path=self.library.resolve_readaloud_file(book,rest[1],query.get("voice") or "")
                     if file_path.suffix.lower()==".json" and CHUNK_JSON_RE.fullmatch(file_path.name):
                         raw_manifest=read_json_file(file_path,{})
                         public=public_readaloud_manifest(raw_manifest)
                         if public is not raw_manifest:
-                            # JSON metadata is sent from sanitized bytes; audio
-                            # remains on the existing HTTP Range path.
-                            self._send_json(public,cache="no-cache")
-                            return
-                    fmt = (query.get("format") or "").strip().lower()
-                    if not fmt and needs_safari_audio_format(
-                        self.headers.get("User-Agent") or ""
-                    ):
-                        fmt = "m4a"
-                    if fmt and file_path.suffix.lower() in AUDIO_EXTENSIONS:
-                        file_path = self.library.readaloud_audio_for_format(file_path, fmt)
-                    self._send_range_file(file_path, cache="no-cache")
-                    return
-                raise ApiError(404, "接口不存在")
+                            self._send_json(public,cache="no-cache");return
+                    fmt=(query.get("format") or "").strip().lower()
+                    if not fmt and needs_safari_audio_format(self.headers.get("User-Agent") or ""):fmt="m4a"
+                    if fmt and file_path.suffix.lower() in AUDIO_EXTENSIONS:file_path=self.library.readaloud_audio_for_format(file_path,fmt)
+                    self._send_range_file(file_path,cache="no-cache");return
+                raise ApiError(404,"接口不存在")
 
             if path.startswith("/api/library/services/"):
-                parts = path[len("/api/library/services/"):].split("/")
-                service_id = parts[0]
-                rest = parts[1:]
+                parts=path[len("/api/library/services/"):].split("/")
+                service_id=parts[0]
+                rest=parts[1:]
                 if rest == ["probe"]:
                     # 兼容用 GET 调用探测
                     self._send_json(self.library.probe_service(service_id))
@@ -9751,7 +9834,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if rest == ["browse"]:
                     self._send_json(
-                        self.library.browse_service(service_id, directory_only=query.get("directory") in ("1","true")), cache="no-store"
+                        self.library.browse_service(service_id, directory_only=query.get("details") not in ("1","true")), cache="no-store"
                     )
                     return
                 if len(rest) == 2 and rest[0] == "browse":

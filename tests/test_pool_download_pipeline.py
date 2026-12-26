@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import threading
 import time
 import unittest
@@ -43,7 +44,7 @@ class PoolDownloadPipelineTest(unittest.TestCase):
 
     def test_real_pack_overlap_single_writer_and_resume_no_repeat(self):
         lib,job,voice=self.configure()
-        owner=threading.get_ident();network=[];writers=[];next_read=threading.Event()
+        owner=threading.get_ident();network=[];writers=[];sessions=[];next_read=threading.Event()
         def fetch(base,path,**kw):
             ids=[int(i) for i in parse_qs(urlsplit(path).query)["chunks"][0].split(",")]
             network.append((threading.get_ident(),ids))
@@ -51,7 +52,7 @@ class PoolDownloadPipelineTest(unittest.TestCase):
             return self.transfer.export(self.lib,self.book,0,self.variant,ids,self.md5),{}
         receive=self.transfer.receive
         def persist(*a,**kw):
-            writers.append(threading.get_ident())
+            writers.append(threading.get_ident());sessions.append(kw["writer"])
             if len(writers)==1:self.assertTrue(next_read.wait(2),"next package was not fetched before the first publication")
             return receive(*a,**kw)
         with patch.object(lib,"_tts_get_bytes",side_effect=fetch),patch.object(self.transfer,"receive",side_effect=persist),patch.object(self.assets.AssetPool,"_decode",side_effect=AssertionError("no decode during transfer")):
@@ -61,6 +62,13 @@ class PoolDownloadPipelineTest(unittest.TestCase):
             self.assertEqual(network[0][0],owner);self.assertTrue(all(t!=owner for t,_ in network[1:]))
             self.assertEqual(job["pool_transfer"]["prefetch_hits"],2)
             self.assertEqual(job["pool_transfer"]["committed_chunks"],12)
+            self.assertTrue(all(w is sessions[0] for w in sessions))
+            self.assertTrue(sessions[0]._closed);self.assertIsNone(sessions[0]._db)
+            stats=job["pool_transfer"]
+            phases=("persist_zip_sha_wall_ms","persist_sql_begin_wall_ms","persist_sql_work_wall_ms","persist_sql_commit_wall_ms","persist_manifest_wall_ms")
+            self.assertTrue(all(stats[k]>0 for k in phases))
+            self.assertLessEqual(sum(stats[k] for k in phases),stats["persist_wall_ms"])
+            self.assertGreater(stats["persist_writer_close_wall_ms"],0)
             self.assertEqual(self.dest.stats()["references"],24)
             stored=json.loads((self.folder/"index.json").read_text())
             self.assertEqual([c["index"] for c in stored["chapters"]],[0,1,2])
@@ -209,6 +217,76 @@ class PoolDownloadPipelineTest(unittest.TestCase):
         self.assertFalse(list(never.iterdir()))
         with closing(self.dest._checkpoint_connection()) as db:self.assertEqual(db.execute("SELECT count(*) FROM refs").fetchone()[0],16)
 
+    def test_durable_writer_commit_before_manifest_and_failed_transaction_recovery(self):
+        writer=self.transfer.ReceiveWriter();self.addCleanup(writer.close)
+        package=self.package();metrics={}
+        with writer.transaction(self.dest) as db:
+            self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0],2)
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0],1)
+            self.assertEqual(db.execute("PRAGMA cache_size").fetchone()[0],-65536)
+            self.assertEqual(db.execute("PRAGMA wal_autocheckpoint").fetchone()[0],8192)
+            db.execute("CREATE TRIGGER reject_fixture_ref BEFORE INSERT ON refs BEGIN SELECT RAISE(ABORT,'fixture fault'); END")
+        session=writer._db
+        with self.assertRaisesRegex(sqlite3.IntegrityError,"fixture fault"):
+            self.transfer.receive(self.dest,package,self.book,0,self.md5,self.variant,self.expected,0,self.folder,
+                                  self.reader.atomic_write_bytes,writer=writer,metrics=metrics)
+        self.assertFalse(session.in_transaction)
+        self.assertEqual(self.dest.stats()["references"],0)
+        self.assertFalse(list(self.folder.glob("c*.json")))
+        with closing(sqlite3.connect(self.dest.db_path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM packs").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM assets").fetchone()[0],0)
+        with writer.transaction(self.dest) as db:db.execute("DROP TRIGGER reject_fixture_ref")
+        publications=[]
+        def write(path,data):
+            self.assertFalse(session.in_transaction)
+            manifest=json.loads(data)
+            with closing(sqlite3.connect(self.dest.db_path.as_uri()+"?mode=ro",uri=True)) as db:
+                actual=db.execute("SELECT count(*) FROM refs WHERE owner=? AND generation=?",(manifest["pool_owner"],manifest["pool_generation"])).fetchone()[0]
+            self.assertEqual(actual,len(manifest["pool"]["parts"]))
+            publications.append(path);self.reader.atomic_write_bytes(path,data)
+        results=self.transfer.receive(self.dest,package,self.book,0,self.md5,self.variant,self.expected,0,self.folder,write,writer=writer,metrics=metrics)
+        self.assertEqual(len(results),4);self.assertEqual(len(publications),4);self.assertIs(writer._db,session)
+        self.assertFalse(session.in_transaction)
+        self.assertEqual(self.dest.stats()["references"],8)
+        self.assertEqual(self.transfer.receive(self.dest,package,self.book,0,self.md5,self.variant,self.expected,0,self.folder,write,writer=writer,metrics=metrics),results)
+        self.assertEqual(len(publications),4)
+        with writer.transaction(self.dest) as db:self.assertIs(db,session)
+        changed=(writer._identity[0],writer._identity[1],writer._identity[2]+1)
+        with patch.object(writer,"_file_identity",return_value=changed):
+            with self.assertRaisesRegex(self.transfer.ReceiveWriterError,"数据库已更换"):
+                with writer.transaction(self.dest):self.fail("replacement was accepted")
+        errors=[]
+        def wrong_thread():
+            try:
+                with writer.transaction(self.dest):pass
+            except Exception as exc:errors.append(exc)
+        t=threading.Thread(target=wrong_thread);t.start();t.join(2)
+        self.assertEqual(len(errors),1);self.assertIsInstance(errors[0],self.transfer.ReceiveWriterError)
+        writer.close();writer.close()
+        with self.assertRaises(self.transfer.ReceiveWriterError):
+            with writer.transaction(self.dest):self.fail("closed writer reused")
+
+    def test_real_pinned_wal_guard_preserves_committed_package_and_allows_resume(self):
+        writer=self.transfer.ReceiveWriter();self.addCleanup(writer.close);package=self.package()
+        # A genuine old reader snapshot prevents checkpointing the new pages.
+        with closing(sqlite3.connect(self.dest.db_path.as_uri()+"?mode=ro",uri=True)) as old:
+            old.execute("BEGIN");self.assertEqual(old.execute("SELECT COUNT(*) FROM refs").fetchone()[0],0)
+            first=self.transfer.receive(self.dest,package,self.book,0,self.md5,self.variant,self.expected,0,self.folder,self.reader.atomic_write_bytes,writer=writer)
+            self.assertEqual(len(first),4)
+            metrics={}
+            with patch.object(writer,"WAL_SOFT_BYTES",1),patch.object(writer,"WAL_HARD_BYTES",1):
+                with self.assertRaisesRegex(self.transfer.ReceiveWriterError,"WAL 被长时间读取"):
+                    self.transfer.receive(self.dest,package,self.book,0,self.md5,self.variant,self.expected,1,self.folder,self.reader.atomic_write_bytes,writer=writer,metrics=metrics)
+                self.assertFalse(writer._db.in_transaction)
+                self.assertEqual(metrics["persist_wal_guard_checks"],1)
+                self.assertFalse(list(self.folder.glob("c0001-*.json")))
+                self.assertEqual(self.dest.stats()["references"],8)
+                old.rollback()
+                second=self.transfer.receive(self.dest,package,self.book,0,self.md5,self.variant,self.expected,1,self.folder,self.reader.atomic_write_bytes,writer=writer,metrics=metrics)
+                self.assertEqual(len(second),4)
+                self.assertEqual(self.dest.stats()["references"],16)
+
     def test_direct_pool_request_ignores_proxy_and_refuses_redirect(self):
         target_calls=[]
         class Target(BaseHTTPRequestHandler):
@@ -227,7 +305,18 @@ class PoolDownloadPipelineTest(unittest.TestCase):
         lib=self.reader.Library(self.root/"network-reader");base=f"http://127.0.0.1:{source.server_port}"
         try:
             with patch.dict(os.environ,http_proxy="http://127.0.0.1:9",HTTP_PROXY="http://127.0.0.1:9",no_proxy="",NO_PROXY=""):
-                self.assertEqual(lib._tts_get_bytes(base,"/pool-transfer?ok=1")[0],b"direct")
+                data,headers=lib._tts_get_bytes(base,"/pool-transfer?ok=1")
+                self.assertEqual(data,b"direct")
+                self.assertGreater(headers["pool_headers_wall_ms"],0)
+                self.assertGreaterEqual(headers["pool_body_wall_ms"],0)
+                lib.sync_jobs["wire-test"]={"id":"wire-test","status":"running","total":1,"done":0}
+                lib.sync_job_ids.append("wire-test")
+                self.assertEqual(lib._fetch_pool_chunks("wire-test",base,self.book,0,self.md5,self.variant,[self.detail["chunks"][0]]),b"direct")
+                stats=lib.get_active_sync_job()["job"]["pool_transfer"]
+                self.assertEqual((stats["http_timed_requests"],stats["http_body_bytes"],stats["wire_bytes"]),(1,6,6))
+                self.assertGreater(stats["http_headers_wall_ms"],0)
+                self.assertGreaterEqual(stats["http_body_wall_ms"],0)
+                self.assertNotIn("first_monotonic",stats)
                 with self.assertRaises(self.reader.ApiError) as exc:lib._tts_get_bytes(base,"/pool-transfer?redirect=1")
                 self.assertEqual(exc.exception.extra["remote_status"],302);self.assertEqual(target_calls,[])
         finally:

@@ -109,6 +109,64 @@ with patch.object(r,'_read_corpus_index',side_effect=AssertionError('reopened ca
         self.assertFalse(self.snapshot(b)["known"])
         self.assertEqual(self.snapshot(a)["hits"],1)
 
+    def test_payload_dimensions_backfill_and_cross_voice_pack_dedup(self):
+        a=self.book("a","a");b=self.book("b","b")
+        _,owner=self.voice(a,"legacy",self.shared);self.voice(a,"voices/v2",self.shared);self.voice(a,"voices/v3",self.unique);self.voice(b,"legacy",self.shared)
+        physical=self.reader/a['audio_dir']/'unindexed.wav';physical.write_bytes(b'fixture audio file length only')
+        old_a=self.snapshot(a);old_b=self.snapshot(b);self.assertTrue(old_a['known'] and old_b['known'])
+        def expected(recipe):
+            with sqlite3.connect(self.pool.db_path) as db:
+                values=[db.execute('SELECT p.id,p.bytes FROM packs p JOIN assets a ON a.pack=p.id WHERE a.id=?',(row['asset_id'],)).fetchone() for row in recipe['parts']]
+            return sum(n for _,n in values),dict(values)
+        l1,p1=expected(self.shared);l2,p2=expected(self.unique)
+        with patch.object(self.shelf,'_read_corpus_index',side_effect=AssertionError('size backfill reread index')),patch.object(server,'_pool_backend',side_effect=AssertionError('size backfill revalidated pool')):
+            with self.assertRaises(stats_cache.CachePending):stats_cache.inspect(self.shelf,a,a['content'],payload_sizes=True,cache_only=True)
+            first=stats_cache.inspect(self.shelf,a,a['content'],payload_sizes=True)
+            second=stats_cache.inspect(self.shelf,b,b['content'],payload_sizes=True)
+        self.assertEqual(first['pool_logical_bytes'],2*l1+l2);self.assertEqual(first['pool_unique_bytes'],sum({**p1,**p2}.values()));self.assertEqual(first['pool_pack_count'],len({**p1,**p2}))
+        self.assertEqual(second['pool_logical_bytes'],l1);self.assertEqual(second['pool_unique_bytes'],sum(p1.values()))
+        self.assertEqual(first['directory_audio_bytes'],physical.stat().st_size);self.assertEqual(first['size'],old_a['size'])
+        fresh=server.Library(self.reader)
+        with patch.object(journal,'payload_sizes',side_effect=AssertionError('repeated payload metadata calculation')),patch.object(fresh,'_read_corpus_index',side_effect=AssertionError('repeated index read')):
+            warm=stats_cache.inspect(fresh,a,a['content'],payload_sizes=True,cache_only=True)
+            self.assertEqual(warm['pool_unique_bytes'],first['pool_unique_bytes']);self.assertEqual(warm['pool_logical_bytes'],first['pool_logical_bytes'])
+        # Changing one published owner invalidates exact dimensions. Other
+        # previously verified shared pack users remain valid independently.
+        with sqlite3.connect(self.pool.db_path) as db:db.execute('DELETE FROM refs WHERE owner=? AND position=0',(owner,))
+        broken=stats_cache.inspect(self.shelf,a,a['content'],payload_sizes=True)
+        self.assertFalse(broken['known']);self.assertIsNone(broken['pool_unique_bytes']);self.assertIsNone(broken['pool_logical_bytes'])
+        with patch.object(journal,'payload_sizes',side_effect=AssertionError('unrelated consumer invalidated')):
+            self.assertEqual(stats_cache.inspect(self.shelf,b,b['content'],payload_sizes=True,cache_only=True)['pool_unique_bytes'],second['pool_unique_bytes'])
+
+    def test_native_slice_unique_size_but_no_fake_logical_bytes(self):
+        import numpy as np,soundfile as sf
+        path=self.base/'native.wav';sf.write(path,np.linspace(-.2,.2,480,dtype=np.float32),24000,subtype='PCM_16')
+        recipe=self.pool.import_legacy(dict(sample_rate=24000,format='wav',bytes=path.stat().st_size,reusable_parts=[dict(start=0,count=240,key='part1'),dict(start=240,count=240,key='part2')]),path)
+        a=self.book('native','a');self.voice(a,'legacy',recipe)
+        with patch.object(journal,'payload_sizes',side_effect=AssertionError('fresh geometry must include pack metrics')):
+            first=stats_cache.inspect(self.shelf,a,a['content'],payload_sizes=True)
+        self.assertTrue(first['known']);self.assertEqual(first['pool_unique_bytes'],path.stat().st_size);self.assertEqual(first['pool_pack_count'],1)
+        self.assertIsNone(first['pool_logical_bytes']);self.assertIn('切片',first['pool_size_reason'])
+        with patch.object(journal,'payload_sizes',side_effect=AssertionError('native unknown logical recomputed')):
+            warm=stats_cache.inspect(self.shelf,a,a['content'],payload_sizes=True,cache_only=True)
+        self.assertIsNone(warm['pool_logical_bytes']);self.assertEqual(warm['pool_unique_bytes'],first['pool_unique_bytes'])
+
+    def test_cache_only_and_existing_watch_do_not_reserve_pool_writer(self):
+        b=self.book("b","b");_,owner=self.voice(b,"legacy",self.shared)
+        self.assertTrue(self.snapshot(b)["known"])
+        deps=[("owner",owner)]+[("asset",part["asset_id"]) for part in self.shared["parts"]]
+        writer=sqlite3.connect(self.pool.db_path,timeout=.2)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            start=time.monotonic()
+            with patch.object(self.shelf,"_read_corpus_index",side_effect=AssertionError("cache only parsed index")),patch.object(server,"_pool_backend",side_effect=AssertionError("cache only entered pool validator")):
+                observed=stats_cache.inspect(self.shelf,b,b['content'],cache_only=True)
+                self.assertTrue(observed['known']);self.assertEqual(observed['hits'],1)
+            self.assertIsNotNone(journal.watch(self.pool.db_path,deps))
+            self.assertLess(time.monotonic()-start,.2)
+            print('cache-only and already-watched dependency while competing SQL write ms',round((time.monotonic()-start)*1000,2),flush=True)
+        finally:writer.rollback();writer.close()
+
     def test_missing_trigger_rotates_authority_and_no_failed_cache(self):
         b=self.book("b","b");file,owner=self.voice(b,"legacy",self.shared)
         self.assertTrue(self.snapshot(b)["known"]);self.assertEqual(self.snapshot(b)["hits"],1)

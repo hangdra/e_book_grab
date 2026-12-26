@@ -46,11 +46,11 @@ TRIGGERS={
 }
 
 
-def _open(path,write=False):
+def _open(path,write=False,timeout=None):
     path=Path(path).resolve()
     if not path.is_file():raise FileNotFoundError(path)
     return sqlite3.connect(path.as_uri()+("?mode=rw" if write else "?mode=ro"),
-                           uri=True,timeout=.25 if write else 2)
+                           uri=True,timeout=timeout if timeout is not None else (.25 if write else 2))
 
 
 def _normalize(sql):
@@ -70,16 +70,31 @@ def _identity(path):
     return (str(Path(path).resolve()),int(st.st_dev),int(st.st_ino))
 
 
-def watch(path,deps):
+def watch(path,deps,*,yield_check=None):
     """Register watched dependencies before validation, then return commit token.
 
     Never initialize a new pool or wait on an active long writer. Cap tracking
     rows; if capacity is reached, untracked variants remain uncached.
     """
+    if yield_check is not None:yield_check()
     deps=sorted(set((str(k),str(v)) for k,v in deps if v))
     if not deps or len(deps)>MAX_WATCH:return None
     try:
         identity=_identity(path)
+        try:
+            with closing(_open(path,timeout=.05)) as db:
+                db.execute("BEGIN")
+                instance,seq=_installed(db)
+                count=0
+                for start in range(0,len(deps),256):
+                    if yield_check is not None:yield_check()
+                    part=deps[start:start+256];values=",".join("(?,?)" for _ in part)
+                    found=db.execute(f"WITH wanted(kind,ident) AS (VALUES {values}) SELECT COUNT(*) FROM wanted w JOIN {WATCH} v USING(kind,ident)",[x for pair in part for x in pair]).fetchone()[0]
+                    if found!=len(part):break
+                    count+=found
+                if count==len(deps):return dict(db=list(identity),instance=instance,seq=seq)
+        except (OSError,sqlite3.Error,ValueError,TypeError):pass
+        if yield_check is not None:yield_check()
         with closing(_open(path,True)) as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(f"CREATE TABLE IF NOT EXISTS {META}(id INTEGER PRIMARY KEY CHECK(id=1),instance TEXT NOT NULL,epoch INTEGER NOT NULL)")
@@ -108,8 +123,11 @@ def watch(path,deps):
                     found=db.execute(f"WITH wanted(kind,ident) AS (VALUES {values}) SELECT COUNT(*) FROM wanted w JOIN {WATCH} v USING(kind,ident)",[x for pair in part for x in pair]).fetchone()[0]
                     extra+=len(part)-int(found)
                 if existing+extra>MAX_WATCH:return None
-            db.executemany(f"INSERT OR IGNORE INTO {WATCH}(kind,ident) VALUES(?,?)",deps)
+            for start in range(0,len(deps),1024):
+                if yield_check is not None:yield_check()
+                db.executemany(f"INSERT OR IGNORE INTO {WATCH}(kind,ident) VALUES(?,?)",deps[start:start+1024])
             instance,seq=_installed(db)
+            if yield_check is not None:yield_check()
             db.commit()
         return dict(db=list(identity),instance=instance,seq=seq)
     except (OSError,sqlite3.Error,ValueError,TypeError):return None
@@ -120,11 +138,11 @@ def _changed(db,seq,deps):
     return any(tuple(row) in wanted for row in db.execute(f"SELECT kind,ident FROM {WATCH} WHERE revision>?",(int(seq),)))
 
 
-def current(path,token,deps):
+def current(path,token,deps,*,timeout=2):
     """Check only committed changed dependency keys, not per-asset queries."""
     try:
         if token["db"]!=list(_identity(path)):return None
-        with closing(_open(path)) as db:
+        with closing(_open(path,timeout=timeout)) as db:
             db.execute("BEGIN")
             instance,seq=_installed(db)
             if instance!=token["instance"] or seq<int(token["seq"]):return None
@@ -169,3 +187,56 @@ def exact_refs(path,manifests):
             for i,(owner,parts) in expected.items():result[i]=bool(parts and actual.get(owner)==parts)
         return result
     except (OSError,sqlite3.Error,ValueError,TypeError):return result
+
+
+def payload_sizes(path,deps,*,exact_owners=None,allow_logical=True,yield_check=None):
+    """One metadata-only pass over already verified owner/asset dependencies.
+
+    Pack bytes are actual encoded length, not manifest estimates. Every pack
+    is counted once in the unique set. Logical byte totals are exact only if
+    every reference is an independently complete pack and generations can be
+    identified unambiguously. This result is valid only under the caller's
+    verified filesystem signature and dependency token (checked again after).
+    """
+    wanted_owners={str(v) for k,v in deps if k=="owner"}
+    wanted_assets={str(v) for k,v in deps if k=="asset"}
+    if not wanted_owners and not wanted_assets:return dict(packs={},unique_bytes=0,logical_bytes=0,pack_count=0,reason="")
+    if not wanted_owners or not wanted_assets:return None
+    exact=None if exact_owners is None else list(dict.fromkeys((str(o),str(g)) for o,g in exact_owners))
+    if exact is not None and {o for o,_ in exact}!=wanted_owners:return None
+    if exact_owners is not None and len(exact)!=len(exact_owners):allow_logical=False
+    seen_assets=set();generations={};packs={};logical=0;whole=True;extra=False
+    try:
+        with closing(_open(path)) as db:
+            db.execute("BEGIN")
+            keys=exact if exact is not None else sorted(wanted_owners)
+            for offset in range(0,len(keys),256):
+                if yield_check is not None:yield_check()
+                part=keys[offset:offset+256]
+                sql=("WITH wanted(owner,generation) AS (VALUES "+",".join("(?,?)" for _ in part)+") "
+                     "SELECT r.owner,r.generation,r.asset,a.pack,p.bytes,a.start,a.count,p.count "
+                     "FROM wanted w JOIN refs r USING(owner,generation) LEFT JOIN assets a ON a.id=r.asset LEFT JOIN packs p ON p.id=a.pack") if exact is not None else (
+                     "SELECT r.owner,r.generation,r.asset,a.pack,p.bytes,a.start,a.count,p.count FROM refs r "
+                     "LEFT JOIN assets a ON a.id=r.asset LEFT JOIN packs p ON p.id=a.pack WHERE r.owner IN ("+",".join("?" for _ in part)+")")
+                params=[x for pair in part for x in pair] if exact is not None else part
+                for owner,generation,asset,pack,n,start,count,pack_count in db.execute(sql,params):
+                    generations.setdefault(owner,set()).add(generation)
+                    if asset not in wanted_assets:
+                        extra=True;continue
+                    if not isinstance(pack,str) or len(pack)!=64 or n is None or int(n)<=0:return None
+                    n=int(n);seen_assets.add(asset)
+                    if pack in packs and packs[pack]!=n:return None
+                    packs[pack]=n
+                    logical+=n
+                    if start!=0 or count!=pack_count:whole=False
+            if seen_assets!=wanted_assets or set(generations)!=wanted_owners:return None
+            if exact is not None and { (o,g) for o,gs in generations.items() for g in gs }!=set(exact):return None
+            if yield_check is not None:yield_check()
+        generation_known=exact is not None or all(len(gs)==1 for gs in generations.values())
+        if extra or not allow_logical or not generation_known:
+            reason="引用代际或出现次数不能精确确认";logical=None
+        elif not whole:
+            reason="共享整包包含切片，压缩字节无法精确分摊到单句";logical=None
+        else:reason=""
+        return dict(packs=packs,unique_bytes=sum(packs.values()),logical_bytes=logical,pack_count=len(packs),reason=reason)
+    except (OSError,sqlite3.Error,ValueError,TypeError,OverflowError):return None

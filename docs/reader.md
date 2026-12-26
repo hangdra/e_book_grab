@@ -279,6 +279,49 @@ sequenceDiagram
 **回归**：`python -B -m unittest tests.test_pool_download_pipeline tests.test_remote_manage_integration tests.test_reader_coverage_bulk tests.test_corpus_transfer -q` 17项中16通过、1项因Mac reader-only未装FastAPI跳过（9.634秒）。包括真实独立Opus压缩包跨章重叠/单写者/断点恢复、暂停阻止新包、取消在飞不写、20块部分包只补缺、坏包不中断其他章、同ID冲突回滚/确定性remap、旧实体拒绝回退、相同包重复无写、代理环境下LAN直连及302拒绝、实际隔离远端管理入口与合规音频播放。模拟源使用只读URI，不改变真实源池、书籍正文或已有语料；测试全部目的文件都在系统TEMP，未修改Windows、未重启本地生产服务、未启动用户同步任务。
 
 
+#### 全书大池真实下载复测与 SQLite 接收写入（Mac，2026-12-26；源码已实现 / 隔离验证）
+
+**真实生产定位。** 用户在《遮天》下载中看到约55 Mbps。只读采样旧运行实例、未并发发起第二个下载：本机到192.168.0.120路由 `en0`，60.5秒内完成76章/935块，实际已提交203,808,097 B ZIP，端到端约3.21 MiB/s（26.9 Mbps）；HTTP新接收206,344,671 B/累计24.95秒，约7.89 MiB/s（66.2 Mbps，包含源端构包/连接/传输，非网卡峰值）；新完成79个包全部预取命中。Mac接收持久化累计60.59秒、索引1.44秒，两阶段与HTTP部分重叠。该时点真实池约3.12 GiB，155,523独立压缩包、165,436引用；监视表171,554键、10个事务触发器，WAL曾69 MiB、默认SQLite页缓存2MiB/1000页自动checkpoint、FULL同步。管理统计在旧版会重复全库详情扫描、登记监视键并获取写事务，与下载争抢；修复管理统计另见本篇11.3。不能把真实只有几十Mbps归咎于代理或单看网络；此次主等待是本机校验/SQL/发布，不能凭旧小池模拟的54–67 MiB/s推断生产可跑满。
+
+```mermaid
+flowchart TD
+    A["当前任务单一owner收到已核验原ZIP"] --> B{"已有同一设备/inode的写连接？"}
+    B -- 否 --> C["仅mode=rw打开；WAL+FULL+FK；64MiB页缓存"]
+    B -- 是 --> D["复用连接，未保留未提交数据"]
+    C --> E{"WAL≥128MiB？"}
+    D --> E
+    E -- 是 --> F["PASSIVE checkpoint：不等待旧读快照"]
+    F --> G{"WAL≥256MiB 且仍有已钉住页？"}
+    G -- 是 --> X["拒绝新包，保留已提交、可续传"]
+    E -- 否 --> H["BEGIN IMMEDIATE；入库/冲突核验/引用"]
+    G -- 否 --> H
+    H --> I{"单包事务提交成功？"}
+    I -- 否 --> J["rollback；不发布该包"]
+    I -- 是 --> K["原子manifest，再更新章索引/进度"]
+    K --> L{"本次任务或音色结束/取消？"}
+    L -- 否 --> A
+    L -- 是 --> M["关闭预取和写连接，尾部checkpoint单独计时"]
+```
+
+| 条件 | 现行规则和保护 |
+|---|---|
+| 连接与缓存 | `ReceiveWriter` 仅由当前同步任务owner延迟创建，单线程独占一个SQLite连接，网络预取不写SQL；每包 `BEGIN IMMEDIATE→commit` 或rollback，既有BLOB逐字节相等、SHA/分句/音色/引用核验、先提交后manifest不变。显式 `synchronous=FULL`、FK开启，64 MiB页缓存上限建议值，auto-checkpoint目标32MiB按实际页大小换算（生产4KiB=8192页），WAL可回收保留量64MiB。其他连接配置和全局系统设置不改；绝不关同步。 |
+| WAL保护 | auto-checkpoint/保留量不是实时硬上限，旧读事务可能钉住WAL。每包开始前只检查一次WAL文件大小；≥128MiB使用PASSIVE checkpoint，≥256MiB且仍有未checkpoint页则以明确错误终止本次任务，已经提交的包保持可续传。阈值仅约束本下载任务开始新包，其他独立写者和一次有界包本身仍可能让文件超过阈值。数据库所在路径与设备/inode改变、连接不属于本线程或WAL模式不符同样拒绝继续。 |
+| 不改为跨章多包事务 | 仍有16块/32MiB网络包和上一节单future预取；不增加GPU/网络线程，不为提高吞吐把多章进度变成未提交内存队列。暂停只停止新工作，已提交保留；连接无未提交数据，在任务/音色finally中关闭。无写连接时（单包直接调用）继续使用原 `pool._tx()`。 |
+| 精确诊断 | 现有 `/api/library/sync/active` 与书任务状态 `job.pool_transfer` 增量：`http_timed_requests`、`http_headers_wall_ms`（请求/连接/源准备至收到响应头，非纯源耗时）、`http_body_wall_ms/http_body_bytes`（已成功取得ZIP的body读取，可能存在socket预缓冲）；`persist_zip_sha_wall_ms`、`persist_sql_begin_wall_ms`、`persist_sql_work_wall_ms`、`persist_sql_commit_wall_ms`（事务提交/回滚/旧连接退出）、`persist_manifest_wall_ms`、`persist_writer_close_wall_ms`（可能含尾部checkpoint），`persist_wal_guard_wall_ms/checks`（仅发生防护时，属于BEGIN耗时子集）。每真实包只记录累计一次，无逐句锁或额外轮询；没有观测值不代表0。`persist_wall_ms` 含各接收子阶段，`index_wall_ms` 与writer close独立。1 MiB/s=8.388608 Mbps；网络/SQL并行时累计不能相加成墙时。 |
+
+**大池压力对照（同批现有合法语料，只读原源，隔离TEMP目的库）**：12个实际原Opus ZIP，18.16 MiB、83块；先做155,000无关模拟索引行（314.1 MiB，与真实索引数量接近，但不冒充真实3GiB BLOB池），旧每包连接1.900/2.084秒，单持久2MiB/64MiB连接1.911/1.914秒，仅持久64MiB+32MiB WAL含尾1.724秒。旧第一轮ZIP/SHA 44ms、SQL体987ms、commit812ms、manifest fsync33ms，绝大多数耗在SQL语句/提交而不是ZIP解压或编码。再以50,000关联索引和真实相同10触发器、171,554合成监视键复测；早期4包/8包事务比单包持久连接无稳定优势（分别1.228/1.178 vs1.181秒，含尾），故保留单包事务。最终真实代码ABBA如下：
+
+| 隔离接收（无另一个实际远端下载） | 原ZIP接收+持久+末尾关闭墙时 | 吞吐 MiB/s |
+|---|---:|---:|
+| 旧每包新连接，两次 | 1.435 / 1.461 s | 12.65 / 12.43 |
+| 任务持久FULL连接，两次 | 1.413 / 1.200 s | 12.85 / 15.13 |
+
+平均墙时1.448→1.3065秒（-9.8%），SQL语句约801→661ms（-17.5%），逐包提交576→398ms，尾部关闭单独约114–255ms，已包含在总墙时。四臂压缩BLOB、资产、证明和目标时间轴合并SHA完全相同（`ba41d3e45baf590520143e9bd7853b8ade6599a9332e9cbacc4808f348d437eb`），新增801真实包/808引用。测试时正式下载仍运行，低优先级隔离实测存在磁盘争抢噪声。该结果和管理页避开活跃写任务的修复可减少写入阻塞，但还不能宣称物理LAN跑满；需下一次实际生产下载观察真实body与SQL阶段，旧运行中的任务不会热切换。Windows源及真实池未修改、未启动并行下载或重启服务。
+
+代码定位（2026-12-26）：`synthesis/src/novel_tts/services/corpus_transfer.py:28 ReceiveWriter`、`:97 transaction`、`:313 receive`；`reader_app/pool_download_pipeline.py:44 receiver` / `:50 close`；`reader_app/server.py:3730 _tts_bytes`、`:6755 _fetch_pool_chunks`、`:6801 _download_pool_chunks`、`:6977 _run_readaloud_sync`、`:8256 _download_voice`（此处行号以函数为稳定锚点）。**回归**：`python -B -m unittest tests.test_pool_download_pipeline tests.test_remote_manage_integration tests.test_reader_coverage_bulk tests.test_corpus_transfer tests.test_network_proxy_policy -q`，27项26通过/1可选FastAPI跳过，22.824秒。新增真实SQLite前置读快照钉住WAL/释放后续传、故障触发器整包回滚后复用、FULL/缓存/FK确认、事务提交先于manifest、连接身份以及真实HTTP公开阶段指标测试。全部测试在TEMP，既有真实压缩原语料仅只读，不进行解码/合成，未改用户数据或Windows服务。
+
+
 ### 本项目 HTTP 代理隔离（Mac，2026-12-26，现行）
 
 ```mermaid
@@ -404,7 +447,7 @@ flowchart TD
 
 20秒限时真实Chromium回归：故意不返回统计，20.04s后显示终态统计失败、总数保持未知而非0；手动重试模拟10.1s冷查询，10.18s正确就绪，未在历史8s限时错误中断。
 
-### 11.3 持久朗读统计索引（Mac源码已实现 / 隔离验证；待部署）
+### 11.3 持久朗读统计索引（Mac已部署；以下为首次实现隔离验证）
 
 冷统计不是合成：它是读本地索引、计算物理文件大小与时长、核验分句区间是否覆盖全书、检查虚拟清单所引用的SQL资产及owner的真实发布位置。旧管理详情与远端可下载差异扫描各自重复执行这些操作，进程内60秒TTL还会无条件重新读清单、逐资产SQL。历史实测大书单次9秒以上。新机制按实际变化重建，不按时间失效。
 
@@ -441,3 +484,191 @@ flowchart TD
 **回归**：`tests.test_reader_stats_persistent` 6/6，通过新Python进程冷启动持久命中且禁止重新读index/SQL验证、不同音色/书籍精准失效、真实共享引用外部SQL删除单位置、恢复、无关新发布不失效、原地文件改变并恢复mtime、不可变资产改写、触发器丢失，及并发singleflight和旧语料inventory复用。最终persistent+reader bridge+progress+原bulk+迁移gateway联合17/17，通过。真实Chromium旧目录、继续阅读、20秒超时重试等回归全部通过；另可选真实合成worker迁移测试因Mac未安装uvicorn不能运行，不计为通过。没有在生产pool建立任何journal表/触发器或stats文件（只读sqlite_master核实），没有重启生产服务；待部署后观察book cache hits/misses和实际首/次更新。
 
 **代码定位**（当前快照 2026-12-26）：`reader_app/stats_cache.py:43 folder_snapshot`、`:98 _cached`、`:120 _persist`、`:133 _virtual`、`:187 _singleflight`、`:220 _compute_variant`、`:285 inspect`、`:336 migration_inventory`；`reader_app/coverage_journal.py:19 _trigger`、`:73 watch`、`:123 current`、`:146 exact_refs`；`reader_app/server.py:1374 _book_public`、`:1643 _scan_remote_availability`；`reader_app/audio_migration.py:77 _catalogue`、`:92 _local_scan` 与原 `:234 preview_local`、`:259 start`；`tests/test_reader_stats_persistent.py`。
+
+
+### 11.4 正在下载时管理卡片的朗读统计（2026-12-26；同步冷检已由11.5替代，其它规则保留）
+
+现有持久统计必须与当前下载写入分离，不能因为一首长书的冷核验阻塞整个书架或把正常等待标记成失败。管理页显示上次核验的数据及时间和当前状态；真正播放、下载、删除仍经原完整身份/语料验证，不使用展示快照授予权限。
+
+```mermaid
+flowchart TD
+    A["管理目录：精确书籍身份"] --> B{"同书同正文版本同朗读路径的上次核验快照？"}
+    B -- 有 --> C["立即显示大小/时长及上次核验时间"]
+    B -- 无 --> D["待核验，不显示虚假0"]
+    C --> E{"本书正在下载/写入？"}
+    D --> E
+    E -- 是 --> F["等待任务结束；卡片既有任务进度独立更新"]
+    E -- 否 --> G{"只读文件指纹和精确引用缓存命中？"}
+    G -- 是 --> H["返回当前核验值，不等待冷检锁"]
+    G -- 否 --> I{"其它朗读任务写入 / 冷检门忙？"}
+    I -- 是 --> J["等待，不判失败；保留上次值"]
+    I -- 否 --> K["单冷检门；先返回已经完成的书，余项随后处理"]
+    K --> L{"真实核验通过？"}
+    L -- 是 --> H
+    L -- 暂时忙 --> J
+    L -- 否 --> M["明确原因；上一有效快照不清空，旧正文不复用"]
+```
+
+| 条件 | 实际处理 |
+|---|---|
+| `state?directory=1`（管理页） | 只读当前目录，批量读取现有 `reader-stat-index.sqlite3` 中单独的卡片快照条目。快照仅保存上次确切核验的大小、时长、覆盖状态等标量及 `audio_checked_at`；key含稳定书ID，签名含当前正文revision/MD5/book ID、正文大小/修改日期及实际朗读路径。身份未确认、版本/路径改变时不沿用旧值。用于其它阅读/同步入口的纯目录仍不返回这些历史字段。 |
+| `manage-details` | 同时请求1–4书。首先尝试只读快车道：文件metadata及变更journal精确时直接响应；空目录也能只凭目录确认没有语料。冷扫描独立串行，先返回可用结果，`deferred` 指本次未处理的其余书；单书因写入/冷检门/暂时SQL不可用进入 `detail_state=waiting`，`retry_after_ms=15000`，不是`error`。快车道不占冷检门，不为期望命中写journal或更新缓存token；已完整登记的watch集合读取验证，无需再预留pool写锁。 |
+| 活动下载 | `active_audio_writers` 非阻塞读取sync运行任务。目标书不扫描不断变化的目录；其它书可只读复用当前缓存，但冷检统一推迟到写入结束。任务已有进度条继续显示实际下载和章节进度，不把当前尚未核验的片段当已发布语料。远端可用性后台活动期也只查有证据的非目标缓存，无局部确证则不取昂贵远端矩阵。 |
+| 前端 | 每个请求最多20s；busy/waiting本次结束，不再每0.5s重查8次，不把暂时忙置红。已核验数据更新中/等待/真实失败仍显示上次核验时间、大小及时长；真正不同正文丢弃旧快照。30s静默轮询仅取目录/运行任务，不重新请求所有已返回统计的书；新书、改变正文、已到退避期的等待项或明确操作才触发对应统计。任务结束时仅目标书与之前等待的书重新检查。单卡“重试统计”只请求本书；全局手动刷新仍可显式核验全书架。后台目录仅更新变化的卡片，保护滚动及选区。 |
+| 数据安全 | 上次核验快照不保证此刻文件仍在，也不用于授权删除/播放。外部未受本服务控制的文件或SQL修改，下一次确切核验时根据11.3真实依赖失效；静默目录轮询不冒充重新核验。写入期冷统计不会抢下载事务；旧版本未确认值不会伪装成完整覆盖。 |
+
+**实库只读诊断**：当《遮天》后台下载处于running，真实15书目录返回39ms；无关《灵飞经》的旧版单书详情只耗2ms却返回`busy=true, books=[]`。服务访问记录出现每批4本同URL约0.5s连续8次重试，30s后重复全书架。旧持久索引实际17个条目（6个正向已核验）；原全局锁与前端回退把临时忙误显示成统计失败。新版未重启/未改变正在写入的实际数据库。
+
+**隔离验证**：真实HTTP临时书库同时持有冷检门，书A正在写入、书B已核验、书C冷缓存，目录与三书混合请求6.64ms；A待核验且绝不扫其目录、B正常返回、C待核验且不冷检。修改B正文revision后不复用旧快照；释放写入后C成功核验。真实 Chromium 初始1次详情、执行静默30s轮询回调新增0次详情、单卡手动重试只查1本；真正失败保留上一有效大小及日期，旧有首次6卡198.96ms、20.07s超时终态与10.19s慢成功回归均通过。另用真实临时SQLite pool持有`BEGIN IMMEDIATE`竞争写锁，只读缓存命中+已登记watch复核共1.87ms、无深检或pool写保留；原精确依赖、外部SQL变更、重启复用与阅读入口13/13联合通过（本次512清单冷72.09ms、持久热3.54ms）。本次测试均在临时目录、隔离端口，不执行真实下载或停止服务。
+
+**代码定位（2026-12-26）**：`reader_app/manage_catalog.py:66 directory`、`:145 active_audio_writers`、`:156 details`；`reader_app/stats_cache.py:107 _cached`、`:158 remember_card`、`:166 previous_cards`、`:344 inspect`；`reader_app/coverage_journal.py:73 watch`、`:135 current`；`reader_app/server.py:1374 _book_public`、`:1643 _scan_remote_availability`；`reader_app/web/manage.html:1549 updateAudioSummary`、`:1575 loadManageDetails`、`:1633 load`、`:2315 bookCard`；`tests/test_manage_catalog.py:95 test_active_writer_preserves_previous_and_unrelated_ready_without_cold_scan`、`:203 test_chromium_writer_waiting_previous_and_no_repeated_shelf_scan`。行号会随源码同步变化，以函数为准。
+
+
+### 11.5 统计任务独立后台化（2026-12-26，Mac 源码已实现、隔离验证）
+
+实机《遮天》约2万朗读块下载自然完成后，首次全量核验已超过25秒，原20秒HTTP统计限时不再合理：下载已完成不等于统计已完成。因此不继续增加HTTP超时时间，将**核验任务**与**状态查询**彻底分开。
+
+```mermaid
+flowchart TD
+    A["/manage-details：当前书目轻目录 + task scope"] --> B{"同书/正文版本/朗读路径在途任务？"}
+    B -- 是 --> C["立即返回原job_id和状态"]
+    B -- 否 --> D{"当前书正在写入？"}
+    D -- 是 --> E["waiting：保留11.4上次快照"]
+    D -- 否 --> F["创建至多512书任务表，快检队列"]
+    F --> G["独立单快检 worker：只读文件指纹/持久索引"]
+    G -- 命中 --> H["ready：返回当前核验并持久化快照"]
+    G -- 未命中且无写入 --> I["另一个单槽冷检 worker"]
+    G -- 写入期未命中 --> E
+    I --> J{"每128清单/SQL批、64章/1024watch条目有写入？"}
+    J -- 是 --> E
+    J -- 否 --> K{"当前正文和路径仍精确匹配？ 核验成功？"}
+    K -- 成功 --> H
+    K -- 版本或路径改变 --> L["stale：拒绝借用旧结果"]
+    K -- 真异常 --> M["error：说明原因并保留上一有效数值"]
+    C --> N["浏览器2.5s一次合并状态查询，最多64书"]
+    E --> N
+    H --> N
+    L --> N
+    M --> N
+```
+
+| 分支/契约 | 当前实现 |
+|---|---|
+| HTTP 请求 | `GET /api/library/manage-details?ids=...&refresh=1` 最多4书，只读取精确目录并登记任务；不遍历语料目录、不读取所有清单、不在HTTP内等待冷检。普通轮询 `&poll=1` 最大64书，读取已存在状态，不将轮询称作重新核验。`detail_job_id`、`detail_phase=fast/cold`、`detail_state=queued/running/waiting/ready/error/stale`、`detail_elapsed_ms`、`retry_after_ms` 区分排队、运行、终态。 |
+| 任务范围与重入 | 以稳定书ID、当前revision/MD5/book ID、朗读路径及外部正文文件身份定scope，同scope在途任务，无论刷新或重新进入页面，都复用同一job ID。独立单快检槽可在大书冷检期间完成其他小书/缓存命中。最多512条任务，旧终态可淘汰，过期排队不会无限积累；异常 worker 捕获并返回明确终态。当前进程管理在途状态，关闭或刷新网页不取消它；服务重启中断的尚未核验工作由下次页面请求安全重新登记，已完成的书/音色统计仍在11.3和11.4持久索引中。 |
+| 让出写入 | 下载写入开始时，活动目标书不查；快检只读不抢pool写锁，冷检在开始以及每128清单/引用批、每64章、依赖watch注册1024条边界非阻塞检查任务状态。已开始单次短事务可以结束或回滚，后续停检等待；共享已完成音色的有效统计不丢。自动远端可用性扫描仅请求已核验本地缓存，没有确证则不发每书昂贵远端矩阵；用户明确查看某本书的真实矩阵仍按原入口核验。 |
+| UI | 初始批最多4书，后续合并轮询每2.5秒且页面不可见即停止轮询，服务端在途任务继续。`queued`/`running` 显示后台队列/长书核验和实际累计秒数，不显示虚假百分比。20秒只限制单次HTTP传输，传输未返回不判后台失败（有界退避后等待状态），真正后台error才显示明确未确认/失败；已有同版本快照始终保留。静默目录更新不触发全书架重检；任务全部终态后再发低频远端状态/迁移库存请求。 |
+| 结果安全 | 完成前复核书籍revision和真实朗读路径；异版本拒绝旧结果，新登记不会重复消费旧任务。未确认覆盖不证明整书可播放。队列与快照均不修改正文/音频引用，用户播放及删除仍走真实校验。 |
+
+**实测与回归**：真实现网旧《遮天》冷首检 >25s 为改造触发条件（此前新部署目录 78ms）。隔离真实HTTP在冷检线程阻塞期间，初次与重新连接均小于0.5s，另一本小书返回ready；真实Chromium故意让冷检持续20.5秒，显示“后台长书核验中”且无统计失败，重载页面及再次请求共享原job ID，实际深检仅1次；释放后变ready，真正后台异常才保留旧统计并显示“更新未确认”。异步管理+持久索引12/12通过；最终路径/revision核验、写入让出、旧持久索引以及读书/右侧目录联合回归15/15通过。当前源代码验证均为临时库，不在真实库执行测试写入。生产实例重载后应再直接以真实《遮天》验证 HTTP 快速返回、后台实际完成时间及完整性。
+
+**代码位置（2026-12-26）**：`reader_app/manage_catalog.py:147 active_audio_writers`、`:180 _compute_detail`、`:233 _DetailJobs`、`:322 details`；`reader_app/stats_cache.py:185 _virtual`、`:357 inspect`；`reader_app/coverage_journal.py:73 watch`；`reader_app/server.py:1374 _book_public`、`:1643 _scan_remote_availability`、`/api/library/manage-details` 路由；`reader_app/web/manage.html:1575 loadManageDetails`、`:1650 load`、`:2332 bookCard`；`tests/test_manage_catalog.py:113 test_long_cold_worker_returns_immediately_and_deduplicates`、`:132 test_chromium_long_job_reload_and_true_failure_preserves_previous`。
+
+
+### 11.6 管理卡片朗读大小的实际口径（2026-12-26，Mac 源码已实现）
+
+单句 SQL/Opus 资产池的音频不存储在书目录。旧卡片将 `audio_size`（目录文件长度）写成“本地朗读数据总大小”，因此大型已同步图书显示几百 MiB 而实际引用的编码包达数 GiB。新卡片分开三种不可互换的口径，并额外列出目录内独立音频文件长度。
+
+```mermaid
+flowchart TD
+    A["第11.5节后台统计任务"] --> B["已有文件metadata指纹：目录全部文件/独立音频文件"]
+    A --> C{"已核验当前coverage缓存与引用token？"}
+    C -- 新冷核验 --> D["原几何校验SQL同时返回 pack ID、实际字节、整包标志"]
+    C -- 旧coverage缓存 --> E{"同证明的尺寸索引存在？"}
+    E -- 是 --> F["仅复用标量尺寸，跨音色时合并持久pack集合"]
+    E -- 否 --> G["后台一次性通过已核验owner/asset索引补尺寸，不重读原清单"]
+    D --> H{"每次引用对应完整独立包且代际明确？"}
+    G --> H
+    H -- 是 --> I["累计实际压缩包字节 / 逐引用"]
+    H -- 否 --> J["逻辑字节待确认；不假设切片线性压缩"]
+    I --> K["按本书pack ID并集去重，保存在独立尺寸表"]
+    J --> K
+    F --> L["管理卡片：目录、逻辑及去重独立显示"]
+    K --> L
+    B --> L
+```
+
+| API及页面项 | 精确口径 |
+|---|---|
+| `audio_directory_bytes` / 旧兼容 `audio_size`（目录文件） | 本书朗读目录所有文件的 `stat().st_size` 总和，包含清单、索引、旧独立音频等；不包含SQL池，不是文件系统已分配块或可释放空间。 |
+| `audio_directory_audio_bytes`（目录内音频） | 上述目录文件中现有 `.wav/.opus/.ogg/.mp3/.m4a/.flac` 等音频文件的实际长度，已包含在目录文件内，不再相加。物理旧音频同样真实计入。 |
+| `audio_pool_logical_bytes`（SQL逻辑引用） | 已核验的语料清单所引用的完整独立编码包，按真实引用位置累计 `packs.bytes`，重复使用同一包会重复计入。原生整包的一部分、多个无法分辨的引用代际不具有精确独立压缩长度，此时 `null` 和 `audio_pool_size_reason` 明示原因，不用码率/时长猜测。 |
+| `audio_pool_unique_bytes` / `audio_pool_pack_count`（SQL去重包） | 经验证的本书实际引用pack ID在全部音色中的并集，每个编码包仅计一次。其它书可以复用同包，所以**不可跨书相加为数据库大小，也不等于删除本书可释放字节**。不包括SQLite页、索引、WAL及未被这本书引用的包。 |
+
+新冷核验的 `AssetPool.validate_manifests(payload_metadata=True)` 在原已存在的geometry查询上多读 `a.pack`，使用已读 `p.bytes/a.start/a.count/p.count`，并结合完整owner/generation/position核验累计实际包，不再第二遍SQL。不影响默认boolean接口或合成/播放。原有持久覆盖缓存没有此维度时，`stats_cache._cached` 的快车道将缺失标成异步补齐；冷任务直接复用当前已验证owner/asset依赖集合，查询元数据，前后都确认原依赖token，若原owner有多代则安全保留去重包但逻辑引用未知。普通阅读、远端目录、下载不发该尺寸任务。补全的尺寸标量和紧凑包ID集合保存到原派生库 `reader-stat-index.sqlite3` 独立表 `pool_size_entries`（同步coverage签名/事务失效，单书单音色正常暖命中仅查摘要列，不读取去重包集合；需要跨音色去重才合并记录）。该集合是包ID和长度的压缩元数据，不是音频BLOB、不是备份。引用或文件改变清除尺寸proof；缺失/统计异常不让有效覆盖变成朗读失败，不将未确认值置0。
+
+**真实只读《遮天》实测**（20,778个当前虚拟清单、192,029个已验证唯一资产/包）：旧目录指标 **172,177,061 B（164.20 MiB）**，目录内独立音频 **0 B**；真实逐引用逻辑 **4,287,946,994 B（3.993 GiB）**，全书共享池去重 **4,235,815,008 B（3.945 GiB）**。旧index汇总 `bytes=4,366,509,720` 不可视为实际编码字节：抽样38.24秒清单上114,720 B为时长×码率的估计，实际10个独立包合计111,878 B。实库目录指纹183.13ms；本次仅从现有已核验证明做一次只读SQLite元数据补齐80.963秒，紧凑192,029包ID与长度记录6,675,262 B；该一次性任务在部署后走11.5节异步冷槽，HTTP不会等待它。原库没有人工改写，本次测量无音频BLOB返回、无解码。后续已有尺寸索引无需重复SQL；实际变更的冷校验直接附带包信息。
+
+**隔离测试**：真实临时池重复引用、同书跨音色共享、跨书共享、外部SQL单引用删除精准失效、旧覆盖缓存不重读清单/索引且可补尺寸、暖命中不重新查pack，原生两句切片唯一包大小精确但逻辑值明确未知。新版冷核验可直接利用几何查询，不调用旧缓存补齐SQL；最终持久尺寸/管理/右侧目录联合15/15通过，真实 Chromium 验证三种容量标签、20.5秒后台核验重载及真实错误保留快照；JS语法与diff检查通过。显示文件长度及SQL三项独立，并注明跨书共享。未对生产音频、数据库或运行任务做任何人工修改。
+
+**代码定位**：`reader_app/stats_cache.py:112 _size_record`、`:151 _backfill_size`、`:167 _cached`、`:206 _persist`、`:268 _virtual`、`:464 inspect`；`reader_app/coverage_journal.py:192 payload_sizes`；`synthesis/src/novel_tts/services/asset_pool.py:1251 validate_manifests`；`reader_app/server.py:1374 _book_public`；`reader_app/web/manage.html:2338 bookCard`；`tests/test_reader_stats_persistent.py:112 test_payload_dimensions_backfill_and_cross_voice_pack_dedup`、`:141 test_native_slice_unique_size_but_no_fake_logical_bytes`。行号为当日核对快照，以函数名称为准。
+
+
+### 11.7 管理页本地朗读数据弹窗：本地与远端分离（2026-12-26，Mac 已完成隔离验证）
+
+旧绿块弹窗虽已显示轻目录，但随后同步 `readaloud/corpora` 仍通过全局书库 `get_book_public`、重复本地索引和多次远端MD5匹配，将本地已经下载好的语料等待远端服务。真实《遮天》1821章的旧目录HTTP耗时1.59秒，后端日志随后无相应完整`corpora`返回；全局管理目录却只有44ms，当前下载任务为空。
+
+```mermaid
+flowchart TD
+    A["点击本地朗读数据绿块"] --> B["当前书SQL头/已核验章节几何目录"]
+    B --> C["默认章节标签立即显示虚拟滚动列表"]
+    C --> D{"同当前几何的管理统计job有已验证局部矩阵？"}
+    D -- 是 --> E["直接显示本地逐章/音色/实际已发布块数"]
+    D -- 尺寸正在补齐 --> E
+    D -- 否 --> F["复用同统计job；上次数据只读、状态轮询"]
+    F --> E
+    C --> G{"用户选择音色标签？"}
+    G -- 否 --> H["不发远端语料查询"]
+    G -- 是 --> I["按书/几何/服务独立单槽远端task"]
+    I --> J{"远端核验成功？"}
+    J -- 是 --> K["按精确章MD5合并可下载/合成判定"]
+    J -- 否 --> L["明确远端未确认，本地信息与操作不受阻"]
+    E --> M{"当前确证/无运行任务/章指纹已校验？"}
+    M -- 是 --> N["允许明确选择的音色key与章节删除"]
+    M -- 否 --> O["只读，不允许把旧统计当当前引用"]
+```
+
+| 条件 | 已实现行为 |
+|---|---|
+| `/readaloud/directory` | 精确当前工作ID、revision、MD5与预存章节摘要生成geometry token；不调用全库public、正文重解析/语料扫描/远端。身份缺失明确为待核验。旧metadata仅当前版本可用。 |
+| `/readaloud/local-matrix?geometry=...` | 同第11.5节后台统计任务提供 `verified_local_map`，最多保留24本已验证矩阵的内存窗口；管理列表HTTP不附大矩阵。重新打开时只读确认现有缓存，必要时复用后台慢任务。已验证coverage但尚在补齐第11.6节尺寸，也立即先返回本地矩阵。上一确证值可在待更新时查看，不授权删除。旧几何返回409。 |
+| `/readaloud/remote-matrix?geometry=...&service_id=...` | 仅切换音色标签触发，独立单后台槽、最多24个按书/几何/服务URL分组的job、在途去重。远端结果不会重新执行本地全库扫描；允许精确MD5关联，缺章按原上限逐批核对而非截断，真实远端错误不能冒充服务端无数据。浏览器切服务、切回章节、关闭对话框即取消自身请求/轮询，不取消已共享的后台工作。 |
+| 章列表 | 两个列表用固定行高虚拟滚动，视口与overscan保有行，真实1821章不产生1821 DOM节点。查验中状态与实际无数据区分；键盘上下章、鼠标选择、全选与从此章至末尾均基于完整数据集合而非可见DOM。改变选择不重建整书；上次统计时保留选择/滚动。 |
+| 操作 | 当前本地已验证、无写入及geometry精确才允许删除；批删按确认的本地key而不是模糊voice_id，服务端重新检查当前正文geometry及所有选中索引章MD5，缺失章不擅自按文件前缀删孤立数据。下载前重新验证当前geometry，原后端语料校验及同步任务仍保留。连通远端前下载按钮不可用，本地已验证删除不需等待远端。已发布章的索引bytes在展示中标注索引而非真实SQL占用。 |
+
+**实际回归**：隔离真实1821章HTTP目录13.44ms（另一次14.18ms），本地暖矩阵0.129秒（另一次0.133秒）：断言不进入旧本地扫描、全库公开书目或远端网络。Chromium 点击绿块到目录89.02ms、到本地确认数据682.73ms（另一轮94.61/167.13ms），后端远端调用0次直到切音色；故意阻塞远端后依然能查看第1821章、可见列表最多80节点、全选1821与末章选1均正确，关闭重开共享同一远端job，远端真失败后本地仍可查看。SQL测试验证独立体积补齐尚在运行时本地矩阵已ready且共用同job，体积完成后正确更新。临时书库修改正文后旧geometry409拒删，未执行真实删除。联合本地弹窗、持久索引、右侧目录14/14通过。当前仅Mac源码验证，待服务自然空闲/正常重载后实机验证。
+
+**实现位置**：`reader_app/voices_catalog.py:24 _context`、`:40 directory`、`:80 local_matrix`、`:105 _RemoteJobs`、`:150 remote_matrix`；`reader_app/manage_catalog.py:298 _DetailJobs.matrix` 与 `_compute_detail`；`reader_app/stats_cache.py:inspect`（verified_local_map/尺寸补齐分离）；`reader_app/web/manage.html:3714 renderVoicesChapterWindow`、`:3737 mergeVoicesData`、`:3767 loadVoicesCorpora`、`:3806 loadVoicesRemote`；`reader_app/server.py:2853 delete_readaloud_data`、`start_voices_sync`；隔离测试 `tests/test_voices_catalog.py`。行号为2026-12-26核对快照，以函数为准。
+
+
+### 11.8 旧兼容读取入口审计（Mac，2026-12-26）
+
+| 旧入口/调用 | 已实施的共享逻辑 |
+|---|---|
+| `/api/library/state`、`/api/library/books`、`/api/library/books/{id}` 默认GET | 与轻目录共用当前SQL头、精确身份及上次统计；保持书目字段，未知不伪造0，明确`directory_only`和`audio_stat`。纯reader `directory=1`继续不附旧覆盖数据。内部明确选择的单书`get_book_public`仍可计算实际统计，但移除整库ensure与全局锁。 |
+| `/readaloud/corpora` 兼容HTTP、`/readaloud/matrix` | 同11.7 local/remote独立后台job合并返回，保持已就绪的矩阵结构；未完成显式`detail_state/local_state/remote_state`，不再同步扫描所有语料。真正同步任务内部仍使用当前书精准校验的完整计划，不依赖只读历史快照；本地覆盖调用共享持久索引，不重复读同一索引、全局public。 |
+| `reader_app/web/batch.html`（Mac阅读服务旧批量页） | 已替换两处旧corpora同步查询以及全量state/books。先读纯章节目录，独立请求相同local/remote矩阵后台任务、精确章MD5合并，未核验百分比显示待核验，切书/服务取消上一请求，任务前附geometry指纹并保留真实后端校验。原`/tts/batch`和`/tts/corpus`已使用其worker的轻量directory/status/summary分支，与本地阅读SQL的旧corpora不是同一接口。 |
+| `local_books_brief`、旧远端候选列表及右侧矩阵本地覆盖 | 候选只读SQL当前目录，不再全库扫描。默认`/services/{id}/browse`轻目录；只有显式`details=1`请求历史兼容完整诊断。右侧矩阵不再单凭索引中登记块数假定存在音频；本地缓存命中后才显示通过引用核验的块，冷统计复用同11.5管理后台job、独立补齐本地列，不重复请求远端完整矩阵。旧远端服务回退HTTP设明确限时。 |
+| 正在热加载旧服务时的兼容提示 | 实际Mac旧服务对新版`local-matrix`和`remote-matrix`均HTTP404，旧通用读文件路由返回“文件不存在或共享语料不可用”；静态新版已被读取、后端进程尚未重载，不是书本丢失。前端识别该特定错误，明确提示后端版本尚未更新/需重启，远端未读取不把空列表当实际无音色。 |
+
+**验收**：本轮第一次兼容联合16/17，唯一旧测试曾假设只有index登记、没有文件也算存在语料，改为真实发布文件fixture及冷检待核验；最终关键4/4通过（包含1821章目录13.85ms、暖本地矩阵0.127s，旧GET与原管理目录契约）。历史/current音频GET及services路由由独立阅读专项联合验证。没有在实际服务中执行修改、删除、任务启动，等待当前电脑后端正常重载后实测。
+
+### 11.9 远端版本与接口错误的判别（Mac，2026-12-26）
+
+管理窗的本地矩阵与远端矩阵仍独立核验，提示遵循以下分支：
+
+```text
+当前书籍目录 → 本地语料后台核验 → 章节页可立即查看
+                     └── 切换音色页 → 远端接口
+                          ├── 有效查询响应（包括明确的零命中）→ 已核验
+                          ├── 整书MD5查询明确返回“没有匹配这个 md5 的电子书” → 继续章MD5匹配
+                          ├── 必需远端路由 HTTP 404/405 → 远端版本未更新或远端接口不存在
+                          ├── HTTP 200 缺少必需字段 → 远端版本未更新或响应不兼容
+                          ├── 网络断开/超时/其它HTTP错误 → 远端请求未确认，保留具体错误
+                          └── 本机矩阵代理路由 HTTP 404/405 → 本机后台尚未更新或本机接口不存在
+```
+
+- `reader_app/server.py:3855` `_matrix_remote_error` 和 `:3864` `_matrix_missing_field` 输出具体请求方式、API路径、HTTP状态或缺失字段；合法的整书查找404由 `:3883` `_remote_book_by_md5` 精确识别，不误报远端不支持。章匹配 `:3905` 和音色库 `:3867` 只对矩阵请求启用严格核验，`:4281` `readaloud_corpora` 实际调用。此前音色接口失败被吞掉后等同空列表、章匹配失败仍可能被判为远端可用；本轮均改为明确终态不可核验。
+- `reader_app/voices_catalog.py` `compat_matrix` 只消费真实ready的远端结果；`reader_app/web/manage.html:3757` `voicesRequest` 单独识别本机代理404/405，`:3807` `loadVoicesRemote` 刷新时不继续标记旧远端音色为可下载。网络错误及版本接口错误均不覆盖已确认本地数据。
+- 真机已在新后端运行中核验《遮天》：HTTP目录43ms、本地矩阵90ms（1821章均有中性·平稳语料），远端矩阵78ms（1821章匹配、1种已合成音色、12种服务端音色）。隔离真实Chromium点击绿色朗读数据：216ms章目录、413ms本地语料显示、切换音色75ms远端已核验。未启动合成/下载或删除操作。
+- 隔离 `tests/test_voices_catalog.py:142` `test_remote_required_route_errors_not_empty_voice_catalog` 以实际HTTP模拟路由缺失、书籍未登记、405、响应结构缺失、连接断开、真实空音色和可用音色，并用Chromium核验提示、可用状态和本地音频不受影响。

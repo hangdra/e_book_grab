@@ -71,7 +71,7 @@ class ReaderRequest(Handler):
                     body=self._read_json() if method=="POST" else {}
                     return self._send_json(gateway.stop(key,body.get("job_id") or query.get("job_id")))
             raise ApiError(405,"不支持的迁移操作")
-        match = re.fullmatch(r"/api/library/books/([^/]+)/(edition|heading|sentence|sentence-audio|link-version)", path)
+        match = re.fullmatch(r"/api/library/books/([^/]+)/(edition|heading|sentence|sentence-audio|local-sentence-audio|link-version)", path)
         if match:
             key, action = match.groups()
             if method == "POST" and action == "link-version":
@@ -83,6 +83,10 @@ class ReaderRequest(Handler):
                 self._send_json(result)
                 self.library.schedule_mark_opened(key)
                 return
+            if method == "POST" and action == "local-sentence-audio":
+                from .local_occurrence import lookup,gap
+                data=self._read_json()
+                return self._send_json((gap if "until" in data else lookup)(self.library,self.server.narration,key,data),cache="no-store")
             if method == "POST" and action == "sentence-audio":
                 return self._send_json(sentence_audio(self.library, self.server.narration, key, self._read_json()))
             if method == "POST" and action == "heading":

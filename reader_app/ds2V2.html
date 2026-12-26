@@ -890,7 +890,6 @@
       <button class="topbar-manage" id="editMode" hidden aria-pressed="false" title="编辑正文、章名或卷名">正文编辑</button>
       <button class="icon-btn" id="btnBookmark" title="书签（B：添加书签，鼠标划过的句子优先）">🔖</button>
       <button class="icon-btn" id="btnShelf" title="本机书架">📚</button>
-      <button class="icon-btn" id="btnOpen2" title="打开文件">📂</button>
       <button class="icon-btn" id="btnSettings" title="阅读设置">Aa</button>
       <button class="icon-btn" id="btnKeys" title="快捷键（可修改）">⌨</button>
       <button class="topbar-manage" id="btnManageTop" title="返回书库管理（在新标签页打开）">🗂<span class="tm-text">书库管理</span></button>
@@ -3035,23 +3034,25 @@
       : '（未找到朗读数据）预生成时使用这个音色';
   }
 
+  let shelfListGeneration=0;
   async function loadShelf() {
-    let ttsShelf = [];
-    try {
-      const data = await apiJson('/api/v1/reader/shelf');
-      ttsShelf = (data.novels || []).map(n => Object.assign({ source: 'tts' }, n));
-    } catch (e) {
-      ttsShelf = [];
-    }
-    let libShelf = await loadLibraryShelf();
-    if (!libShelf.length && LIB) libShelf = libraryShelfItems();
+    const seq=++shelfListGeneration,baseAt=svc.base;
+    let libShelf=await loadLibraryShelf();
+    if(seq!==shelfListGeneration||baseAt!==svc.base)return;
+    if (!libShelf.length && LIB) libShelf=libraryShelfItems();
     const canonical=libShelf.some(b=>b.work_id);
-    // A canonical shelf already contains the local synthesis registrations.
-    // Do not list a second card for the same local current/historical content.
-    const knownContent=new Set(libShelf.map(b=>b.tts_book_id).filter(Boolean));
-    const localBase=svc.base && new URL(svc.base,location.href).origin===location.origin;
-    svc.shelf = libShelf.concat(ttsShelf.filter(b=>!knownContent.has(b.book_id||b.id) && !(canonical&&localBase)));
-    renderShelf();
+    svc.shelf=libShelf;renderShelf();
+    // A canonical shelf already owns local registrations. The old TTS TXT
+    // shelf is relevant only for an explicitly connected separate server.
+    const localBase=normalizedServiceKey(baseAt)===pageOriginBase()||configuredServiceId(baseAt)==='svc_local';
+    if(canonical&&localBase)return;
+    try{
+      const data=await apiJson('/api/v1/reader/shelf',{timeout:4000});
+      if(seq!==shelfListGeneration||baseAt!==svc.base)return;
+      const knownContent=new Set(libShelf.map(b=>b.tts_book_id).filter(Boolean));
+      svc.shelf=libShelf.concat((data.novels||[]).filter(b=>!knownContent.has(b.book_id||b.id)).map(n=>Object.assign({source:'tts'},n)));
+      renderShelf();
+    }catch(e){}
   }
 
   function libraryShelfItems() {
@@ -3188,7 +3189,102 @@
   }
 
   let shelfOpenSequence=0;
-  async function openShelfNovel(id) {
+  let historyChoices=[], historySelectionSequence=0, historyLoading=false, historyCurrentOptions='', historyTask=null, historyKnown=false, historyRejected=new Set();
+  const HISTORY_PREFIX='history:';
+  function sourceLength(text){return Array.from(String(text||'').replace(/[\s\p{P}]/gu,'')).length;}
+  function readingAnchor(){
+    const pos=Math.max(0,currentReadingSentenceIndex());
+    return {chapter:state.current,offset:state.sentences.slice(0,pos).reduce((n,x)=>n+sourceLength(x.text),0),
+      collapsed:[...collapsedVols],currentRevision:state.historical?.currentRevision||state.revision};
+  }
+  function applyReadingAnchor(anchor){
+    if(!anchor||!state.chapters[anchor.chapter]||
+       anchor.currentRevision!==(state.historical?.currentRevision||state.revision))return false;
+    collapsedVols=new Set(anchor.collapsed||[]);buildToc();
+    renderChapter(anchor.chapter,0);
+    let cursor=0,i=0;
+    for(;i<state.sentences.length-1;i++){
+      const end=cursor+sourceLength(state.sentences[i].text);
+      if(end>anchor.offset)break;
+      cursor=end;
+    }
+    tts.idx=i;
+    const el=content.querySelector('.sent[data-s="'+i+'"]');
+    if(el){reader.scrollTop=Math.max(0,el.getBoundingClientRect().top-reader.getBoundingClientRect().top+reader.scrollTop-24);}
+    return true;
+  }
+  function historyOptionHtml(){return historyChoices.map(row=>
+    '<option value="'+esc(HISTORY_PREFIX+row.token)+'">'+esc(row.voice_name+' · 历史分句 · '+row.candidate_chapters+' 章 · '+row.book_md5.slice(0,8))+'</option>').join('');}
+  async function loadHistoricalChoices(work,sequence){
+    try{
+      const r=await fetch(libraryApi('/books/'+encodeURIComponent(work)+'/readaloud/history'),{cache:'no-store'});
+      if(!r.ok)return;
+      const data=await r.json();
+      if(sequence!==shelfOpenSequence || state.libraryId!==work || state.historical)return;
+      historyChoices=Array.isArray(data.historical)?data.historical:[];historyKnown=true;tts.voiceOptSig='';renderVoiceOptions();
+    }catch(e){}
+  }
+  async function changeHistoricalVoice(value,opts){
+    const el=$('#ttsVoice'),work=state.libraryId,sequence=++historySelectionSequence;
+    if(!work||historyLoading)return;
+    const anchor=opts?.anchor||readingAnchor(),wasPlaying=tts.playing&&!tts.paused,playSession=tts.session;
+    if(!value.startsWith(HISTORY_PREFIX)){
+      saveProgress();historyLoading=true;el.disabled=true;
+      try{
+        await openShelfNovel('lib:'+work,{anchor,voice:value==='current:'?'':value});
+        // Returning to the current edition is an explicit mode change.
+        // Do not immediately auto-switch back before the next click.
+      }finally{historyLoading=false;tts.voiceOptSig='';renderVoiceOptions();}
+      return;
+    }
+    const token=value.slice(HISTORY_PREFIX.length),row=historyChoices.find(x=>x.token===token);
+    if(!row)return;
+    if(!state.historical)historyCurrentOptions=el.innerHTML;
+    historyLoading=true;el.disabled=true;
+    try{
+      const currentOpen=shelfOpenSequence;
+      const r=await fetch(libraryApi('/books/'+encodeURIComponent(work)+'/readaloud/history/'+encodeURIComponent(token)+'/edition'),{cache:'no-store'});
+      const edition=await r.json();
+      if(!r.ok)throw new Error(edition.error||'历史版本不可播放');
+      if(sequence!==historySelectionSequence || currentOpen!==shelfOpenSequence || state.libraryId!==work || (opts?.auto&&playSession!==tts.session))return false;
+      if(!edition.historical || edition.token!==token || edition.book_md5!==row.book_md5 || edition.current_revision!==anchor.currentRevision)
+        throw new Error('当前正文或历史版本已更新，请重新打开。');
+      saveProgress();
+      const historical={token,voiceId:String(edition.voice_id||''),voiceName:String(edition.voice_name||'旧音色'),
+                        currentRevision:edition.current_revision,textDiff:!!edition.historical_text_diff};
+      openBook('',state.bookName+'.txt',{edition,libraryId:work,historical,anchor,
+         ttsBookId:edition.book_id,bookMd5:edition.book_md5});
+      const base=libraryApi('/books/'+encodeURIComponent(work)+'/readaloud/history/'+token);
+      const corpus=buildLibraryCorpus({name:state.bookName},base,{key:token,voice_id:historical.voiceId,voice_name:historical.voiceName},edition.index);
+      if(corpus){pre.voices.set(token,corpus);setActiveLocalCorpus(corpus);}
+      tts.libraryAudioTask=null;tts.libraryAudioChecked=true;tts.readMode='local';tts.pinnedKind='local';tts.browserPicked=false;
+      renderVoiceOptions();updatePregenUI(true);
+      toast(historical.textDiff?'历史分句 · 旧语料标点与当前正文有差异；目录保持当前，旧句仅用于朗读。':'已选择本地历史分句 · 保持当前章节目录，只读朗读。');
+      if(wasPlaying)playFrom(Math.max(0,tts.idx));
+      return true;
+    }catch(err){if(!opts?.auto)toast('无法选择历史朗读：'+err.message);else logGen('历史朗读无法核验：'+err.message);return false;}
+    finally{historyLoading=false;tts.voiceOptSig='';renderVoiceOptions();}
+  }
+  async function autoHistoricalFor(idx,session){
+    if(state.historical||tts.browserPicked||tts.pinnedKind==='browser')return false;
+    if(historyTask)try{await historyTask;}catch(e){}
+    // Pause/resume while a previous historical selection is checking must
+    // not mark that candidate absent and prematurely begin remote synthesis.
+    while(historyLoading&&session===tts.session&&tts.playing&&!tts.paused)
+      await new Promise(resolve=>setTimeout(resolve,30));
+    if(session!==tts.session||!tts.playing||tts.paused)return false;
+    if(!historyKnown)throw new Error('历史本地语料尚未核验，请重新打开书籍');
+    const anchor=readingAnchor();anchor.offset=state.sentences.slice(0,idx).reduce((n,x)=>n+sourceLength(x.text),0);
+    const desired=shelfVoice(),choices=historyChoices.slice().sort((a,b)=>Number(b.voice_id===desired)-Number(a.voice_id===desired));
+    for(const row of choices){
+      if(historyRejected.has(row.token))continue;
+      if(await changeHistoricalVoice(HISTORY_PREFIX+row.token,{auto:true,anchor}))return true;
+      if(session!==tts.session||!tts.playing||tts.paused)return false;
+      historyRejected.add(row.token);
+    }
+    return false;
+  }
+  async function openShelfNovel(id, switchOptions) {
     const openSequence=++shelfOpenSequence;
     if (String(id).indexOf('lib:') === 0) {
       const libId = String(id).slice(4);
@@ -3208,12 +3304,17 @@
         if(book.revision && edition.revision && book.revision!==edition.revision)
           throw new Error('书籍正文已更新，请重新打开。');
         const fileName = (book.name || book.file_name || '未命名') + '.txt';
+        historyChoices=[];historyCurrentOptions='';historyRejected.clear();historyTask=null;historyKnown=false;
         openBook('', fileName, {
-          edition, libraryId:book.id||libId, canonicalWorkId:book.work_id||book.canonical_ref||'', legacyIds:book.legacy_ids||[], incomplete:book.complete===false||book.ready===false,
+          edition, anchor:switchOptions?.anchor, libraryId:book.id||libId, canonicalWorkId:book.work_id||book.canonical_ref||'', legacyIds:book.legacy_ids||[], incomplete:book.complete===false||book.ready===false,
           ttsBookId:edition.tts_book_id||edition.book_id||book.tts_book_id||book.book_id||'',bookMd5:edition.book_md5||book.book_md5||book.identity?.book_md5||'',
           libraryAudioDir: book.audio_dir_abs || book.audio_dir || '',
           libraryProgress: book.progress || null
         });
+        tts.voiceOptSig='';renderVoiceOptions();
+        const historicalTask=loadHistoricalChoices(state.libraryId,openSequence);
+        historyTask=historicalTask;
+        historicalTask.finally(()=>{if(historyTask===historicalTask)historyTask=null;});
         toast('已从书库加载《' + book.name + '》');
         const audioTask = tryLoadLibraryAudio(book);
         tts.libraryAudioTask = audioTask;
@@ -3224,6 +3325,16 @@
         }).finally(() => {
           if (tts.libraryAudioTask === audioTask) tts.libraryAudioTask = null;
         });
+        if(switchOptions?.voice){
+          try{await audioTask;}catch(e){}
+          if(openSequence===shelfOpenSequence){
+            const sel=$('#ttsVoice');
+            if(optionValueExists(sel,switchOptions.voice)){
+              sel.value=switchOptions.voice;
+              sel.dispatchEvent(new Event('change'));
+            }
+          }
+        }
       } catch (err) {
         toast('打开失败：' + err.message);
       }
@@ -3403,7 +3514,7 @@
 
   function localChunkAt(idx, voiceId) {
     if (voiceId && (!pre.local || String(pre.local.voiceId || '') !== String(voiceId))) return null;
-    const loc = localChapter(idx);
+    const loc = localChapter(state.current);
     if (!loc) return null;
     const chunks = loc.chunks || [];
     return chunks.find(c => {
@@ -3424,7 +3535,7 @@
   }
 
   async function refreshStatus() {
-    if (!svc.online || !state.bookId) { updatePregenUI(true); return null; }
+    if (state.historical || !svc.online || !state.bookId) { updatePregenUI(true); return null; }
     const context=registrationContext();
     try {
       const st = await apiJson(statusUrl());
@@ -3459,7 +3570,7 @@
 
   /* 没有本地多音色语料时，保持旧行为：自动使用服务端预生成数据的音色 */
   function adoptRemoteDataVoice() {
-    if (tts.voicePinned || pre.voices.size) return;
+    if (state.historical || tts.voicePinned || pre.voices.size) return;
     if (state.libraryId && !tts.libraryAudioChecked) return;
     const remote = remoteDataVoiceId();
     if (!remote || svc.voiceId) return;
@@ -3507,6 +3618,7 @@
     return (!id||id===context.bookId)&&(!context.md5||!md5||md5===context.md5);
   }
   async function ensureRegistered(onProgress) {
+    if(state.historical)throw new Error('历史朗读只读，不登记合成');
     if (!svc.online) throw new Error('服务未连接');
     if (!state.bookId) throw new Error('还没有加载书籍');
     const context=registrationContext();
@@ -3587,6 +3699,7 @@
   }
 
   async function startGen(indices) {
+    if(state.historical){toast('历史朗读为只读版本，不允许生成语料');return;}
     if(state.canonicalIncomplete){toast('抓取尚未完成，本书暂不能生成正式语料。');return;}
     if (!svc.online) { toast('服务未连接，先启动服务或改设置里的服务地址'); return; }
     if (!state.bookId) { toast('还没有加载书籍'); return; }
@@ -3803,6 +3916,7 @@
   }
 
   function refreshCurrentChunks(force) {
+    if(state.libraryId)return Promise.resolve(localEntry(state.current));
     return refreshChapterChunks(state.current, !!force);
   }
 
@@ -4049,7 +4163,7 @@
     if(!currentPrefetchContext(ctx))throw prefetchAbortError();
     const existing=ctx.windows.find(w=>start>=w.start && start<w.end);
     if(existing)return existing;
-    const end=Math.min(ctx.texts.length,start+LIVE_WINDOW_SIZE);
+    let end=Math.min(ctx.texts.length,start+LIVE_WINDOW_SIZE);
     const indices=[];
     for(let i=start;i<end;i++)if(ctx.texts[i])indices.push(i);
     if(!indices.length)return null;
@@ -4060,6 +4174,18 @@
     // may have reached the server. Once it returns, cancel precisely that window.
     win.openPromise=(async()=>{
       try {
+        if(state.libraryId&&!state.historical){
+          const gap=await probeCurrentLocal(ctx.chapter,start,ctx.voiceId,end);
+          if(!currentPrefetchContext(ctx))throw prefetchAbortError();
+          if(gap.first_local!=null){
+            end=gap.first_local;win.end=end;
+            while(indices.length&&indices[indices.length-1]>=end)indices.pop();
+            if(!indices.length){
+              ctx.windows.splice(ctx.windows.indexOf(win),1);
+              throw Object.assign(new Error('本地语料已可用'),{localAvailable:true});
+            }
+          }
+        }
         const res=await fetch(ctx.base+'/api/v1/tts/prefetch',{
           method:'POST',headers:{'content-type':'application/json'},cache:'no-store',
           body:JSON.stringify({session_id:ctx.sessionId,items:indices.map(i=>({id:String(i),text:ctx.texts[i]})),
@@ -4144,6 +4270,7 @@
       const win=openPrefetchWindow(ctx,idx);
       if(!win)return null;
       await win.openPromise;
+      if(!win.indices.includes(idx))throw Object.assign(new Error('本地可播边界已变化'),{localAvailable:true});
       let item=win.items.get(idx);
       while(!canPlayPrefetchItem(win,item)){
         if(item && ['failed','cancelled'].includes(item.status))throw new Error(item.error||'该句预合成未成功');
@@ -4712,7 +4839,7 @@
   }
 
   async function maybePrefetchNextChapter(opts) {
-    if (!svc.online || !state.bookId) return;
+    if (state.libraryId || state.historical || !svc.online || !state.bookId) return;
     if (tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') return;
     /* 自动选择的本地音色仍保持离线优先；手动选定的 AI 音色（含本地音色）才自动预取 */
     if (tts.readMode === 'local' && !tts.pinnedKind) return;
@@ -4853,7 +4980,10 @@
 
   /* 章节打开后后台预取本章各块的 manifest，让用户点任意片段前 DOM 已切好 */
   async function decorateChapterParts(chapter) {
-    if (chapter !== state.current) return;
+    if (chapter !== state.current || state.historical) return;
+    // Managed playback uses actual sentence occurrence; don't fetch remote
+    // chunks simply to paint text when the local index is not loaded.
+    if(state.libraryId&&!localChapter(chapter))return;
     let entry = localEntry(chapter) || pre.chapters.get(chapter);
     if (!entry) {
       try { entry = await ensureChapterChunks(chapter); } catch (e) { entry = null; }
@@ -4951,13 +5081,13 @@
     }
 
     /* 没手动选过音色：优先用本章有本地语料的音色；本章完全没有才回退浏览器 */
-    const corpus = localCorpusForChapter(idx);
+    const corpus = localCorpusForChapter(state.current);
     if (corpus) {
       activateLocalCorpus(corpus);
       tts.readMode = 'local';
       return;
     }
-    tts.readMode = 'browser';
+    tts.readMode = state.libraryId?'local':'browser';
   }
 
   function openTtsBar() {
@@ -5171,8 +5301,17 @@
 
   // 书库播放只按当前句内容查找。无音色时不尝试按旧章号下载或自动生成整章。
   function playShelfSentence(idx) {
-    if (shelfVoice()) return playIndexed(idx);
-    startBrowserLive(idx, {skipAutoGen:true});
+    return playIndexed(idx);
+  }
+
+  async function probeCurrentLocal(chapter,position,voice,until){
+    const body={chapter,position,revision:state.revision,voice:voice||'',corpus:pre.local?.voiceKey||'',speed:svc.speed};
+    if(until!=null)body.until=until;
+    const r=await fetch(libraryApi('/books/'+encodeURIComponent(state.libraryId)+'/local-sentence-audio'),{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'});
+    const data=await r.json();
+    if(!r.ok)throw new Error(data.error||'本地朗读核验失败');
+    return data;
   }
 
   function shelfVoice() {
@@ -5214,21 +5353,42 @@
     updateTtsProgress();
     tts.indexed = true;
     tts.part = -1;
-    const voice = shelfVoice();
+    let voice = state.historical?.voiceId || tts.requestedAiVoice || shelfVoice();
     try {
-      if (!voice) throw new Error('尚未选择音色');
       const chapter=state.current, revision=state.revision, libId=state.libraryId, requestAt=performance.now();
-      const localOnly=tts.readMode==='local';
-      const shelfRequest=offline=>fetch(libraryApi('/books/' + encodeURIComponent(libId) + '/sentence-audio'), {
+      const historical=state.historical;
+      const localOnly=!!historical||tts.readMode!=='ai';
+      const shelfRequest=offline=>historical
+        ? fetch(libraryApi('/books/'+encodeURIComponent(libId)+'/readaloud/history/'+encodeURIComponent(historical.token)+'/sentence?chapter='+chapter+'&position='+idx+'&revision='+encodeURIComponent(historical.currentRevision)),{cache:'no-store'})
+        : fetch(libraryApi('/books/' + encodeURIComponent(libId) + '/sentence-audio'), {
         method:'POST', headers:{'Content-Type':'application/json'},
         body:JSON.stringify({chapter,position:idx,revision,voice,speed:svc.speed,
-          service:svc.base.replace(/\/+$/, ''),offline})
+          service:svc.base.replace(/\/+$/, ''),offline,skip_formal_clip:true})
       });
       // Authoritative shelf lookup preserves formal audio and occurrence repair
       // priority. A 503 in offline mode means there is no direct local audio.
-      let response=await shelfRequest(true), data=await response.json();
-      if(my!==tts.session || !tts.playing || tts.paused || state.current!==chapter ||
-          state.revision!==revision || state.libraryId!==libId)return;
+      const same=()=>my===tts.session&&tts.playing&&!tts.paused&&state.current===chapter&&state.revision===revision&&state.libraryId===libId;
+      let response,data;
+      if(!historical){
+        const local=await probeCurrentLocal(chapter,idx,voice);
+        if(!same())return;
+        if(local.found){
+          const picked=pre.voices.get(local.voice_key);
+          if(picked&&pre.local?.key!==picked.key)activateLocalCorpus(picked);
+          else if(!picked&&local.voice_id){
+            rememberAiVoice({voice_id:local.voice_id,voice_name:local.voice_name});
+            svc.voiceId=local.voice_id;tts.dataVoiceIds.add(local.voice_id);tts.voiceOptSig='';renderVoiceOptions();
+          }
+          data=local;response={ok:true,status:200};
+          cancelLivePrefetch();
+        }else{
+          if(await autoHistoricalFor(idx,my))return;
+          if(!same())return;
+          if(!voice){startBrowserLive(idx,{skipAutoGen:true});return;}
+          response=await shelfRequest(true);data=await response.json();
+        }
+      }else{response=await shelfRequest(true);data=await response.json();}
+      if(!same())return;
       if(response.status===503 && !localOnly && svc.online){
         try {
           const entry=await getPrefetchedAudio(chapter,idx,voice,requestAt);
@@ -5242,16 +5402,14 @@
           maybeRollPrefetch(entry.ctx,entry.win,idx);return;
         } catch(err) {
           if(my!==tts.session || err.name==='AbortError')return;
+          if(err.localAvailable){playFrom(idx);return;}
           if(!err.unavailable)throw err;
           cancelLivePrefetch(); // old service compatibility: single-sentence shelf request
           tts.indexed=true;response=await shelfRequest(false);data=await response.json();
         }
       }
-      if(response.status===503 && !localOnly && !svc.online){
-        // Browser connectivity may fail while the established shelf-to-service
-        // path still works; keep the old online route as compatibility fallback.
-        response=await shelfRequest(false);data=await response.json();
-      }
+      // Do not start a remote request merely because an offline probe missed.
+      // Online synthesis is available only in the explicitly selected AI mode.
       if (!response.ok) throw new Error(data.error);
       if (my !== tts.session || !tts.playing || tts.paused || state.current!==chapter ||
           state.revision!==revision || state.libraryId!==libId) return;
@@ -5263,7 +5421,7 @@
       player.playbackRate = tts.rate;
       player.volume = tts.volume;
       tts.liveReady = true;
-      setModeLine(data.url ? '本地语料 · 第 ' + (idx + 1) + ' 句' : '单句音频 · 第 ' + (idx + 1) + ' 句');
+      setModeLine(data.url ? (historical?'历史本地语料':'本地语料')+' · 第 ' + (idx + 1) + ' 句' : '单句音频 · 第 ' + (idx + 1) + ' 句');
       clearInterval(tts.clipTimer);
       if (data.url) {
         tts.clipTimer = setInterval(() => {
@@ -5273,6 +5431,7 @@
       await player.play();
     } catch(err) {
       if (my !== tts.session || !tts.playing || tts.paused) return;
+      if(state.historical){stopSpeaking();toast('历史语料播放失败：'+(err.message||'不可用')+'；未改用当前版本或实时合成。');return;}
       toast((err.message || '合成失败') + '，本句使用浏览器朗读');
       startBrowserLive(idx,{skipAutoGen:true});
     }
@@ -5361,6 +5520,7 @@
     tts.idx = idx;
     tts.awaiting = false;
     /* 浏览器语音：直接回退；已选 AI 音色（包括本地语料缺本章）则走逐段实时合成 */
+    if(state.historical)return playShelfSentence(idx);
     if (state.canonicalIncomplete || tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') {
       startBrowserLive(idx,{skipAutoGen:state.canonicalIncomplete});
       return;
@@ -5416,6 +5576,7 @@
 
   function liveAudioFallback(err) {
     if (!tts.playing) return;
+    if(state.historical){stopSpeaking();toast('历史音频无法播放，未替换为实时合成。');return;}
     logGen('实时音频播放失败（' + (err && err.message ? err.message : '未知错误') + '），改用浏览器语音');
     startBrowserLive(Math.max(0, tts.idx), {skipAutoGen:tts.indexed});
   }
@@ -5511,7 +5672,7 @@
         const delay = pauseFor(text) + paraGap(prevIdx, tts.idx);
         setTimeout(() => {
           if (my !== tts.session || !tts.playing || tts.paused) return;
-          if (state.libraryId && shelfVoice() && !tts.browserPicked && tts.readMode !== 'browser') { playFrom(tts.idx); return; }
+          if (state.libraryId && !tts.browserPicked && tts.pinnedKind!=='browser') { playFrom(tts.idx); return; }
           if (trySwitchToPregen()) return;
           speakCurrent();
         }, delay);
@@ -5530,7 +5691,10 @@
       updateTtsProgress();
       if (tts.idx < arr.length) {
         setTimeout(() => {
-          if (my === tts.session && tts.playing && !tts.paused) speakCurrent();
+          if (my === tts.session && tts.playing && !tts.paused) {
+            if(state.libraryId&&!tts.browserPicked&&tts.pinnedKind!=='browser')playFrom(tts.idx);
+            else speakCurrent();
+          }
         }, 60);
       } else {
         onChapterEnd();
@@ -5775,7 +5939,7 @@
     const requestSession=tts.session,requestChapter=state.current;
     /* 刚进入 / 继续阅读时书库本地语料还在载入：等它载完再决定用哪个音色，避免误走浏览器语音 */
     const audioTask = tts.libraryAudioTask;
-    if (audioTask) { try { await audioTask; } catch (e) {} }
+    if (audioTask && !state.libraryId) { try { await audioTask; } catch (e) {} }
     await refreshPauseSettings();
     if(requestSession!==tts.session || requestChapter!==state.current)return;
     haltAll();
@@ -5794,6 +5958,7 @@
     beginReadingSession(idx);
     tts.awaitingCorpus = false;
 
+    if(state.historical|| (state.libraryId&&!tts.browserPicked&&tts.pinnedKind!=='browser'))return playShelfSentence(idx);
     if (tts.readMode === 'browser' || tts.browserPicked || tts.pinnedKind === 'browser') {
       startBrowserLive(idx);
       return;
@@ -6260,6 +6425,7 @@
   }
 
   function updateVoiceSelectTitle() {
+    if(state.historical)return;
     const sel = $('#ttsVoice');
     if (!sel) return;
     const value = sel.value || '';
@@ -6309,6 +6475,21 @@
   function renderVoiceOptions() {
     const sel = $('#ttsVoice');
     if (!sel) return;
+    if(state.historical){
+      // Keep the same native voice dropdown, including available current
+      // options that were present before entering the historical edition.
+      sel.innerHTML=historyCurrentOptions||'<optgroup label="本地朗读数据（按音色切换）"></optgroup>';
+      let group=sel.querySelector('optgroup');
+      if(!group){group=document.createElement('optgroup');group.label='本地朗读数据（按音色切换）';sel.prepend(group);}
+      group.insertAdjacentHTML('afterbegin','<option value="current:">当前分句（返回）</option>');
+      const chosen=HISTORY_PREFIX+state.historical.token;
+      if(!optionValueExists(sel,chosen))group.insertAdjacentHTML('beforeend',historyOptionHtml());
+      sel.value=chosen;sel.disabled=historyLoading;
+      if(state.historical.textDiff&&sel.selectedOptions[0])sel.selectedOptions[0].textContent+=' · 旧标点差异';
+      sel.title='历史分句 · '+state.historical.voiceName+(state.historical.textDiff?' · 旧标点有差异':'')+' · 只读朗读';
+      return;
+    }
+    sel.disabled=historyLoading;
 
     const localVoices = localVoiceList();
     const localIds = new Set(localVoices.map(v => String(v.voiceId)));
@@ -6332,7 +6513,7 @@
       (tts.browserPicked ? 'browser' : '') + '\u0003' +
       ai.map(v => v.voice_id + '\u0001' + v.voice_name).join('\u0002') + '\u0003' +
       browsers.map(v => v.voiceURI + '\u0001' + v.name).join('\u0002') + '\u0003' +
-      remoteVoiceId + '\u0003' + (pre.local ? pre.local.key : '');
+      remoteVoiceId + '\u0003' + (pre.local ? pre.local.key : '')+'\u0003'+historyChoices.map(x=>x.token).join(',');
 
     if (sig !== tts.voiceOptSig) {
       const prev = sel.value;
@@ -6351,8 +6532,9 @@
             '</option>';
         }).join('');
       } else {
-        html += '<option value="" disabled>（本地还没有朗读数据）</option>';
+        html += '<option value="" disabled>（当前分句无本地朗读数据）</option>';
       }
+      html += historyOptionHtml();
       html += '</optgroup>';
 
       if (ai.length) {
@@ -6396,8 +6578,9 @@
       if (!want || !optionValueExists(sel, want)) {
         if (prev && optionValueExists(sel, prev)) want = prev;
         else if (tts.voice && optionValueExists(sel, tts.voice.voiceURI)) want = tts.voice.voiceURI;
-        else want = sel.options.length ? sel.options[0].value : '';
+        else want = Array.from(sel.options).find(x=>!x.disabled&&!x.value.startsWith(HISTORY_PREFIX))?.value||'';
       }
+      if(want.startsWith(HISTORY_PREFIX))want='';
       sel.value = want;
     }
     updateVoiceSelectTitle();
@@ -6708,6 +6891,7 @@
   }
 
   function openGenPanel() {
+    if(state.historical){toast('历史朗读为只读版本');return;}
     if (!state.bookId) { toast('先打开一本小说'); return; }
     panel.classList.remove('open');
     closeBookmarkPanel();
@@ -7636,54 +7820,37 @@
   }
 
   async function tryLoadLibraryAudio(book, opts) {
-    if (!LIB || !state.libraryId) return false;
+    if (state.historical || !LIB || !state.libraryId) return false;
     const quiet = !!(opts && opts.quiet);
+    const libraryAt=state.libraryId,idAt=state.bookId;
+    const same=()=>!state.historical&&state.libraryId===libraryAt&&state.bookId===idAt;
     tts.libraryAudioChecked = true;
     const base = libraryApi('/books/' + encodeURIComponent(state.libraryId) + '/readaloud');
-    let metas = [];
-    try {
-      const res = await fetch(base + '/voices', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && Array.isArray(data.voices)) metas = data.voices;
-      }
-    } catch (e) {}
-    if (!metas.length) {
-      /* 兼容没有 /voices 接口的旧版书库服务：当作一个默认音色 */
-      try {
-        const res = await fetch(base + '/index.json', { cache: 'no-store' });
-        if (res.ok) {
-          const index = await res.json();
-          if (index && Array.isArray(index.chapters) && index.chapters.length) {
-            metas = [{
-              key: 'legacy',
-              voice_id: String(index.voice_id || ''),
-              voice_name: String(index.voice_name || ''),
-              legacy: true
-            }];
-          }
-        }
-      } catch (e) {}
+    let metas=[],bundled=false;
+    try{
+      const res=await fetchWithTimeout(base+'/voices?with_indexes=1',{},8000);
+      if(res.ok){const data=await res.json();metas=Array.isArray(data.voices)?data.voices:[];bundled=data.stats_source==='registered_index';}
+    }catch(e){}
+    // Compatibility for pre-canonical independent readers only. A managed
+    // current book must never scan the old folder when its registered indexes
+    // were absent, invalid, or temporarily unavailable.
+    if(!bundled&&!state.canonicalWorkId&&!metas.length){
+      try{
+        const res=await fetchWithTimeout(base+'/index.json',{},5000);
+        if(res.ok){const index=await res.json();if(index?.chapters?.length)metas=[{key:'legacy',voice_id:index.voice_id,voice_name:index.voice_name,index}];}
+      }catch(e){}
     }
+    if(!same())return false;
     if (!metas.length) { adoptRemoteDataVoice(); return false; }
-
-    const corpora = [];
-    for (const meta of metas.slice(0, 16)) {
-      let index = null;
-      try {
-        const q = meta && meta.key ? '?voice=' + encodeURIComponent(meta.key) : '';
-        const res = await fetch(base + '/index.json' + q, { cache: 'no-store' });
-        if (res.ok) index = await res.json();
-      } catch (e) {
-        index = null;
+    const corpora=(await Promise.all(metas.slice(0,16).map(async meta=>{
+      let index=meta.index||null;
+      if(!index&&!bundled&&!state.canonicalWorkId){
+        try{const res=await fetchWithTimeout(base+'/index.json?voice='+encodeURIComponent(meta.key||'legacy'),{},5000);if(res.ok)index=await res.json();}catch(e){}
       }
-      const corpus = buildLibraryCorpus(book, base, meta, index);
-      if (!corpus) continue;
-      if (index.book_id && state.bookId && String(index.book_id) !== state.bookId) {
-        logGen('书库朗读数据的 book_id 与当前小说不一致，仍按章节号载入');
-      }
-      corpora.push(corpus);
-    }
+      if(!index||!index.book_md5||index.book_md5!==state.bookMd5||!same())return null;
+      return buildLibraryCorpus(book,base,meta,index);
+    }))).filter(Boolean);
+    if(!same())return false;
     if (!corpora.length) { adoptRemoteDataVoice(); return false; }
 
     pre.voices.clear();
@@ -7696,11 +7863,12 @@
 
     const wanted = String(svc.voiceId || '');
     let active = wanted ? findLocalCorpus(wanted) : null;
-    const wantedOnline = !!(wanted && (svc.voices || []).some(v => String(v.voice_id) === wanted));
-    if (!active && (!wanted || !wantedOnline)) {
+    if (!active && !tts.voicePinned) {
       active = corpora.find(c => c.chapters.has(state.current)) || corpora[0];
     }
-    setActiveLocalCorpus(active || null);
+    if(tts.playing){
+      if(active)pre.local=active;
+    }else setActiveLocalCorpus(active||null);
     if (!svc.online && localReadaloudPlayable(state.current)) {
       setSvcDot(false, '本地朗读可播（点击改地址）');
       setSvcHelp('', false);
@@ -7709,159 +7877,10 @@
     const info = corpora.map(c =>
       (c.voiceName || c.voiceId || c.key) + '（' + c.chapters.size + ' 章）'
     ).join('、');
-    let mismatch = 0;
-    if (pre.local) {
-      for (const [idx, ch] of pre.local.chapters) {
-        if (!ch.sample) continue;
-        const first = chapterSentences(state.chapters[idx])[0] || '';
-        if (first && !sampleMatchesFirstSentence(ch.sample, first)) mismatch++;
-      }
-    }
     updatePregenUI(true);
-    syncChapterVoice(state.current);
-    logGen('已从书库朗读目录载入 ' + corpora.length + ' 个音色：' + info);
-    if (quiet) {
-      /* 自动下载 / 刷新语料时不要用“已载入”提示盖住“正在下载/合成…”提示 */
-    } else if (mismatch) {
-      toast('书库朗读数据有 ' + mismatch + ' 章首句和当前小说不一致，请确认章节对得上', 5200);
-    } else {
-      toast('已载入书库朗读数据 · ' + (pre.local
-        ? '当前音色「' + (pre.local.voiceName || pre.local.voiceId || '默认') + '」'
-        : '当前选择的音色本地没有数据') + ' · 可直接播放', 3600);
-    }
+    logGen('已读取当前分句本地音色索引：'+info);
+    if(!quiet)toast('已读取本地朗读索引；点击语句时核验实际音频',2000);
     return true;
-  }
-
-  /* =========================================================
-     12b. 服务端语料下载：本地缺当前音色时，先下载已有的远程语料再朗读
-     ========================================================= */
-  function readerLibraryServiceId() {
-    return configuredServiceId(svc.base);
-  }
-
-  async function activeLibrarySyncJob() {
-    if (!LIB || !state.libraryId) return null;
-    try {
-      const res = await fetch(libraryApi('/sync/active'), { cache: 'no-store' });
-      if (!res.ok) return null;
-      const data = await res.json();
-      const job = data && data.job;
-      if (!job || job.kind !== 'voices') return null;
-      if (String(job.book_id || '') !== String(state.libraryId)) return null;
-      return job;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function libraryVoiceJobCoversDownload(job, voiceId, chapterIdx) {
-    if (!job || !Array.isArray(job.voices)) return false;
-    return job.voices.some(v => {
-      if (!v || String(v.voice_id || '') !== String(voiceId)) return false;
-      if (Array.isArray(v.synth_chapters) && v.synth_chapters.length) return false;
-      const tasks = Array.isArray(v.tasks) ? v.tasks : [];
-      return tasks.some(t => t && Number(t.index) === Number(chapterIdx));
-    });
-  }
-
-  async function startLibraryVoiceDownloadJob(voiceId, chapterIdx) {
-    const url = libraryApi('/books/' + encodeURIComponent(state.libraryId) +
-      '/readaloud/voices/sync');
-    let res;
-    try {
-      res = await fetch(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          service_id: readerLibraryServiceId(),
-          mode: 'missing',
-          download_only: true,
-          confirm_synth: false,
-          speed: svc.speed,
-          voices: [{ voice_id: voiceId, chapters: [chapterIdx] }]
-        }),
-        cache: 'no-store'
-      });
-    } catch (err) {
-      return { error: '连接书库服务失败：' + (err && err.message ? err.message : err) };
-    }
-    let data = {};
-    try { data = await res.json(); } catch (e) {}
-    if (res.ok) {
-      const job = data.job || data;
-      if (job && job.id) return { job: job };
-      return { error: '书库服务没有返回同步任务' };
-    }
-    const message = data.error || data.message || (res.status + ' 请求失败');
-    if (res.status === 409) {
-      /* 已有同步任务：如果正好是同一本书同一音色同一章的下载任务，就跟随它 */
-      const active = await activeLibrarySyncJob();
-      if (active && libraryVoiceJobCoversDownload(active, voiceId, chapterIdx)) {
-        return { job: active };
-      }
-      return { error: message };
-    }
-    if (res.status === 400) return { noData: true, error: message };
-    return { error: message };
-  }
-
-  async function waitLibraryVoiceJob(jobId, my) {
-    const started = Date.now();
-    while (true) {
-      if (my !== tts.session) return null;
-      let res = null;
-      try {
-        res = await fetch(libraryApi('/books/' + encodeURIComponent(state.libraryId) +
-          '/readaloud/sync/status?job_id=' + encodeURIComponent(jobId)), { cache: 'no-store' });
-      } catch (e) {
-        res = null;
-      }
-      if (res && res.ok) {
-        let data = null;
-        try { data = await res.json(); } catch (e) {}
-        const job = data && (data.job || data);
-        const status = String((job && job.status) || '');
-        if (job && job.paused) return job;
-        if (status && status !== 'running' && status !== 'pending' && status !== 'queued') {
-          return job;
-        }
-      } else if (res && res.status === 404) {
-        return null;
-      }
-      if (Date.now() - started > 15 * 60 * 1000) return null;
-      await new Promise(resolve => setTimeout(resolve, 700));
-    }
-  }
-
-  async function reloadLibraryAudioForReader(preferredVoiceId) {
-    if (!LIB || !state.libraryId) return false;
-    let book = { name: state.bookName || '' };
-    try {
-      const res = await fetch(libraryApi('/books/' + encodeURIComponent(state.libraryId)),
-        { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        book = (data && data.book) || data || book;
-      }
-    } catch (e) {}
-    try {
-      await tryLoadLibraryAudio(book, { quiet: true });
-      if (preferredVoiceId) {
-        /* 自动刷新本地语料时不要把用户选中的音色改掉 */
-        svc.voiceId = String(preferredVoiceId);
-        try { localStorage.setItem('novel.serviceVoice', svc.voiceId); } catch (e) {}
-        const picked = findLocalCorpus(svc.voiceId);
-        if (picked) {
-          if (!pre.local || pre.local.key !== picked.key) activateLocalCorpus(picked);
-        } else if (pre.local) {
-          setActiveLocalCorpus(null);
-        }
-      }
-      return true;
-    } catch (err) {
-      logGen('刷新本地朗读语料失败：' + (err && err.message ? err.message : err));
-      return false;
-    }
   }
 
   /* =========================================================
@@ -7870,6 +7889,11 @@
   function openBook(text, fileName, opts) {
     const parsed = opts?.edition || parseBook(text);
     state.revision = parsed.revision || '';
+    state.historical=opts?.historical||null;
+    if(state.historical)closeGenPanel();
+    if(!state.historical && !opts?.libraryId){historyChoices=[];historyCurrentOptions='';}
+    $('#btnBookmark').disabled=!!state.historical;
+    $('#btnGen').disabled=!!state.historical;
     state.canonicalIncomplete=opts?.incomplete===true || parsed.complete===false || parsed.ready===false;
     $('#editMode').hidden = !state.revision || state.canonicalIncomplete;
     setCorrectionMode(false);
@@ -7878,6 +7902,7 @@
     stopSpeaking();
     resetReadingSession();
     tts.voicePinned = false;
+    tts.requestedAiVoice='';
     tts.pinnedKind = '';
     tts.browserPicked = false;
     resetLocalMirror();
@@ -7900,7 +7925,7 @@
     state.chapters = parsed.chapters;
     state.volumes = parsed.volumes;
     state.bookName = String(fileName || '未命名.txt').replace(/\.txt$/i, '');
-    state.fileKey = fileName + '::' + (opts?.libraryId || text.length);
+    state.fileKey = state.historical?'history:'+opts.libraryId+':'+state.historical.token:fileName + '::' + (opts?.libraryId || text.length);
     state.novelId = (opts && opts.novelId) || null;
     const canonicalRef=opts?.canonicalWorkId||parsed.work_id||parsed.canonical_ref||'';
     state.bookMd5=opts?.bookMd5||parsed.book_md5||(canonicalRef?'':bookMd5For(parsed.chapters));
@@ -7924,7 +7949,7 @@
     chapterNav.hidden = false;
 
     buildToc();
-    restoreProgress();
+    if(!applyReadingAnchor(opts?.anchor))restoreProgress();
     if (isMobile()) {
       setSidebarOpen(false);
       tocRevealPending = true;
@@ -7939,8 +7964,8 @@
   function restoreProgress() {
     let target = 0, frac = 0;
     let p = null;
-    if (state.libraryId && state.libraryProgress) p = state.libraryProgress;
-    if (!p && state.libraryId && LIB && LIB.progress) {
+    if (!state.historical && state.libraryId && state.libraryProgress) p = state.libraryProgress;
+    if (!state.historical && !p && state.libraryId && LIB && LIB.progress) {
       p = LIB.progress['lib:' + state.libraryId] || null;
     }
     if (!p) {
@@ -7957,7 +7982,7 @@
   }
 
   function syncProgressToLibrary(chapter, frac) {
-    if (!LIB || !state.libraryId) return;
+    if (state.historical || !LIB || !state.libraryId) return;
     const key = 'lib:' + state.libraryId;
     const item = {
       key: key,
@@ -8040,14 +8065,14 @@
 
   function updateBookIdentityLabel(){
     const el=$('#bookIdentity');if(!el)return;
-    el.hidden=!state.bookId;el.textContent=state.bookId?'book_id: '+state.bookId:'';
+    el.hidden=!state.bookId;el.textContent=state.bookId?(state.historical?'历史分句 · ':'')+'book_id: '+state.bookId:'';
     el.title=state.bookId?'book_id: '+state.bookId+(state.bookMd5?' · book_md5: '+state.bookMd5:''):'';
     bookTitle.title=el.title;
   }
   /* CANONICAL_READER_REFRESH_BEGIN */
   let editionRefreshPending=false;
   async function checkCanonicalEdition(event){
-    if(document.hidden || !state.libraryId || editionRefreshPending)return;
+    if(state.historical || document.hidden || !state.libraryId || editionRefreshPending)return;
     const scope=event?.detail?.work_id;
     if(scope && state.canonicalWorkId && scope!==state.canonicalWorkId)return;
     const libraryId=state.libraryId,rev=state.revision;
@@ -8074,7 +8099,7 @@
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkCanonicalEdition();});
   /* CANONICAL_READER_REFRESH_END */
   function bookmarkKey() {
-    if (!state.chapters.length) return '';
+    if (state.historical || !state.chapters.length) return '';
     if (state.libraryId) return 'lib:' + state.libraryId;
     return state.fileKey || ('book:' + state.bookName);
   }
@@ -8581,6 +8606,7 @@
   }
 
   function openBookmarkPanel() {
+    if(state.historical){toast('历史分句不写入当前书签；请切回当前正文使用书签。');return;}
     closeGenPanel();
     panel.classList.remove('open');
     $('#bookmarkPanel').classList.add('open');
@@ -8947,6 +8973,7 @@
 
   $('#ttsVoice').addEventListener('change', e => {
     const value = e.target.value || '';
+    if(value.startsWith(HISTORY_PREFIX)||state.historical){changeHistoricalVoice(value);return;}
     clearLiveAudio();
 
     if (value.indexOf('ai:') === 0) {
@@ -8955,6 +8982,7 @@
       if (!id) return;
       const changed = String(svc.voiceId || '') !== String(id);
       tts.voicePinned = true;
+      tts.requestedAiVoice=id;
       tts.browserPicked = false;
       svc.voiceId = id;
       try { localStorage.setItem('novel.serviceVoice', id); } catch (err) {}
@@ -8988,6 +9016,7 @@
     const v = tts.voices.find(x => x.voiceURI === value);
     if (v) {
       tts.voice = v;
+      tts.requestedAiVoice='';
       tts.browserPicked = true;
       tts.pinnedKind = 'browser';
       tts.readMode = 'browser';
@@ -9281,7 +9310,7 @@
   };
   $('#fixForm').onsubmit = async e => {
     e.preventDefault();
-    if ($('#saveFix').disabled) return;
+    if (state.historical || $('#saveFix').disabled) return;
     const action = editTarget.action;
     const text = action === 'delete' ? '' : editTarget.kind ? $('#fixText').value.trim() : $('#fixText').value;
     if ((!action || action === 'chapter') && text === editTarget.old) { fixDialog.close(); return; }
@@ -9375,7 +9404,6 @@
      16. 文件输入 / 书架 / 快捷键
      ========================================================= */
   $('#btnOpen').addEventListener('click', () => fileInput.click());
-  $('#btnOpen2').addEventListener('click', () => fileInput.click());
   $('#btnManageWelcome').addEventListener('click', () => {
     window.open((LIB && LIB.manage_url) || '/manage', '_blank');
   });

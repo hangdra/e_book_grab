@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 from ebook_crawler import book_sync
 from tests.test_service import ApiTestBase
-from tests.test_batch_progress_layout import BROWSER, CDP
+from tests.test_batch_progress_layout import CDP
+from tests.manage_cdp import chromium, connect
+BROWSER=chromium()
 
 
 class BidirectionalBookSync(ApiTestBase):
@@ -95,7 +97,6 @@ class BidirectionalBookSync(ApiTestBase):
 
     @unittest.skipUnless(BROWSER, "Chromium not installed")
     def test_real_sync_page_upload_and_download(self):
-        from websockets.sync.client import connect
         self.add(self,"甲方独有","这里仅有第一本。")
         self.add(self.peer,"乙方独有","这里仅有第二本。")
         for side in (self,self.peer):

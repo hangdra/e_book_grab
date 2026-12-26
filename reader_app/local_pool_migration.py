@@ -285,7 +285,7 @@ def _convert(pool,folder,index,ch,ck,mp,ap,rate,total,groups):
     native=len(parts)==1 and ap.suffix.lower() in (".opus",".ogg") and parts[0]["count"]==total
     if native:
         recipe=pool.import_legacy(dict(m,format="opus",reusable_parts=parts),ap,allow_unkeyed_full=True)
-    else:recipe=pool.prepare(pcm,rate,parts,1.0,"opus",BITRATE)
+    else:recipe=pool.prepare_migration_opus(pcm,rate,parts,1.0,BITRATE)
     proof=dict(policy=POLICY,old_book_md5=index["book_md5"],old_chapter_md5=ch["md5"],
                source_name=ap.name,source_sha256=original_sha,source_manifest_sha256=_sha(mbytes),
                source_bytes=stamp[0],source_mtime_ns=stamp[1],source_inode=stamp[2],sample_count=total)
@@ -425,12 +425,14 @@ def preview(shelf,book,books,current):
     seconds=counts["source_samples"]/24000
     # Two real local samples support this rough CPU-only estimate (not a
     # guarantee); include wide allowance for disk, references and UI load.
-    cost=.08*(counts["matched_sentences"]+counts["unmatched_sentences"])+.014*seconds
+    # 2026-12-26 actual complete migration A/B: 68.76s/10 sentences
+    # -> .604s, 329.48s/10 sentences -> 2.379s after bounded codec batches.
+    cost=.014*(counts["matched_sentences"]+counts["unmatched_sentences"])+.0068*seconds
     return dict(validated_chunks=counts["validated_chunks"],blocked_chunks=counts["blocked_chunks"],
                 matched_sentences=counts["matched_sentences"],unmatched_sentences=counts["unmatched_sentences"],
                 source_audio_hours=round(seconds/3600,2),estimated_min=max(1,math.ceil(cost/60)),
                 estimated_max=max(1,math.ceil(cost*1.8/60)),errors=failures[:30],
-                estimate_kind="两段旧M4A实测粗估，实际视CPU、磁盘、已有资产和音频长度而变化")
+                estimate_kind="新版两段旧M4A完整转换实测粗估，实际视CPU、磁盘、已有资产和音频长度而变化")
 
 def run(shelf,book,books,current,update,cancel,check_current):
     root=_root(shelf,book,books)

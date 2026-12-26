@@ -64,19 +64,21 @@ def reader_books(shelf):
 
 
 def catalog(server):
-    shelf=server.library
-    with shelf.lock:
-        reader_refs={b.get("canonical_ref") or b.get("work_id"):b for b in reader_books(shelf)}
+    # The reader JSON is published atomically. Only canonical SQL current
+    # headers are authoritative; no whole-library refresh or writer lock.
+    from .canonical import directory_headers,reader_snapshot
+    reader_refs={b.get("canonical_ref") or b.get("work_id"):b for b in reader_books(server.library)}
     books=[]
-    for row in server.service.canonical_list():
-        work=row["work_id"]
-        reader=reader_refs.get(work)
-        ready=bool(row.get("complete"))
+    for row in directory_headers(server.service):
+        work=row["work_id"];reader=reader_refs.get(work);ready=bool(row.get("complete"))
+        if ready and not row.get("book_md5"):
+            row=reader_snapshot(server.service,work)
+            ready=bool(row.get("complete") and row.get("book_md5"))
         books.append(dict(kind="reader" if reader else "crawler",
                           id=reader["id"] if reader else work,
                           title=row.get("title") or row.get("name"),
                           work_id=work,book_id=row.get("book_id"),book_md5=row.get("book_md5"),
-                          version="当前原文",blocked="" if ready else "章节未齐"))
+                          version="当前原文",blocked="" if ready else "章节未齐或身份待核验"))
     return books
 
 
@@ -134,9 +136,9 @@ def snapshot_packet(server, kind, key, expected):
     return book
 
 
-def sections(service, book):
+def sections(service, book, *, connection=None):
     key = book["id"]
-    rows = service.db.get_all_chapters(key, include_content=True)
+    rows = service.db.get_all_chapters(key, include_content=True,connection=connection)
     if not rows or any(r.get("kind") != "volume" and r.get("content") is None for r in rows):
         raise ApiError("章节未齐，请补齐后再同步。", 409)
     return [dict(kind=r.get("kind") or "chapter", title=r["title"],
@@ -145,35 +147,30 @@ def sections(service, book):
 
 
 def export_book(server, kind, key, *, include_chapters=True):
-    service = server.service
-    if kind == "reader":
-        shelf = server.library
-        with shelf.lock:
-            book = shelf.get_book_raw(key)
-            try:
-                if not (book.get("canonical_ref") or book.get("work_id")):
-                    shelf.book_bytes(book)  # migrate legacy reader alias only
-                    book = shelf.get_book_raw(key)
-                snap = service.canonical_snapshot(book.get("canonical_ref") or book.get("work_id"))
-            except ReaderError as exc:
-                raise ApiError(exc.message, exc.status) from exc
+    """Capture one SQL revision for source bytes, identity and section metadata."""
+    from .canonical import _snapshot
+    service=server.service
+    if kind=="reader":
+        from reader_app.manage_catalog import reader_row
+        try:book,header,_=reader_row(server.library,key)
+        except ReaderError as exc:raise ApiError(exc.message,exc.status) from exc
+        if not header:raise ApiError("旧阅读记录尚未完成规范书库迁移",409)
+        work=header["work_id"]
+    elif kind=="crawler":work=key
+    else:raise ApiError("未知书籍类型",400)
+    with service.db._connection() as conn:
+        conn.execute("BEGIN")
+        book=conn.execute("SELECT * FROM books WHERE id=?",(work,)).fetchone()
+        if not book:raise ApiError("书籍不存在",409)
+        if kind=="crawler" and conn.execute(
+                "SELECT 1 FROM tasks WHERE book_id=? AND status IN ('queued','running','paused') LIMIT 1",(work,)).fetchone():
+            raise ApiError("书籍有未完成任务",409)
+        snap=_snapshot(service,work,conn,persist_identity=False)
+        if not snap.get("complete"):raise ApiError("章节未齐",409)
         return dict(kind=kind,title=snap.get("title") or snap.get("name"),
                     author=snap.get("author") or "",text=snap["text"],book_md5=snap["book_md5"],book_id=snap["book_id"],
-                    id_version=2,splitter_signature=snap.get("splitter_signature") or identity.splitter_signature())
-    if kind != "crawler":
-        raise ApiError("未知书籍类型",400)
-    with service._state_lock:
-        book = service.db.get_book(key)
-        if not book or service.db.active_tasks_for_book(key):
-            raise ApiError("书籍不存在或有未完成任务",409)
-        snap=service.canonical_snapshot(key)
-        if not snap.get("complete"):
-            raise ApiError("章节未齐",409)
-        return dict(kind=kind,title=snap.get("title") or snap.get("name"),
-                    author=snap.get("author") or "",text=snap["text"],
-                    book_md5=snap["book_md5"],book_id=snap["book_id"],
                     id_version=2,splitter_signature=snap.get("splitter_signature") or identity.splitter_signature(),
-                    **({"chapters":sections(service,book)} if include_chapters else {}))
+                    **({"chapters":sections(service,dict(book),connection=conn)} if kind=="crawler" and include_chapters else {}))
 
 
 def receive(server, data, *, expected=None):

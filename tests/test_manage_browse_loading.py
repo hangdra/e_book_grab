@@ -37,8 +37,13 @@ class ManageBrowseLoadingTest(ApiTestBase):
         snap,raw,pub,left=self._book_fixture(1);lib=self.admin_server.library;lib.ensure_canonical_views();lib._canonical_rows={}
         key=snap['work_id'];base='/api/library/services/svc_local/browse/'+snap['book_id'];calls=[]
         audio=lib.resolve_user_path(lib.get_book_raw(key)['audio_dir']);audio.mkdir(parents=True,exist_ok=True)
-        index=dict(book_md5=snap['book_md5'],book_id=snap['book_id'],voice_id='va',voice_name='fixture',chapters=[dict(index=0,md5=raw['chapters'][0]['md5'],chunks=[dict(index=0,duration_ms=500,bytes=100)])])
+        # The new matrix accepts only actual published files/references, not
+        # an index entry without its payload. Warm the fixture's valid proof.
+        (audio/'c0000-000.wav').write_bytes(b'fixture audio');(audio/'c0000-000.json').write_text('{}')
+        index=dict(book_md5=snap['book_md5'],book_id=snap['book_id'],voice_id='va',voice_name='fixture',chapters=[dict(index=0,md5=raw['chapters'][0]['md5'],chunks=[dict(index=0,file='c0000-000.wav',manifest='c0000-000.json',first=0,count=raw['chapters'][0]['sentences'],duration_ms=500,bytes=100)])])
         index_file=audio/'index.json';index_file.write_text(json.dumps(index),'utf8');lib._canonical_rows={}
+        from reader_app import stats_cache
+        book=lib.get_book_raw(key);self.assertTrue(stats_cache.inspect(lib,book,book['content'])['known'])
 
         def transport(_base,path,**kw):
             calls.append(path)
@@ -62,7 +67,7 @@ class ManageBrowseLoadingTest(ApiTestBase):
             index['chapters'][0]['md5']='f'*32;index_file.write_text(json.dumps(index),'utf8')
             uncertain=self.get(base+'/matrix?'+q)
             self.assertFalse(uncertain['local']['local_stats_known']);self.assertFalse(uncertain['chapters'][0]['local_voices'])
-            self.assertIn('分句身份待核对',uncertain['local']['error'])
+            self.assertTrue(uncertain['local'].get('local_stats_pending') or uncertain['local'].get('error'))
 
             # Remote changed geometry cannot be shown mixed with the old directory.
             changed=copy.deepcopy(pub);changed['canonical_revision']='new'
@@ -208,7 +213,8 @@ class ManageBrowseLoadingTest(ApiTestBase):
         recorded=[];index_reads=[]
         def get_catalog(base,**kw):
             recorded.append(base);return [first[3],second[3]]
-        def inspect_local(shelf,book,identity,audio=None):
+        def inspect_local(shelf,book,identity,audio=None,*,cache_only=False):
+            self.assertTrue(cache_only,'remote availability must not cold-scan local corpus')
             index_reads.append(book['id']);return dict(coverage=dict(voices={}),local_map={},known=True)
         def inspect(book_id,service_id='',_scan_context=None):
             self.assertEqual(book_id,_scan_context[0]['id'])

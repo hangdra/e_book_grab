@@ -240,6 +240,7 @@
     identity: null,
     chapters: [],
     corporaChapters: [],
+    corporaLocal:null,corporaRemote:null,corporaLocalKnown:false,corporaRemoteKnown:false,bookInfoGeneration:0,bookInfoController:null,geometryToken:"",
     voices: [],
     profiles: [],
     profileId: '',
@@ -437,7 +438,7 @@
       state.textContent = '正在读取书库…';
     }
     try {
-      const data = await api('/api/library/books');
+      const data = await api('/api/library/books?directory=1');
       S.books = Array.isArray(data.books) ? data.books : [];
       renderLocalBooks();
       if (state) {
@@ -555,7 +556,7 @@
 
   function updateStartButton() {
     const ready = !S.running && S.services.length && S.book && S.chapters.length &&
-      S.selectedChapters.size > 0 && S.voiceId && S.serviceId;
+      S.selectedChapters.size > 0 && S.voiceId && S.serviceId && S.corporaLocalKnown && S.corporaRemoteKnown;
     $('#startBtn').disabled = !ready;
     $('#stopBtn').disabled = !S.running || !S.jobId;
     updateBookControls();
@@ -614,12 +615,12 @@
       const localText = Number(localPct || 0).toFixed(1).replace(/\.0$/, '');
       const serverBadge = '<span class="chap-server ' +
         (pct >= 100 ? 'done' : (pct > 0 ? 'partial' : '')) +
-        '" title="按章节 md5 匹配到的服务器合成数据进度">服务器合成数据 ' + pctText + '%' +
-        (pct >= 100 ? ' · 跳过合成' : '') + '</span>';
+        '" title="按章节 md5 匹配到的服务器合成数据进度">服务器合成数据 ' + (S.corporaRemoteKnown?pctText+'%':'待核验') +
+        (S.corporaRemoteKnown&&pct >= 100 ? ' · 跳过合成' : '') + '</span>';
       const localBadge = '<span class="chap-local ' +
         (localPct >= 100 ? 'done' : (localPct > 0 ? 'partial' : '')) +
-        '" title="按章节 md5 匹配到的本地已有数据（已下载/已落盘）">本地已有数据 ' + localText + '%' +
-        (pct >= 100 && localPct < 100 ? ' · 待下载' : '') + '</span>';
+        '" title="按章节 md5 匹配到的本地已有数据（已下载/已落盘）">本地已有数据 ' + (S.corporaLocalKnown?localText+'%':'待核验') +
+        (S.corporaLocalKnown&&S.corporaRemoteKnown&&pct >= 100 && localPct < 100 ? ' · 待下载' : '') + '</span>';
       const md5Value = row.md5 || serverRow.md5 || '';
       return '<div class="chap">' +
         '<label class="chap-label">' +
@@ -656,16 +657,44 @@
       '</ul>';
   }
 
-  async function refreshCorporaOnly() {
-    if (!S.book || !S.serviceId) return;
-    try {
-      const data = await api('/api/library/books/' + encodeURIComponent(S.book.id) +
-        '/readaloud/corpora?service_id=' + encodeURIComponent(S.serviceId));
-      S.corporaChapters = Array.isArray(data.chapters) ? data.chapters : [];
-      renderChapterList();
-    } catch (e) {
-      // 进度页已结束，百分比刷新失败不打断任务结果展示
-    }
+  function mergeBatchCorpora(){
+    const l=new Map((S.corporaLocal?.chapters||[]).map(r=>[Number(r.index),r]));
+    const r=new Map((S.corporaRemote?.chapters||[]).map(x=>[Number(x.index),x]));
+    S.corporaChapters=S.chapters.map(c=>{const a=l.get(Number(c.index)),b=r.get(Number(c.index));return {...c,local:a&&a.md5===c.md5?a.local||[]:[],voices:b&&b.md5===c.md5?b.voices||[]:[],remote:b&&b.md5===c.md5?b.remote||{}:{}};});
+    renderChapterList();
+  }
+  async function batchMatrixRequest(path,controller){
+    const req=new AbortController(),cancel=()=>req.abort();controller.signal.addEventListener('abort',cancel,{once:true});const timer=setTimeout(cancel,10000);
+    try{if(controller.signal.aborted)cancel();return await api(path,{signal:req.signal});}finally{clearTimeout(timer);controller.signal.removeEventListener('abort',cancel);}
+  }
+  async function pollBatchMatrix(kind,book,service,geometry,gen,controller){
+    const current=()=>S.bookInfoGeneration===gen&&S.book?.id===book&&S.serviceId===service&&!controller.signal.aborted;
+    const isLocal=kind==='local';let first=true;
+    try{
+      for(;;){
+        if(!current())return;const q=new URLSearchParams({geometry,service_id:service});if(first)q.set('refresh','1');
+        const data=await batchMatrixRequest('/api/library/books/'+encodeURIComponent(book)+'/readaloud/'+kind+'-matrix?'+q,controller);first=false;
+        if(!current())return;
+        if(data.detail_state==='ready'){
+          if(isLocal){S.corporaLocal=data;S.corporaLocalKnown=!!data.local_stats_known;}
+          else{S.corporaRemote=data.data;S.corporaRemoteKnown=!!data.data?.remote?.available;
+            if(data.data?.available_voices?.length){S.voices=data.data.available_voices.filter(v=>v.voice_id&&v.status!=='draft');if(!S.voices.some(v=>v.voice_id===S.voiceId))S.voiceId=S.voices[0]?.voice_id||'';setOptionsUI();}}
+          mergeBatchCorpora();return;
+        }
+        if(!['queued','running'].includes(data.detail_state)){addLog((isLocal?'本地':'服务端')+'语料未确认：'+(data.error||'请刷新'));return;}
+        await new Promise(resolve=>setTimeout(resolve,Math.max(2000,Number(data.retry_after_ms)||2500)));
+      }
+    }catch(e){if(current())addLog((isLocal?'本地':'服务端')+'语料状态未确认：'+e.message);}
+    finally{if(current()){setBookStatus(S.corporaLocalKnown&&S.corporaRemoteKnown?'语料已核验':'章节已读取 · 语料待核验','muted');updateStartButton();}}
+  }
+  function startBatchMatrix(gen,controller){
+    const book=S.book.id,service=S.serviceId,geometry=S.geometryToken;
+    void Promise.all([pollBatchMatrix('local',book,service,geometry,gen,controller),pollBatchMatrix('remote',book,service,geometry,gen,controller)]);
+  }
+  async function refreshCorporaOnly(){
+    if(!S.book||!S.serviceId)return;
+    if(S.bookInfoController)S.bookInfoController.abort();const controller=new AbortController();S.bookInfoController=controller;
+    const gen=++S.bookInfoGeneration;S.corporaLocalKnown=S.corporaRemoteKnown=false;updateStartButton();startBatchMatrix(gen,controller);
   }
 
   function allSelectedServerComplete() {
@@ -702,7 +731,7 @@
 
   async function loadServices() {
     try {
-      const data = await api('/api/library/state');
+      const data = await api('/api/library/state?directory=1');
       S.services = Array.isArray(data.services) ? data.services : [];
       const chosen = S.services.find(s => s.is_default) || S.services[0];
       S.serviceId = chosen ? chosen.id : '';
@@ -747,50 +776,23 @@
   }
 
   async function loadBookInfo() {
-    if (!S.book || !S.serviceId) return false;
-    setBookStatus('正在读取章节…', 'muted');
-    try {
-      const data = await api('/api/library/books/' + encodeURIComponent(S.book.id) +
-        '/readaloud/corpora?service_id=' + encodeURIComponent(S.serviceId));
-      S.identity = data.identity || {};
-      S.chapters = Array.isArray(S.identity.chapters) ? S.identity.chapters : [];
-      S.corporaChapters = Array.isArray(data.chapters) ? data.chapters : [];
-      S.totalChars = S.chapters.reduce((sum, row) => sum + Number(row.chars || 0), 0);
-      if (!S.chapters.length) throw new Error((data.error || '这本书没有可识别的章节'));
-      const indices = S.chapters.map(row => Number(row.index)).filter(Number.isFinite);
-      if (S.selectedChapters.size) {
-        S.selectedChapters = new Set(
-          indices.filter(index => S.selectedChapters.has(index))
-        );
-      }
-      if (!S.selectedChapters.size) {
-        // 默认全选
-        S.selectedChapters = new Set(indices);
-      }
-      // 语料库的音色列表是权威列表；优先补上它（通常 reader/options 已有）。
-      if (Array.isArray(data.available_voices) && data.available_voices.length) {
-        S.voices = data.available_voices.filter(v => v && v.voice_id && v.status !== 'draft');
-        if (!S.voiceId || !S.voices.some(v => v.voice_id === S.voiceId)) {
-          S.voiceId = S.voices[0].voice_id;
-        }
-      }
-      $('#bookInfo').hidden = false;
-      $('#bookInfo').innerHTML =
-        '<strong>《' + esc(S.book.name || '') + '》</strong>' +
-        '<span class="muted"> · ' + S.chapters.length + ' 章 · ' +
-        fmtInt(S.totalChars) + ' 字</span>' +
-        '<div class="hint">书库 ID：' + esc(S.book.id) + '；' +
-          (S.identity.book_md5 ? '内容 MD5：' + esc(S.identity.book_md5) : '') + '</div>';
-      setBookStatus('已登记', 'muted');
-      setOptionsUI();
-      renderChapterList();
-      renderJob({status: 'idle', voices: [], percent: 0}, true);
-      return true;
-    } catch (err) {
-      setBookStatus('读取章节失败', 'danger');
-      addLog('读取章节失败：' + err.message);
-      return false;
-    }
+    if(!S.book||!S.serviceId)return false;
+    if(S.bookInfoController)S.bookInfoController.abort();const controller=new AbortController();S.bookInfoController=controller;
+    const gen=++S.bookInfoGeneration,book=S.book.id,service=S.serviceId,current=()=>S.bookInfoGeneration===gen&&S.book?.id===book&&S.serviceId===service&&!controller.signal.aborted;
+    S.corporaLocal=S.corporaRemote=null;S.corporaLocalKnown=S.corporaRemoteKnown=false;S.corporaChapters=[];
+    setBookStatus('正在读取章节…','muted');updateStartButton();
+    try{
+      const data=await batchMatrixRequest('/api/library/books/'+encodeURIComponent(book)+'/readaloud/directory',controller);
+      if(!current())return false;
+      S.identity=data.identity||{};S.chapters=Array.isArray(data.chapters)?data.chapters:[];S.geometryToken=data.geometry_token||'';
+      if(!S.chapters.length||!S.geometryToken)throw new Error(data.error||'当前章节目录尚待核验，请刷新');
+      S.totalChars=S.chapters.reduce((sum,row)=>sum+Number(row.chars||0),0);const indices=S.chapters.map(row=>Number(row.index)).filter(Number.isFinite);
+      if(S.selectedChapters.size)S.selectedChapters=new Set(indices.filter(i=>S.selectedChapters.has(i)));
+      if(!S.selectedChapters.size)S.selectedChapters=new Set(indices);
+      $('#bookInfo').hidden=false;$('#bookInfo').innerHTML='<strong>《'+esc(S.book.name||'')+'》</strong><span class="muted"> · '+S.chapters.length+' 章 · '+fmtInt(S.totalChars)+' 字</span><div class="hint">书库 ID：'+esc(book)+'；'+(S.identity.book_md5?'内容 MD5：'+esc(S.identity.book_md5):'')+'</div>';
+      setBookStatus('章节已读取 · 语料后台核验','muted');setOptionsUI();renderChapterList();if(!S.running)renderJob({status:'idle',voices:[],percent:0},true);
+      startBatchMatrix(gen,controller);return true;
+    }catch(err){if(current()){setBookStatus('读取章节未确认','danger');addLog('读取章节失败：'+err.message);}return false;}
   }
 
   async function resumeActiveJob() {
@@ -1107,6 +1109,7 @@
     $('#phaseLine').textContent = '正在登记并准备合成…';
     const payload = {
       service_id: S.serviceId,
+      modal_geometry:S.geometryToken,
       mode: 'missing',
       confirm_synth: true,
       speed: 1.0,
