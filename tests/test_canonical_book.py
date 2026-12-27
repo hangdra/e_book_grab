@@ -17,6 +17,28 @@ class CanonicalBookTests(TestCase):
         self.service.auto_translate_on_complete=False
         self.addCleanup(self.service.shutdown)
 
+    def test_reader_content_checks_revision_before_loading_body(self):
+        from reader_app.shelf import Shelf
+
+        svc=self.service
+        snap=svc.canonical_import("第一章 风起\n    甲说。乙答。","测试",source="reader")
+        shelf=Shelf(self.root/"reader",canonical_service=svc)
+        book=shelf.get_book_raw(snap["work_id"])
+        with patch.object(svc,"canonical_snapshot",wraps=svc.canonical_snapshot) as load:
+            from reader_app import bookid
+            with patch.object(bookid,"parse_book_identity",wraps=bookid.parse_book_identity) as parse:
+                original=shelf._load_content(book,refresh=True)
+                self.assertEqual(parse.call_count,1)
+            self.assertEqual(original["chapters"],bookid.parse_book_identity(original["text"])["chapters"])
+            self.assertIs(shelf._load_content(book),original)
+            self.assertEqual(load.call_count,1)
+            changed=svc.canonical_commit(snap["work_id"],snap["revision"],snap["text"].replace("乙答","乙说"))
+            self.assertEqual(shelf._load_content(book)["text"],changed["text"])
+            self.assertEqual(load.call_count,2)
+            with patch("reader_app.shelf.CONTENT_CACHE_SOURCE_BYTES",1):
+                self.assertEqual(shelf._load_content(book,refresh=True)["text"],changed["text"])
+                self.assertNotIn(book["id"],shelf._content_cache)
+
     def test_same_text_from_all_channels_and_edit(self):
         svc=self.service
         text="第一章 风起\n    甲说。乙答。\n\n第二章 雨落\n    丙问。丁答。\n"

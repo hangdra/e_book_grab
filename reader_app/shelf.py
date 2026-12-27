@@ -13,6 +13,9 @@ from . import bookid, portable
 from .clips import ClipIndex
 from .server import ApiError, Library, now_iso, read_json_file, write_json_file, safe_filename, iso_ts
 
+# UTF-8 source budget. Parsed chapters and sentence objects cost extra.
+CONTENT_CACHE_SOURCE_BYTES = 32 * 1024 * 1024
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS shelf_speech(
     book TEXT, asset TEXT, PRIMARY KEY(book, asset)
@@ -821,21 +824,52 @@ class Shelf(Library):
             row=self._index(db,book)
             return dict(self._summary(row))
 
+    @staticmethod
+    def _content_version(snap):
+        # Remote split proofs must still be restored and verified in full.
+        if not snap.get("complete") or not snap.get("revision") or snap.get("remote_split"):
+            return None
+        return tuple(snap.get(k) for k in (
+            "work_id", "revision", "book_md5", "file_md5", "text_md5",
+            "tts_book_id", "splitter_signature", "size",
+        ))
+
     def _load_content(self,book,refresh=False):
         with self.lock:
-            if self._canonical_ref(book):
+            ref=self._canonical_ref(book)
+            if ref:
+                key=book["id"]
+                cached=self._content_cache.get(key)
+                if (not refresh and cached and cached.get("canonical_version")
+                        and callable(getattr(self.canonical_service,"canonical_summary",None))):
+                    current=self._canonical_call("canonical_summary",ref)
+                    if self._content_version(current)==cached["canonical_version"]:
+                        self._content_cache[key]=self._content_cache.pop(key)
+                        return cached
                 snap=self._snapshot_for(book)
                 summary=self._snapshot_summary(snap)
                 sig=(summary["file_size"],summary["file_mtime_ns"])
-                cached=self._content_cache.get(book["id"])
-                if cached and not refresh and cached["sig"]==sig:return cached
-                built=(dict(chapters=snap["registered_chapters"],parsed=snap["parsed"]) if snap.get("remote_split") else bookid.book_identity_for(snap["text"],snap.get("title") or book.get("name") or "",
-                                             summary.get("file_md5") or ""))
-                result=dict(sig=sig,summary=summary,chapters=built["chapters"],parsed=built["parsed"],
+                # The authoritative snapshot already parsed and fingerprinted the text.
+                parsed=snap.get("parsed")
+                if snap.get("remote_split"):
+                    chapters=snap["registered_chapters"]
+                elif parsed is not None and snap.get("identity"):
+                    chapters=[dict(index=i,title=c.get("title") or "",sentences=bookid.chapter_sentences(c))
+                              for i,c in enumerate(parsed["chapters"])]
+                else:
+                    built=bookid.book_identity_for(snap["text"],snap.get("title") or book.get("name") or "",
+                                                   summary.get("file_md5") or "")
+                    parsed,chapters=built["parsed"],built["chapters"]
+                result=dict(sig=sig,summary=summary,chapters=chapters,parsed=parsed,
                             book_id=snap["tts_book_id"],text=snap["text"])
-                self._content_cache[book["id"]]=result
-                while len(self._content_cache)>8:
-                    self._content_cache.pop(next(iter(self._content_cache)))
+                self._content_cache.pop(key,None)
+                version=self._content_version(snap)
+                if version and summary["file_size"] <= CONTENT_CACHE_SOURCE_BYTES:
+                    result["canonical_version"]=version
+                    self._content_cache[key]=result
+                    while (len(self._content_cache)>8 or
+                           sum(v["summary"]["file_size"] for v in self._content_cache.values()) > CONTENT_CACHE_SOURCE_BYTES):
+                        self._content_cache.pop(next(iter(self._content_cache)))
                 return result
             return super()._load_content(book,refresh=refresh)
 
