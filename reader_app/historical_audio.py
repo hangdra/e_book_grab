@@ -44,6 +44,8 @@ def _candidates(shelf,book):
     actual=(book.get("content") or {}).get("book_md5") or book.get("book_md5")
     if not actual:
         raise ApiError(409,"当前书籍身份未核验，不能选择历史朗读")
+    from .edit_audio import current_state,source_header
+    state=current_state(shelf,book)
     for folder in _root_folders(shelf,book):
         try:
             path=_safe_file(folder,"index.json")
@@ -52,6 +54,7 @@ def _candidates(shelf,book):
             bid=str(index.get("book_id") or "")
             variant=str(index.get("variant_id") or "")
             if not MD5.fullmatch(digest) or digest==actual or not bid or not variant or not index.get("chapters"):continue
+            if source_header(shelf,book,state,folder,index):continue
             token=hashlib.sha256(json.dumps([book["id"],str(folder),bid,digest,variant],ensure_ascii=False).encode()).hexdigest()
             yield token,folder,index,_file_stamp(path)
         except (OSError,ValueError,TypeError,KeyError):continue
@@ -122,7 +125,7 @@ def _prove(folder,index,stamp):
 
 def _scope(shelf,book,token,*,refresh=False):
     if not isinstance(token,str) or len(token)!=64:raise ApiError(404,"历史朗读版本不存在")
-    key=(id(shelf),book["id"],token)
+    key=(id(shelf),book["id"],book.get("revision"),token)
     with _LOCK:
         cached=_CACHE.get(key)
     actual=(book.get("content") or {}).get("book_md5") or book.get("book_md5")
@@ -132,7 +135,7 @@ def _scope(shelf,book,token,*,refresh=False):
     candidate=next((row for row in _candidates(shelf,book) if row[0]==token),None)
     if not candidate:raise ApiError(404,"历史朗读版本不存在或已变更")
     _,folder,index,stamp=candidate
-    key=(id(shelf),book["id"],token)
+    key=(id(shelf),book["id"],book.get("revision"),token)
     with _LOCK:
         cached=_CACHE.get(key)
         if cached and not refresh and cached["stamp"]==stamp:

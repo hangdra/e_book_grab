@@ -26,7 +26,7 @@ from . import stats_cache
 
 _TTL=300
 _MD5=re.compile(r"[0-9a-f]{32}")
-_READER_TABLES=("corrections","edited_positions","sections","editions")
+_READER_TABLES=("reader_edits","corrections","edited_positions","sections","editions")
 _ACCESS_INIT=threading.Lock()
 
 

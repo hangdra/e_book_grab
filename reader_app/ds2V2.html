@@ -5307,10 +5307,11 @@
   async function probeCurrentLocal(chapter,position,voice,until){
     const body={chapter,position,revision:state.revision,voice:voice||'',corpus:pre.local?.voiceKey||'',speed:svc.speed};
     if(until!=null)body.until=until;
+    else if(chapter===state.current)body.expected=state.sentences[position]?.text;
     const r=await fetch(libraryApi('/books/'+encodeURIComponent(state.libraryId)+'/local-sentence-audio'),{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'});
     const data=await r.json();
-    if(!r.ok)throw new Error(data.error||'本地朗读核验失败');
+    if(!r.ok)throw Object.assign(new Error(data.error||'本地朗读核验失败'),{reload:r.status===409||r.status===404});
     return data;
   }
 
@@ -5382,6 +5383,12 @@
           data=local;response={ok:true,status:200};
           cancelLivePrefetch();
         }else{
+          if(local.edit_pending){
+            setModeLine('第 '+(idx+1)+' 句待合成，继续下一句');
+            tts.liveReady=true;
+            finishIndexed();
+            return;
+          }
           if(await autoHistoricalFor(idx,my))return;
           if(!same())return;
           if(!voice){startBrowserLive(idx,{skipAutoGen:true});return;}
@@ -5431,6 +5438,13 @@
       await player.play();
     } catch(err) {
       if (my !== tts.session || !tts.playing || tts.paused) return;
+      if(err.reload && state.chapters[state.current]?.edit_pending){
+        const anchor=readingAnchor();
+        stopSpeaking();
+        await openShelfNovel('lib:'+state.libraryId,{anchor});
+        toast('分句已更新，请继续朗读。');
+        return;
+      }
       if(state.historical){stopSpeaking();toast('历史语料播放失败：'+(err.message||'不可用')+'；未改用当前版本或实时合成。');return;}
       toast((err.message || '合成失败') + '，本句使用浏览器朗读');
       startBrowserLive(idx,{skipAutoGen:true});
@@ -7580,10 +7594,13 @@
   function localCoverage(idx, ch) {
     const chapter = state.chapters[idx];
     const expected = chapter ? chapterSentences(chapter).length : 0;
-    let covered = 0;
+    const positions=new Set();
     for (const c of ch.chunks || []) {
-      covered = Math.max(covered, (Number(c.first) || 0) + (Number(c.count) || 0));
+      const first=Number(c.first)||0, end=Math.min(expected,first+(Number(c.count)||0));
+      const retired=new Set(c.retired_positions||[]);
+      for(let pos=Math.max(0,first);pos<end;pos++)if(!retired.has(pos))positions.add(pos);
     }
+    const covered=positions.size;
     return {
       expected: expected,
       covered: covered,
@@ -9229,7 +9246,7 @@
     $('#fixAfter').textContent = state.sentences[idx+1]?.text || '';
     $('#fixText').value = old;
     $('#fixMessage').className = '';
-    $('#fixMessage').textContent = '可输入多句或换行，保存后自动重新分句。Ctrl + Enter 保存。';
+    $('#fixMessage').textContent = '可输入多句或换行。保存后沿用未改句的分句，补齐音频后切换。Ctrl + Enter 保存。';
     fixDialog.showModal();
     $('#fixText').focus();
   }
@@ -9247,7 +9264,7 @@
     $('#resetFix').textContent = '恢复原文';
     $('#saveFix').textContent = '保存整章';
     $('#fixMessage').className = '';
-    $('#fixMessage').textContent = '只编辑正文，无需填写章名。保存后自动重新分句。';
+    $('#fixMessage').textContent = '只编辑正文，无需填写章名。保存后可在管理页补齐缺失的音频。';
     if (!fixDialog.open) fixDialog.showModal();
     $('#fixText').focus();
   }
@@ -9319,7 +9336,7 @@
     try {
       const url = libraryApi('/books/' + encodeURIComponent(state.libraryId) + (editTarget.kind ? '/heading' : '/sentence'));
       const response = await fetch(url, {method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({...editTarget,text})});
+        body:JSON.stringify({...editTarget,text,voice:shelfVoice(),speed:svc.speed})});
       const saved = await response.json();
       if (!response.ok) throw new Error(saved.error || '无法保存');
       const {chapter,position} = editTarget;
@@ -9348,6 +9365,7 @@
       }
       state.chapters[chapter].text = saved.body;
       state.chapters[chapter].sentence_lines = saved.sentence_lines;
+      state.chapters[chapter].edit_pending = saved.edit_pending;
       state.revision = saved.revision;
       state.bookId = nextBookId || (state.canonicalWorkId?'':bookIdFor(state.bookName,state.chapters));
       updateBookIdentityLabel();
@@ -9369,7 +9387,8 @@
       renderChapter(chapter, 0);
       reader.scrollTop = scroll;
       if (position != null) highlightSentence(Math.min(position + (action === 'after' ? 1 : 0), state.sentences.length - 1));
-      regenerateChapter(true);
+      if(saved.edit_pending)toast('正文已保存。可在管理页「待重新合成」补齐音频，期间沿用原分句。');
+      else regenerateChapter(true);
     } catch(err) {
       $('#fixMessage').className = 'error';
       $('#fixMessage').textContent = err.message;

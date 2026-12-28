@@ -12,6 +12,40 @@ class ReaderRequest(Handler):
         self.__dict__ = request.__dict__
 
     def _route(self, method, path, query):
+        if path=="/api/library/retired-audio":
+            import sqlite3, wave
+            from .server import ApiError
+            from .retired_audio import action
+            origin=self.headers.get("Origin")
+            if (self.client_address[0] not in ("127.0.0.1","::1") or
+                    (origin and urlsplit(origin).netloc!=self.headers.get("Host")) or
+                    method not in ("GET","POST") or
+                    (method=="POST" and self.headers.get_content_type()!="application/json")):
+                raise ApiError(403,"请从本机管理页面操作遗弃语料")
+            try:
+                result=action(self.library,self._read_json() if method=="POST" else None)
+            except (OSError,ValueError,TypeError,KeyError,sqlite3.Error,wave.Error,EOFError) as exc:
+                raise ApiError(409,"遗弃语料核验或清理失败："+str(exc)) from exc
+            return self._send_json(result,cache="no-store")
+        if path=="/api/library/edit-audio":
+            from . import edit_audio
+            if method=="GET":
+                if query.get("status")=="1":
+                    return self._send_json(dict(job=getattr(self.library,"edit_job",{})),cache="no-store")
+                return self._send_json(edit_audio.listing(self.library,self.server.narration),cache="no-store")
+            if method=="POST":
+                from .server import ApiError
+                if self.headers.get_content_type()!="application/json":
+                    raise ApiError(415,"请使用 JSON 提交")
+                return self._send_json(edit_audio.start(self.library,self.server.narration,self._read_json()))
+        clip=re.fullmatch(r"/api/library/books/([^/]+)/edit-clip",path)
+        if method=="GET" and clip:
+            from . import edit_audio
+            from .server import needs_safari_audio_format
+            source=edit_audio.resolve(self.library,self.server.narration,clip.group(1),query)
+            if needs_safari_audio_format(self.headers.get("User-Agent") or ""):
+                source=self.library.readaloud_audio_for_format(source,"m4a")
+            return self._send_range_file(source)
         browse=re.fullmatch(r"/api/library/services/([^/]+)/browse/([^/]+)/(directory|matrix)",path)
         if method=="GET" and browse:
             from . import browse_catalog

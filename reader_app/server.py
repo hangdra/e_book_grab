@@ -1280,7 +1280,12 @@ class Library:
             count = as_int(chunk.get("count"), 0)
             if first < 0 or count <= 0:
                 continue
-            intervals.append((first, first + count))
+            cursor = first
+            for missing in sorted(set(chunk.get("retired_positions",[]))):
+                if first <= missing < first+count:
+                    if cursor<missing:intervals.append((cursor,missing))
+                    cursor=missing+1
+            if cursor<first+count:intervals.append((cursor,first+count))
         return Library._merge_intervals(intervals)
 
     @staticmethod

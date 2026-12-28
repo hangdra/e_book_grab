@@ -101,6 +101,102 @@ flowchart TD
    ```
    此命令只读；输出逐候选路径、大小、SHA256、引用、当前迁移证明、旧SQLite行及计划token。必须先完成迁移并确保所有仍有效正文可由权威SQL读出。未知/外部/任务/旧备份引用、无法读取数据、签名不匹配一律保留。只对已证明迁移且不再活跃引用的副本或明确系统生成且无引用的旧TXT，以及已完成状态迁移的旧SQLite正文行做候选。真实清理另行审核授权；`execute_temp_plan` 仅在系统TEMP演练，不自动删除生产数据/共享TTS音频。源码 `scripts/reader_storage_audit.py:75 audit`、`:195 execute_temp_plan`；`tests/test_reader_storage_audit.py` 验证未知及任务引用文件保留、书签/alias仍可用。
 
+### 4.1 阅读页改句与待重新合成（2026-12-28，现行）
+
+```mermaid
+flowchart TD
+  A["/reader 校验 revision、章、原句并保存正文"] --> B["保留完整未改句边界，同时计算目标分句"]
+  B --> C{"当前播放句有精确本地音频？"}
+  C -->|有| D["复核音色、原句和音频片段后播放"]
+  C -->|无| E["待补章跳过缺音句，继续下一句"]
+  B --> F["/manage#edits 按目标句核对本地缺口"]
+  F --> G{"用户选择章节和已登记的服务？"}
+  G -->|否| H["保留队列，不发送正文"]
+  G -->|是| I["按章分批合成，逐句下载并验证 WAV"]
+  I --> J{"所选章节全部就绪且版本未变？"}
+  J -->|否| K["保留原分句和已成功的下载，刷新后重试"]
+  K --> F
+  J -->|是| L["在阅读库同一事务中切换所选章的播放分句"]
+```
+
+| 判断 | 当前行为 |
+|---|---|
+| 保存改句或插句 | `reader_app/shelf.py:_canonical_edit` 先提交权威正文，书籍身份随正文更新。`reader_app/edit_audio.py:preserve/record` 从前后定位未改句，只切中间空隙。整章编辑按相同文本片段对齐。服务离线也登记，不在保存时发起推理。 |
+| 重新打开或继续修改 | `Shelf.edition` 和 `local_occurrence.chapter_geometry` 使用待补章的播放分句，下一次编辑也按该布局定位。旧索引只按原版本、同章、相同句文及实际清单校验，`edit-clip` 在 Range 请求时重新核验。缺音句由 `ds2V2.html:playIndexed` 跳过。原先就缺音频、原文件已损坏或多句编辑可能出现多个缺口。 |
+| 查看与提交 | `reader_app/routes.py` 的 `GET /api/library/edit-audio` 返回书名、章名、音色、语速、新句序号和缺失文本。展开书籍，勾选章节或全选，默认使用已登记的默认服务。缺少音色时可填缺省音色 ID。无缺口的待补章也可提交核验，无需发出合成请求。 |
+| 下载与切换 | POST 同路径提交计划 ID 和服务 ID。`edit_audio.run/download` 同时只允许一个批次，按章向 `/api/v1/tts/prefetch` 每窗最多发送 32 句、8192 字，等待完整窗口再下载。旧端点 404/405 兼容逐句合成。WAV 通过 `Narration.publish` 校验后写入单句缓存，按音色、语速和文本复用，不重写正式语料包。批次结束前重验所有目标句，过期或失败不切换。旧页面遇到句文错位会重新加载，请继续朗读。 |
+
+**存储与边界**　`reading.sqlite3.reader_edits` 以稳定书籍 ID 保存当前 revision、历史索引身份、各章待补计划与播放布局。标题编辑延续计划，同章重改替换旧计划。成功后仅保留该章音色、语速与完成状态。正文库和阅读库分步提交，跨库写入中断不保证原子恢复。工作台外部改稿导致 revision 不符时忽略旧计划。进程重启后可重新提交未完成章节，运行进度不跨进程。已有 reader_edits 来源记录的阅读页编辑也适用。没有来源记录的旧改稿不猜测索引归属。后续可补跨库中断恢复测试和大队列性能测量。
+
+**首轮隔离回归**　使用临时 `EBOOK_DATA_DIR` 和随机端口，在项目虚拟环境执行 `python -B -m unittest discover -s tests -t . -v -p 'test_reader*.py' -k ReaderShelfTests -k EditAudioTests -k ReaderLocalFirstTests`。10 项通过。新增 `tests/test_reader_edit_audio.py` 覆盖 Chromium 改后连播与管理页操作、插入无标点文本后再次编辑、Range 读取、模拟 HTTP 批量合成返回损坏 WAV 后只补缺失句、多章提交和旧计划拒绝。未连接真实 GPU 服务，未在生产书库执行编辑或同步。
+
+### 4.2 改句后的当前语料与 SQL 统计（2026-12-28，现行）
+
+```mermaid
+flowchart TD
+  A["本地索引与当前书的指纹不同"] --> B{"当前 revision 的编辑记录能证明原书、版本和目录？"}
+  B -->|否| C["保持原有历史版本隔离"]
+  B -->|是| D["核验索引、清单、共享池引用和包长度"]
+  D -->|核验失败| E["保留待核验，不推断完整覆盖"]
+  D -->|通过| F{"章节指纹相同？"}
+  F -->|是| G["复用原章已核实的句区间"]
+  F -->|否| H["在已编辑章内逐句核对文本与分片"]
+  H --> I{"补句批次已发布且本地音频仍有效？"}
+  I -->|否| J["只统计实际命中的原句"]
+  I -->|是| K["合并相同音色的补句覆盖"]
+  G --> L["返回当前章覆盖与 SQL 包统计"]
+  J --> L
+  K --> L
+```
+
+| 入口 | 规则及边界 |
+|---|---|
+| `reader_app/edit_audio.py:current_state/source_header` | 按稳定书号和 revision 读取 `reader_edits`，核对 work_id、来源 book_id、book_md5 及目录。`historical_audio._candidates` 排除该来源，历史清理也不能把它列为可删除旧版。其它无关历史版本仍独立。 |
+| `reader_app/local_occurrence.py:_playback_indexes` | 阅读器只将章指纹相同的旧块直接提供给当前版本。改动章逐句匹配，旧块原始位置不对外冒充新句序。补句从单句 WAV 接回原播放序列。 |
+| `reader_app/stats_cache.py:_compute_variant/inspect` | 旧策略只看整书 MD5 即排除全部旧块。现按已确认来源校验原索引，沿用共享池 owner、generation、position、asset 和 pack 校验。改动章由 `projected_intervals` 对照目标句序，缓存有效区间和缺口位置、音频键，不在统计库写入正文。初次升级后受影响的旧排除缓存会失效。 |
+| `edit_audio.include_downloads/run` | 批次提交后使相关书籍管理详情和章节矩阵失效，管理页刷新所选书。再次核验覆盖时检查单句缓存，缺失文件不计入。SQL 逻辑引用、去重包衡量现有池引用及实际编码包，独立 WAV 不增加 SQL 包大小。若存在无法核实的独立历史目录或损坏的共享引用，仍可显示待核验。 |
+
+**章节副本验证**　只读比对 309 个章节索引，只有序号 136 的章指纹变化。临时库复现该章 6 块、57 句和对应的 Opus 资产及引用，重绑临时清单路径，使用测试 WAV 替代 GPU 返回值。编辑前、改后、补齐的覆盖依次为 57/57、56/57、57/57，缺口仅第 23 句。逐句读取成功，6 个原块均能解码。样本章 SQL 逻辑引用为 1,330,819 字节，去重包为 1,319,860 字节，三阶段相同。未在真实书库发布音频，未验证真实 GPU 音质或全书逐句解码。
+
+**回归入口**　`tests/test_reader_edit_audio.py` 中 `test_edit_pool_statistics_and_chapter_coverage` 验证双音色、历史清理隔离、统计缓存和管理矩阵。`test_browser_manage_and_continuous_playback` 使用随机端口 HTTP 模拟服务，Chromium 记录连续三个 playing 事件，依次为原句、下载的 WAV、原句。后续可在大规模多章改动下测量统计首次核验耗时。
+
+**联合回归**　在上述临时环境使用 `python -B -m unittest discover -s tests -t . -v -p 'test_reader*.py' -k ReaderShelfTests -k EditAudioTests -k ReaderLocalFirstTests -k ReaderPersistentStatisticsTests`，20 项通过。扩大到 `test_*.py` 并追加 `-k HistoricalReadaloudTest -k HistoricalCleanupTests -k ManageAudioScopesTest` 时，发现过程也加载了合成模块和自定义测试集。80 项中 62 项通过，18 项报错，涉及 Python 3.11 不支持的 f-string 语法、找不到 novel_tts 和缺少 fastapi。上述阅读器、历史语料及管理范围用例无失败。
+
+### 4.3 遗弃语料与手动清理（2026-12-28，现行）
+
+```mermaid
+flowchart TD
+  A["保存改稿，保留原录音"] --> B{"同章播放布局或目标分句仍含原句？"}
+  B -->|是，含改回原文| C["继续复用，不列为准遗弃"]
+  B -->|否| D["按来源清单及旧句记录查找音频，按书汇总"]
+  D --> D1["展开一本书，逐句勾选或全选本书"]
+  D1 --> E{"同书选择有效，用户预览并确认？"}
+  E -->|否| F["保留所有数据"]
+  E -->|是| G{"版本、全库引用、文件和池引用复核通过？"}
+  G -->|否| F
+  G -->|是| H["按块合并裁剪，同步旧版录音、分句索引、WAV 和修复记录"]
+  H --> I{"提交成功？"}
+  I -->|否| J["回滚并恢复暂存文件，异常中断保留日志"]
+  I -->|是| K["回收独占资产和空包，失效旧版分句缓存，刷新统计"]
+```
+
+| 判断 | 行为与实现 |
+|---|---|
+| 准遗弃 | 本机 `/manage#retired` 列出书、章、原句序号、文本、索引版本数及单句缓存。仅展示候选，原位置仍在语料中。改回原句后刷新即移出，可直接复用。删除后再改回可能需要补合成。 |
+| 来源 | `reader_app/edit_audio.py:record` 在 `reading.sqlite3.reader_edits` 的 `retired` 中记录移出的原句及音色语速。`reader_app/retired_audio.py:_records/_items` 同时从登记的编辑前目录推导已有改稿的旧句，关联本书同章同文的旧索引、可证实归属的单句 WAV 和历次修复。无已登记来源且没有可验证记录的文件不自动推断。 |
+| 操作入口 | `reader_app/routes.py` 的 `GET /api/library/retired-audio` 查看，POST JSON 使用 action=preview / delete。仅允许本机同源，删除要求 confirm=true 和 5 分钟内的一次性预览令牌。刷新后应重新预览。无自动清理、定时回收或远端删除。 |
+| 保护 | `retired_audio.action/_plan` 遇到合成、下载、迁移或音频占用先停止。原文、简体、旧阅读库正文仍包含句文（包括子串）、跨书 WAV 引用、目录共用、路径或引用不明确、文件哈希变化均拒绝。其它书或同块保留部分仍引用的 SQL 资产、暂存及断点引用不回收。 |
+| 按书全选 | `reader_app/web/manage.html:retiredSelection` 仅切换所在书的复选框。全选后可取消部分句子，确认前显示章节、句子、音频块及缓存数量。POST 传 book 和 ids 数组，兼容单个 id。预览绑定所选集合，顺序可变。空选择、重复、混书、失效、任一句仍被引用或确认时改变范围都拒绝整批。 |
+| 分句缓存 | `retired_audio._media/_apply` 按书、音色目录、文件名及文件指纹核对 clip_files（旧根目录使用 legacy），级联移除对应 clips，裁剪后剩余句可重新建索引。清理匹配的池试听 WAV、转码 M4A 和本书独占的单句 WAV、修复引用。提交后 `edit_audio.invalidate_positions` 只淘汰受影响的清单，`local_occurrence.invalidate_old_editions` 只淘汰该书旧版本分句。保留现行正文、分句合同、待合成播放布局及其他书的缓存。已打开的浏览器和远端合成服务缓存不在清理范围内。 |
+| 同块多句 | 同一清单内的所选原句集中裁剪一次，共用的 WAV 和池引用合并核算。`_media/_trim/_cut_recipe` 核对采样边界与片段关系，保留原句序号，用 `retired_positions` 记录缺口。删除片段后前移剩余时间轴和采样偏移，重排本块 refs，不重新编码其它 SQL 片段。整块无剩余句时移除对应块及清单。多句 PCM WAV 仅在采样可精确对齐时裁剪，多句旧压缩实体或跨句不可拆分的资产拒绝整次操作。 |
+| 提交与异常 | `_commit/_apply` 在本地阅读库、正文库及可用的 SQL 语料池间使用 ATTACH 和写事务，逐项暂存核验过的文件，失败时回滚并恢复。提交后只清理本次暂存，更新相关书的管理统计。跨 WAL 库与文件操作不保证断电原子性，发现 `.retired-audio-*` 暂存目录后阻止下一次删除。保留现场按 journal.json 人工核验，未来可增加断电恢复演练。 |
+
+**实测**　沿用 4.2 的临时章副本。补齐第 23 句后手动清理原录音，释放 2 条旧位置引用，保留 1 个共享资产，回收 1 个独占包。样本章 SQL 逻辑引用为 1,322,860 字节，去重包为 1,315,441 字节。再次实际读取全部 57 句，6 个音频块均能解码。这是章节副本数据，不用于推断生产库可回收空间。
+
+**复查**　临时目录、随机高端口按 4.2 阅读器专项执行，首轮 23 项通过，含浏览器取消、确认、继续播放。补充后执行 `python -B -m unittest discover -s tests -t . -v -k retired -p 'test_reader_edit_audio.py'`，5 项通过，含改回自动移出、另一本书引用保护、旧版本和单句修复同步处理、下载 WAV 单独回收、共享块裁剪及注入写入错误后的回滚。未对真实书库运行删除。
+
+**按书删除复查**　在独立临时 EBOOK_DATA_DIR 和随机高端口运行 `python -B -m unittest discover -s tests -t . -v -p 'test_reader*.py' -k ReaderShelfTests -k EditAudioTests -k ReaderLocalFirstTests -k ReaderPersistentStatisticsTests`，28 项通过。Chromium 验证全选、部分取消、两章两句一次确认及保留句朗读。临时双书验证混选拒绝、另一本的候选及音频保留。三句共享块删除两句后剩余 2400 个采样点，注入写入错误可回滚。旧句 SQL 分句索引、内存位置表与转码缓存清除，未选块缓存保留。未测大型书库全选耗时。
+
 ## 5. 朗读决策及整窗预取
 
 | 条件 | 执行方法及失败保护 |

@@ -17,6 +17,13 @@ _GEOMETRY=OrderedDict()
 _INDEXES=OrderedDict()
 
 
+def invalidate_old_editions(shelf,key,revision):
+    with _LOCK:
+        for k in list(_GEOMETRY):
+            if k[:2]==(id(shelf),str(key)) and k[2]!=revision:
+                del _GEOMETRY[k]
+
+
 def remember_edition(shelf, key, edition):
     revision=edition.get("revision")
     if not revision:return
@@ -34,16 +41,24 @@ def remember_edition(shelf, key, edition):
         while len(_GEOMETRY)>2:_GEOMETRY.popitem(last=False)
 
 
-def chapter_geometry(shelf,book,revision,chapter):
+def chapter_geometry(shelf,book,revision,chapter,*,target=False):
     k=(id(shelf),str(book["id"]),revision)
     with _LOCK:rows=_GEOMETRY.get(k)
     if rows is None:
         edition=shelf.edition(book["id"])
         if edition.get("revision")!=revision:raise ApiError(409,"书籍已更新，请重新打开")
-        remember_edition(shelf,book["id"],edition)
         with _LOCK:rows=_GEOMETRY.get(k)
     row=(rows or {}).get(chapter)
     if row is None:raise ApiError(404,"该章不存在")
+    if target:return row
+    # The canonical cache always contains the target split. Read the
+    # published playback overlay separately, including after a batch commit.
+    from .edit_audio import load,flat
+    with shelf.connection() as db:
+        plan=load(db,book["id"],revision)["chapters"].get(str(chapter))
+    if plan and plan["pending"]:
+        sentences=flat(plan["lines"])
+        return bookid.chapter_md5(sentences),b"".join(bytes.fromhex(bookid.sentence_md5(s)) for s in sentences),tuple(sentences)
     return row
 
 
@@ -72,7 +87,7 @@ def _index(folder):
     return index,rows
 
 
-def _clip(folder,index,ch,ck,chapter,pos,expected_text_md5):
+def _clip(folder,index,ch,ck,chapter,pos,expected_text_md5,*,pool_check=None):
     filename,manifest=ck.get("file"),ck.get("manifest")
     if (not isinstance(filename,str) or not isinstance(manifest,str) or
         filename!=Path(filename).name or manifest!=Path(manifest).name or "\\" in filename or "\\" in manifest):return None
@@ -110,7 +125,10 @@ def _clip(folder,index,ch,ck,chapter,pos,expected_text_md5):
             recipe=m["pool"]
             if (m.get("pool_owner")!=_owner(mp) or recipe.get("sample_rate")!=rate or
                 abs(recipe.get("count",0)*1000/rate-total)>1):return None
-            pool,_,_=_pool_backend();_pool_refs(pool,[m])
+            if pool_check is not None:
+                pool_check(m)
+            else:
+                pool,_,_=_pool_backend();_pool_refs(pool,[m])
         elif not ap.is_file() or ap.stat().st_size<=0 or ap.stat().st_size!=ck.get("bytes") or ap.stat().st_size!=m.get("bytes"):
             return None
         return dict(start_ms=parts[0]["start_ms"],end_ms=end,file=filename,text=text,
@@ -133,10 +151,32 @@ def _current_indexes(shelf,book,header):
         yield corpus,folder,index,chapters
 
 
+def _playback_indexes(shelf,book,header):
+    """Expose unchanged chapters of a recorded source only to the reader.
+
+    The stored index remains bound to its old book. Changed chapters are
+    served by exact sentence lookup, never by their former chunk offsets.
+    """
+    from .edit_audio import current_state,source_header
+    seen=set()
+    for entry in _current_indexes(shelf,book,header):
+        seen.add(entry[0])
+        yield entry
+    state=current_state(shelf,book)
+    if not state:return
+    expected={ch["index"]:ch.get("md5") for ch in (book.get("content") or {}).get("chapters",[])}
+    for source in state["sources"]:
+        for corpus,folder,index,rows in _current_indexes(shelf,book,source):
+            if corpus in seen or not source_header(shelf,book,state,folder,index):continue
+            seen.add(corpus)
+            aligned={ci:ch for ci,ch in rows.items() if expected.get(ci) and expected[ci]==ch.get("md5")}
+            yield corpus,folder,index,aligned
+
+
 def current_voices(shelf,book,header,*,with_indexes=False):
     from .server import public_readaloud_manifest
     voices=[]
-    for corpus,folder,index,chapters in _current_indexes(shelf,book,header):
+    for corpus,folder,index,chapters in _playback_indexes(shelf,book,header):
         chunks=[ck for ch in chapters.values() for ck in ch.get("chunks") or []]
         meta=dict(key=corpus,voice_id=str(index["voice_id"]),voice_name=str(index.get("voice_name") or ""),
                   legacy=corpus=="legacy",relative_dir="" if corpus=="legacy" else corpus,
@@ -147,8 +187,13 @@ def current_voices(shelf,book,header,*,with_indexes=False):
             meta["index"]=dict(book_id=index["book_id"],book_md5=index["book_md5"],voice_id=meta["voice_id"],
                 voice_name=meta["voice_name"],voice_key=corpus,legacy=meta["legacy"],_source="index",
                 chapters=[dict(index=ci,md5=ch.get("md5"),title=ch.get("title",""),chunks=[
-                    {k:ck[k] for k in ("index","first","count","duration_ms","bytes","file","manifest","voice_id","voice_name","storage_kind","format") if k in ck}
+                    {k:ck[k] for k in ("index","first","count","duration_ms","bytes","file","manifest","voice_id","voice_name","storage_kind","format","retired_positions") if k in ck}
                     for ck in ch.get("chunks") or []]) for ci,ch in chapters.items()])
+        if index["book_md5"]!=header["book_md5"]:
+            meta["source"]="edited"
+            if with_indexes:
+                meta["index"].update(source_book_id=index["book_id"],source_book_md5=index["book_md5"],
+                                     book_id=header["book_id"],book_md5=header["book_md5"],_source="edited")
         voices.append(meta)
     if not voices and not with_indexes:raise ApiError(404,"没有当前分句的本地朗读语料")
     return dict(version=1,book_id=book["id"],name=book.get("name"),audio_dir=str(shelf.resolve_audio(book,canonical_header=header) or ""),
@@ -187,15 +232,18 @@ def lookup(shelf,narration,key,data):
         raise ApiError(409,"书籍已更新或尚未完成")
     chapter,pos=data.get("chapter"),data.get("position")
     if type(chapter) is not int or type(pos) is not int or chapter<0 or pos<0:raise ApiError(400,"无效句位置")
-    chapter_hash,text_hash=_geometry(shelf,book,revision,chapter,pos)
-    return lookup_prepared(shelf,narration,book,header,data,chapter_hash,text_hash)
+    chapter_hash,hashes,parts=chapter_geometry(shelf,book,revision,chapter)
+    if pos>=len(parts):raise ApiError(404,"该句不存在")
+    if "expected" in data and data["expected"]!=parts[pos]:
+        raise ApiError(409,"分句已更新，请重新打开本书")
+    return lookup_prepared(shelf,narration,book,header,data,chapter_hash,hashes[pos*16:pos*16+16].hex(),text=parts[pos])
 
 
-def lookup_prepared(shelf,narration,book,header,data,chapter_hash,text_hash,*,strict_voice=False):
+def lookup_prepared(shelf,narration,book,header,data,chapter_hash,text_hash,*,text,strict_voice=False):
     revision=header["revision"];chapter=data["chapter"];pos=data["position"]
     requested=str(data.get("voice") or "");requested_key=str(data.get("corpus") or "")
     candidates=[]
-    for corpus,folder,index,chapters in _current_indexes(shelf,book,header):
+    for corpus,folder,index,chapters in _playback_indexes(shelf,book,header):
         ch=chapters.get(chapter)
         if not ch or ch.get("md5")!=chapter_hash:continue
         voice=str(index["voice_id"])
@@ -222,7 +270,8 @@ def lookup_prepared(shelf,narration,book,header,data,chapter_hash,text_hash,*,st
                     start_ms=clip["start_ms"],end_ms=clip["end_ms"],
                     url="/api/library/books/{}/readaloud/{}?{}".format(quote(book["id"],safe=""),quote(clip["file"],safe=""),
                         urlencode({"voice":corpus,"local_revision":revision,"virtual":"1" if clip["virtual"] else "0"})))
-    return {"found":False}
+    from .edit_audio import lookup as edited_lookup
+    return edited_lookup(shelf,narration,book,header,data,text,strict_voice)
 
 
 def gap(shelf,narration,key,data):
@@ -230,6 +279,8 @@ def gap(shelf,narration,key,data):
     start,end=data.get("position"),data.get("until")
     if type(start) is not int or type(end) is not int or not 0<=start<end<=start+32:
         raise ApiError(400,"无效预取范围")
+    data = dict(data)
+    data.pop("expected",None)
     for position in range(start,end):
         if lookup(shelf,narration,key,dict(data,position=position)).get("found"):
             return {"first_local":position,"checked_until":position+1}
@@ -243,7 +294,7 @@ def resolve_current_file(shelf,book,header,filename,corpus):
     match=CHUNK_JSON_RE.fullmatch(Path(filename).with_suffix(".json").name)
     if not match:raise ApiError(404,"不是正式语料块")
     chapter=int(match.group(1));metadata=filename.endswith(".json")
-    for key,folder,index,rows in _current_indexes(shelf,book,header):
+    for key,folder,index,rows in _playback_indexes(shelf,book,header):
         if corpus and corpus not in (key,key.removeprefix("voices/")):continue
         ch=rows.get(chapter)
         if not ch:continue

@@ -117,7 +117,22 @@
   .stat .lab{ font-size:11px; color:var(--muted); }
 
   /* ---------- Tabs ---------- */
-  .tabs{ display:flex; align-items:center; gap:4px; border-bottom:1px solid var(--line); margin-bottom:18px; }
+  #retiredList details{border:1px solid var(--line);border-radius:12px;background:var(--card);padding:16px;margin:12px 0;}
+  #retiredList .toolbar{margin-top:14px;}
+  #retiredList label{display:flex;align-items:center;gap:8px;cursor:pointer;}
+  #retiredList input[type=checkbox]{width:17px;height:17px;margin:0;cursor:pointer;}
+  #retiredList summary{cursor:pointer;font-weight:600;}
+  #retiredList article{display:flex;align-items:center;gap:14px;justify-content:space-between;flex-wrap:wrap;border-top:1px solid var(--line);margin-top:14px;padding-top:14px;overflow-wrap:anywhere;}
+  #retiredList article>div{flex:1 1 270px;line-height:1.75;}
+  #retiredList small,#retiredStatus{color:var(--muted);}
+  #retiredStatus{line-height:1.7;}
+  #panel-edits details{border:1px solid var(--line);border-radius:12px;background:var(--card);margin:12px 0;padding:16px;}
+  #panel-edits summary{cursor:pointer;font-weight:600;}
+  #panel-edits article{border-top:1px solid var(--line);padding:14px 0 0;margin-top:14px;overflow-wrap:anywhere;}
+  #panel-edits p{color:var(--muted);line-height:1.6;}
+  #panel-edits ol{line-height:1.8;margin:6px 0;padding-left:3.5em;}
+  #panel-edits select,#editVoice{max-width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);}
+  .tabs{ flex-wrap:wrap; display:flex; align-items:center; gap:4px; border-bottom:1px solid var(--line); margin-bottom:18px; }
   .tab{
     position:relative; border:none; background:transparent; color:var(--muted);
     padding:9px 15px 11px; font-size:14px; border-radius:9px 9px 0 0;
@@ -774,8 +789,33 @@
   <nav class="tabs">
     <button class="tab active" data-tab="books">书架 <span class="count" id="tabBookCount">0</span></button>
     <button class="tab" data-tab="services">朗读服务 <span class="count" id="tabServiceCount">0</span></button>
+    <button class="tab" data-tab="edits">待重新合成</button>
+    <button class="tab" data-tab="retired">遗弃语料</button>
     <button class="tab" data-tab="reader">朗读停顿</button>
   </nav>
+
+  <section class="panel" id="panel-retired" hidden>
+    <div class="toolbar">
+      <strong>准遗弃列表</strong><span id="retiredCount"></span>
+      <button class="btn" id="retiredRefresh">刷新</button>
+    </div>
+    <p class="hint">改回原句即可复用。展开书籍可全选或逐句勾选。删除前会核对全库引用，确认后同步清理旧版录音和相关分句缓存。</p>
+    <div id="retiredStatus" role="status"></div>
+    <div id="retiredList"></div>
+  </section>
+
+  <section class="panel" id="panel-edits" hidden>
+    <div class="toolbar">
+      <label>合成服务 <select id="editService"></select></label>
+      <input id="editVoice" hidden placeholder="缺省音色 ID" aria-label="缺省音色 ID">
+      <button class="btn" id="editRefresh">刷新</button>
+      <button class="btn primary" id="editRun" disabled>批量合成并下载</button>
+    </div>
+    <p>勾选章节后，缺失的句子会发送到所选服务。全部下载成功后，所选章节一起切换到新分句。</p>
+    <div class="toolbar"><label><input id="editAll" type="checkbox"> 全选</label>
+      <span id="editCount"></span><span id="editStatus" role="status"></span></div>
+    <div id="editList"></div>
+  </section>
 
   <section class="panel" id="panel-books">
     <div class="toolbar">
@@ -6235,18 +6275,174 @@
   });
   $('#services').addEventListener('click', onServiceAction);
 
+  const retiredApi='/api/library/retired-audio';
+  let retiredBusy=false;
+  function retiredSelection(group){
+    const boxes=$$('[data-retired-item]',group), ids=boxes.filter(b=>b.checked).map(b=>b.value);
+    const all=group.querySelector('[data-retired-all]');
+    all.checked=ids.length===boxes.length;
+    all.indeterminate=ids.length>0&&!all.checked;
+    group.querySelector('[data-retired-count]').textContent='已选 '+ids.length+' / '+boxes.length+' 句';
+    group.querySelector('[data-retired-batch]').disabled=!ids.length;
+    return ids;
+  }
+  $('#retiredList').onchange=e=>{
+    const group=e.target.closest('details');
+    if(!group)return;
+    if(e.target.matches('[data-retired-all]')){
+      for(const box of $$('[data-retired-item]',group))box.checked=e.target.checked;
+    }
+    retiredSelection(group);
+  };
+  async function loadRetired(notice=''){
+    if(retiredBusy)return;
+    retiredBusy=true;
+    const list=$('#retiredList'), status=$('#retiredStatus');
+    status.textContent='正在核对已编辑章节…';
+    $('#retiredRefresh').disabled=true;
+    try{
+      const data=await api(retiredApi), groups=new Map();
+      const selected=new Set($$('#retiredList [data-retired-item]:checked').map(b=>b.value));
+      const opened=new Set($$('#retiredList details[open]').map(d=>d.dataset.book));
+      for(const row of data.items){
+        if(!groups.has(row.book))groups.set(row.book,[]);
+        groups.get(row.book).push(row);
+      }
+      $('#retiredCount').textContent=groups.size+' 本 · '+data.items.length+' 句';
+      list.innerHTML=Array.from(groups,([key,rows])=>
+        '<details data-book="'+esc(key)+'" '+(groups.size===1||opened.has(key)?'open':'')+'><summary>'+
+        esc(rows[0].name)+' · '+rows.length+' 句</summary>'+
+        '<div class="toolbar"><label><input type="checkbox" data-retired-all>全选本书</label>'+
+        '<small data-retired-count></small><button class="btn small danger" data-retired-batch disabled>批量删除</button></div>'+
+        rows.sort((a,b)=>a.chapter-b.chapter||a.positions[0]-b.positions[0]).map(r=>
+          '<article><input type="checkbox" data-retired-item value="'+esc(r.id)+'" aria-label="选择第 '+(r.chapter+1)+' 章原第 '+(r.positions[0]+1)+' 句"'+(selected.has(r.id)?' checked':'')+'><div><small>'+esc(r.title||('第 '+(r.chapter+1)+' 章'))+' · 原第 '+r.positions.map(p=>p+1).join('、')+' 句</small><br>'+
+          esc(r.text)+'<br><small>'+r.versions+' 个索引版本 · '+r.blocks+' 个音频块 · '+r.wavs+' 份单句缓存 '+esc(r.voices.join('、'))+'</small></div>'+
+          '<button class="btn small danger" data-retired="'+esc(r.id)+'">预览删除</button></article>'
+        ).join('')+'</details>').join('')||'<div class="empty">没有准遗弃语料</div>';
+      $$('details',list).forEach(retiredSelection);
+      status.textContent=notice;
+    }catch(e){status.textContent=e.message;}
+    finally{retiredBusy=false;$('#retiredRefresh').disabled=false;}
+  }
+  $('#retiredRefresh').onclick=()=>loadRetired();
+  $('#retiredList').onclick=async e=>{
+    const button=e.target.closest('[data-retired],[data-retired-batch]');
+    if(!button||retiredBusy)return;
+    const group=button.closest('details'),book=group.dataset.book,status=$('#retiredStatus');
+    const ids=button.dataset.retired?[button.dataset.retired]:retiredSelection(group);
+    if(!ids.length)return;
+    retiredBusy=true;
+    const controls=$$('button,input',group);
+    controls.forEach(el=>el.disabled=true);
+    $('#retiredRefresh').disabled=true;
+    status.textContent='正在复核全库引用与音频片段…';
+    let notice='';
+    try{
+      const p=await jsonApi(retiredApi,'POST',{action:'preview',book,ids});
+      const question=['《'+p.name+'》 '+p.chapters+' 章，共 '+p.count+' 句',
+        ...(p.count===1?[p.title,p.text]:[]),'',
+        '涉及 '+p.blocks+' 个音频块，删除 '+p.wavs+' 份单句缓存（含旧版修复）。',
+        '清理 '+p.clip_rows+' 条分句索引和 '+p.cache_files+' 个播放缓存文件，保留句的索引可重建。',
+        '释放 '+p.removed_refs+' 条池引用，保留 '+p.shared+' 个共享或仍被占用的资产。',
+        '可回收 SQL 编码包 '+p.packs+' 个，约 '+fmtBytes(p.pack_bytes)+'。','',
+        '删除后改回原句可能需要重新合成。确定删除？'].join('\n');
+      if(!confirm(question)){status.textContent='已取消，原语料仍保留。';return;}
+      const result=await jsonApi(retiredApi,'POST',{action:'delete',book,ids,token:p.token,confirm:true});
+      notice=result.warning||'已清理《'+p.name+'》的 '+p.count+' 句旧录音及相关缓存。';
+      void load(true,{directoryOnly:true,ids:[book]});
+    }catch(err){status.textContent=err.message;toast(err.message,true);}
+    finally{
+      retiredBusy=false;
+      controls.forEach(el=>el.disabled=false);
+      retiredSelection(group);
+      $('#retiredRefresh').disabled=false;
+    }
+    if(notice)await loadRetired(notice);
+  };
+
+  const editApi='/api/library/edit-audio';
+  let editTimer, editBusy=false, editSeq=0, lastEditBatch=null;
+  function editSelection(){
+    const boxes=$$('#editList input'), selected=boxes.filter(b=>b.checked);
+    $('#editAll').checked=!!boxes.length&&selected.length===boxes.length;
+    $('#editAll').indeterminate=selected.length>0&&selected.length<boxes.length;
+    $('#editRun').disabled=editBusy||!selected.length||!$('#editService').value;
+    $('#editRun').textContent='批量合成并下载'+(selected.length?'（'+selected.length+' 章）':'');
+    return selected.map(b=>b.value);
+  }
+  async function pollEditJob(){
+    try{
+      const {job}=await api(editApi+'?status=1');
+      if(job.status!=='running')return loadEdits();
+      $('#editStatus').textContent='合成中，已下载 '+job.downloaded+' 句';
+      editTimer=setTimeout(pollEditJob,2500);
+    }catch(e){$('#editStatus').textContent=e.message+'，可手动刷新。';}
+  }
+  async function loadEdits(){
+    const seq=++editSeq;
+    clearTimeout(editTimer);
+    try{
+      const data=await api(editApi);
+      if(seq!==editSeq)return;
+      const chosen=new Set(editSelection()), opened=new Set($$('#editList details[open]').map(d=>d.dataset.book));
+      const svc=$('#editService'), prev=svc.value;
+      svc.innerHTML=data.services.map(s=>'<option value="'+esc(s.id)+'">'+esc(s.name)+(s.is_default?'（默认）':'')+'</option>').join('');
+      if(data.services.some(s=>s.id===prev))svc.value=prev;
+      $('#editVoice').hidden=!data.items.some(i=>!i.voice);
+      const groups=new Map();
+      for(const row of data.items){
+        if(!groups.has(row.book))groups.set(row.book,[]);
+        groups.get(row.book).push(row);
+      }
+      $('#editCount').textContent=groups.size+' 本 · '+data.items.length+' 章 · 缺 '+data.items.reduce((n,r)=>n+r.sentences.length,0)+' 句';
+      $('#editList').innerHTML=Array.from(groups,([key,rows])=>
+        '<details data-book="'+esc(key)+'" '+(opened.has(key)?'open':'')+'><summary>'+esc(rows[0].name)+' · '+rows.length+' 章</summary>'+
+        rows.sort((a,b)=>a.chapter-b.chapter).map(r=>
+          '<article><label><input type="checkbox" value="'+esc(r.id)+'" '+(chosen.has(r.id)?'checked':'')+'> '+
+          esc(r.title||('第 '+(r.chapter+1)+' 章'))+'</label> · '+esc(r.voice||'使用缺省音色')+' · '+r.speed+'× · 新分句 '+r.total+' 句，缺 '+r.sentences.length+' 句'+
+          (r.sentences.length?'<ol>'+r.sentences.map(s=>'<li value="'+(s.position+1)+'">'+esc(s.text)+'</li>').join('')+'</ol>':'<p>本地音频已齐，提交后核验并切换。</p>')+'</article>'
+        ).join('')+'</details>').join('')||'<div class="empty">没有待重新合成的章节</div>';
+      const job=data.job;
+      editBusy=job.status==='running';
+      if(job.status==='completed' && job.id && job.id!==lastEditBatch){
+        lastEditBatch=job.id;
+        void load(true,{directoryOnly:true,ids:job.books});
+      }
+      $('#editStatus').textContent=editBusy?'合成中，已下载 '+job.downloaded+' 句':job.error?'批次中断，可重试。'+job.error:job.status==='completed'?'上次批次已完成，分句已更新。':'';
+      editSelection();
+      if(editBusy)editTimer=setTimeout(pollEditJob,2500);
+    }catch(e){$('#editStatus').textContent=e.message;}
+  }
+  $('#editList').onchange=editSelection;
+  $('#editRefresh').onclick=loadEdits;
+  $('#editAll').onchange=e=>{$$('#editList input').forEach(b=>b.checked=e.target.checked);editSelection();};
+  $('#editRun').onclick=async()=>{
+    const ids=editSelection();
+    editBusy=true;editSelection();
+    try{
+      await jsonApi(editApi,'POST',{ids,service:$('#editService').value,voice:$('#editVoice').value});
+      await loadEdits();
+    }catch(e){editBusy=false;editSelection();$('#editStatus').textContent=e.message;}
+  };
+
   $$('.tab').forEach(tab => {
     tab.addEventListener('click', () => {
       const name = tab.dataset.tab;
       S.tab = name;
       $$('.tab').forEach(t => t.classList.toggle('active', t === tab));
       $('#panel-books').hidden = name !== 'books';
+      $('#panel-edits').hidden = name !== 'edits';
+      $('#panel-retired').hidden = name !== 'retired';
+      if(name==='retired')loadRetired();
+      if(name==='edits')loadEdits();
       $('#panel-services').hidden = name !== 'services';
       const readerPanel = $('#panel-reader');
       if (readerPanel) readerPanel.hidden = name !== 'reader';
     });
   });
 
+  if (location.hash === '#retired') switchTab('retired');
+  if (location.hash === '#edits') switchTab('edits');
   if (location.hash === '#services') switchTab('services');
   if (location.hash === '#local-speech') $('#localControl').click();
 

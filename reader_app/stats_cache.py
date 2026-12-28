@@ -366,6 +366,10 @@ def _variant(shelf,book,content,audio,key,snapshot,*,cache_only=False,yield_chec
     identity=_hash([book.get("id"),book.get("revision"),content.get("book_md5"),
                     content.get("book_id_candidate"),content.get("splitter_signature"),
                     [[c.get("index"),c.get("md5"),c.get("sentences")] for c in content.get("chapters") or [] if isinstance(c,dict)]])
+    if book.get("_edits"):
+        profile=getattr(getattr(shelf,"narration",None),"profile","v1")
+        identity=_hash(["reader-edit-v2",identity,book["_edits"]["sources"],profile,
+                        {ci:p["speed"] for ci,p in book["_edits"]["chapters"].items()}])
     signature=_hash([snapshot["signature"],identity])
     cache_key=_hash([book.get("id"),str(folder.resolve()),key])
     hit=_cached(shelf,cache_key,signature,read_only=cache_only,payload_sizes=payload_sizes,snapshot=snapshot,yield_check=yield_check,need_records=need_records,allow_partial_sizes=allow_partial_sizes) if snapshot["safe"] else None
@@ -406,10 +410,15 @@ def _compute_variant(shelf,book,content,audio,key,snapshot,folder,signature,cach
             if snapshot["safe"]:_persist(shelf,cache_key,signature,base,None,[])
             return base
     if yield_check is not None:yield_check()
+    source=None
     if "index.json" in names and content.get("book_md5"):
         candidate=srv.read_json_file(folder/"index.json",None)
         digest=candidate.get("book_md5") if isinstance(candidate,dict) else None
-        if isinstance(digest,str) and srv.re.fullmatch(r"[0-9a-f]{32}",digest) and digest!=content["book_md5"]:
+        mismatch=isinstance(digest,str) and srv.re.fullmatch(r"[0-9a-f]{32}",digest) and digest!=content["book_md5"]
+        if mismatch:
+            from .edit_audio import source_header
+            source=source_header(shelf,book,book.get("_edits",{}),folder,candidate)
+        if mismatch and not source:
             # A different explicit geometry cannot contribute to current
             # coverage. Do not validate old BLOB refs just to exclude it.
             base.update(known=False,historical_scope=True,error="历史朗读索引属于不同分句版本")
@@ -419,7 +428,14 @@ def _compute_variant(shelf,book,content,audio,key,snapshot,folder,signature,cach
     valid,token,deps,verified,reason,raw_sizes=_virtual(folder,names,yield_check=yield_check,payload_sizes=payload_sizes)
     if yield_check is not None:yield_check()
     base["known"]=verified;base["error"]=reason
-    try:index=shelf._read_corpus_index(book,audio,key,verified_virtual_names=valid)
+    # Validate against the recorded source contract, without loosening the
+    # actual playback, synchronisation or deletion routes' identity checks.
+    original=book
+    if source:
+        original=dict(book,book_md5=source["book_md5"],book_id=source["book_id"],
+                      remote_split=source.get("remote_split"),content=dict(book_md5=source["book_md5"],
+                      book_id_candidate=source["book_id"]))
+    try:index=shelf._read_corpus_index(original,audio,key,verified_virtual_names=valid)
     except srv.ApiError as exc:
         # A physical old-version corpus exists, but cannot be counted towards
         # the current geometry. Failed/incompatible index is never cached.
@@ -443,19 +459,26 @@ def _compute_variant(shelf,book,content,audio,key,snapshot,folder,signature,cach
         # Old indexes without chapter identity may only count when the exact
         # whole-book identity is verified. Never assign a different chapter.
         aligned=bool(ix in expected and (stored and wanted and stored==wanted or not stored and same_book))
-        if chunks and not aligned:
-            base.update(known=False,error="本地朗读章节分句身份待核验")
-            continue
         available=[c for c in chunks if c.get("file") in valid and c.get("manifest") in valid]
+        projected=None
+        retired=chapter.get("retired_audio") and str(ix) in book.get("_edits",{}).get("chapters",{})
+        if chunks and not aligned or retired:
+            if (source or retired) and wanted and ix in expected:
+                from .edit_audio import projected_intervals
+                projected=projected_intervals(shelf,book,folder,index,chapter,available,wanted)
+            if projected is None:
+                base.update(known=False,error="本地朗读章节分句身份待核验")
+                continue
+            base.setdefault("edit_gaps",{})[str(ix)]=projected[1]
         if len(available)!=len(chunks):
             base.update(known=False,error="部分朗读索引引用文件/共享块未核实")
         if ix not in expected:continue
         counts[str(ix)]=len(available)
-        details[str(ix)]=dict(md5=chapter.get("md5"),chunks=len(available),
+        details[str(ix)]=dict(md5=wanted if projected else chapter.get("md5"),chunks=len(available),
                 bytes=sum(srv.as_int(c.get("bytes"),0) for c in available),
                 duration_ms=sum(srv.as_int(c.get("duration_ms"),0) for c in available),
                 title=str(chapter.get("title") or ""),sample=str(chapter.get("sample") or ""))
-        intervals[str(ix)]=shelf._chapter_covered_intervals(chapter,valid) if aligned else []
+        intervals[str(ix)]=projected[0] if projected else shelf._chapter_covered_intervals(chapter,valid) if aligned else []
     base["intervals"]=intervals
     base["local_map"]=dict(voice=base["voice"],chapters=counts,details=details)
     # Genuine partial generation is known if its published rows all validate.
@@ -495,6 +518,10 @@ def inspect(shelf,book,content,audio=None,*,cache_only=False,defer_writers=False
                 # coverage; byte/duration inventory can still be displayed.
                 content=dict(content,book_md5="",book_id_candidate="",chapters=[])
         except (OSError,TypeError,ValueError):pass
+    if book.get("canonical_ref"):
+        from .edit_audio import current_state
+        edits=current_state(shelf,book)
+        if edits:book=dict(book,_edits=edits)
     snapshots,exists=audio_snapshots(audio)
     expected=shelf._expected_chapter_sentences(content)
     union={ix:[] for ix in expected};voice_rows={};full_voice=None;maps={};verified_maps={};errors=[];current_errors=[];historical_keys=[];hits=misses=0
@@ -502,6 +529,9 @@ def inspect(shelf,book,content,audio=None,*,cache_only=False,defer_writers=False
     need_records=payload_sizes and sum(any(srv.CHUNK_JSON_RE.fullmatch(n) for n in snap["names"]) or "index.json" in snap["names"] for snap in snapshots.values())>1
     for key,snap in snapshots.items():
         v,hit=_variant(shelf,book,content,audio,key,snap,cache_only=cache_only,yield_check=yield_check,payload_sizes=payload_sizes,need_records=need_records,allow_partial_sizes=allow_partial_sizes)
+        if v.get("edit_gaps"):
+            from .edit_audio import include_downloads
+            v=include_downloads(shelf,book,v)
         hits+=int(hit);misses+=int(not hit)
         has_index|=bool(v.get("has_index"))
         if not v.get("has_data"):continue

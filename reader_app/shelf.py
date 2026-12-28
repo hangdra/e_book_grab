@@ -17,6 +17,9 @@ from .server import ApiError, Library, now_iso, read_json_file, write_json_file,
 CONTENT_CACHE_SOURCE_BYTES = 32 * 1024 * 1024
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS reader_edits(
+    book TEXT PRIMARY KEY, revision TEXT NOT NULL, payload TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS shelf_speech(
     book TEXT, asset TEXT, PRIMARY KEY(book, asset)
 );
@@ -924,6 +927,11 @@ class Shelf(Library):
             edition=dict(self._canonical_payload(snap),chapters=chapters,volumes=snap.get("volumes",[]),changes=changes)
             from .local_occurrence import remember_edition
             remember_edition(self,book["id"],edition)
+            from . import edit_audio
+            with self.connection() as db:
+                plans=edit_audio.load(db,book["id"],snap["revision"])["chapters"]
+            for ci,plan in plans.items():
+                edit_audio.apply_layout(chapters[int(ci)],plan)
             return edition
         with self.lock, self.connection() as db:
             row = self._index(db, self.get_book_raw(key))
@@ -942,7 +950,7 @@ class Shelf(Library):
         self._content_cache.pop(book["id"],None)
         self.clips.next_scan=0
         try:
-            self._save_book_fields(book["id"],content=self._snapshot_summary(result),
+            self._save_book_fields(book["id"],content=self._snapshot_summary(result),revision=result["revision"],
                 book_id=result["book_id"],tts_book_id=result["tts_book_id"],
                 book_md5=result["book_md5"],remote_split=bool(result.get("remote_split")),updated_at=result.get("updated_at") or now_iso())
         except OSError:
@@ -1021,16 +1029,28 @@ class Shelf(Library):
             target=rows[chapter]
             action=data.get("action","replace")
             if action=="chapter":pos=0
-            body=replace_sentence(target[4],pos,data.get("old"),data.get("text"),action,pinned=snap["registered_chapters"][chapter]["sentences"] if snap.get("remote_split") else None)
+            from . import edit_audio
+            with self.connection() as db:
+                state=edit_audio.load(db,book["id"],snap["revision"])
+            plan=state["chapters"].get(str(chapter))
+            old=snap["chapters"][chapter]
+            lines=(plan or {}).get("lines") or old.get("sentence_lines") or bookid.chapter_sentence_lines(old)
+            # Older API clients may address the authoritative split directly.
+            if plan and plan["pending"] and action!="chapter" and type(pos) is int and pos>=0:
+                shown=edit_audio.flat(lines)
+                if (pos>=len(shown) or shown[pos]!=data.get("old")) and "voice" not in data:
+                    lines=plan["target"]
+            body=replace_sentence(target[4],pos,data.get("old"),data.get("text"),action,pinned=edit_audio.flat(lines))
             if body==target[4]:
-                return dict(self._canonical_payload(snap),body=body,sentence_lines=snap["chapters"][chapter].get("sentence_lines") if snap.get("remote_split") else bookid.chapter_sentence_lines({"text":body}))
+                response=dict(self._canonical_payload(snap),body=body,sentence_lines=lines)
+                edit_audio.apply_layout(response,plan)
+                return response
             text="".join(prefix+(body if seq==chapter else old) for seq,_,_,prefix,old in rows)+tail
             result=self._commit_canonical(book,snap,text)
-            actual=result["chapters"][chapter]
             with self.connection() as db:
                 db.execute("INSERT OR IGNORE INTO edited_positions VALUES(?,?,?)",(book["id"],chapter,pos))
-            return dict(self._canonical_payload(result),body=actual["text"],
-                        sentence_lines=bookid.chapter_sentence_lines(actual))
+                updated=edit_audio.record(self,db,book,snap,result,state,lines,data)
+            return dict(self._canonical_payload(result),**updated)
 
     def _canonical_rename_heading(self,book,data):
         with self.lock:
@@ -1063,6 +1083,9 @@ class Shelf(Library):
             if bookid.parse_book(text)!=parsed:
                 raise ApiError(400,"新标题会改变卷章结构，请保留编号前缀")
             result=self._commit_canonical(book,snap,text)
+            with self.connection() as db:
+                db.execute("UPDATE reader_edits SET revision=? WHERE book=? AND revision=?",
+                           (result["revision"],book["id"],snap["revision"]))
             return dict(self._canonical_payload(result),title=result["chapters"][chapter]["title"],
                         volume=result["volumes"][vol]["title"] if vol>=0 else None)
 
@@ -1268,7 +1291,7 @@ def _sentence_audio(shelf, narration, key, data):
         if not header or not header.get("complete"):raise ApiError(409,"书籍章节未完成，不能合成")
         if header.get("revision")!=data.get("revision"):raise ApiError(409,"书籍已更新，请重新打开")
         row={"revision":header["revision"]}
-        prepared=chapter_geometry(shelf,book,row["revision"],chapter)
+        prepared=chapter_geometry(shelf,book,row["revision"],chapter,target=data.get("prefetch") is True)
         parts=prepared[2]
     else:
         with shelf.lock:
@@ -1335,7 +1358,7 @@ def _sentence_audio(shelf, narration, key, data):
             continue
         if prepared is not None:
             from .local_occurrence import lookup_prepared
-            hit=lookup_prepared(shelf,narration,book,header,dict(data,position=index),prepared[0],prepared[1][index*16:index*16+16].hex(),strict_voice=True)
+            hit=lookup_prepared(shelf,narration,book,header,dict(data,position=index),prepared[0],prepared[1][index*16:index*16+16].hex(),text=text,strict_voice=True)
             clip={k:v for k,v in hit.items() if k in ("url","key","start_ms","end_ms")} if hit.get("found") else None
             if clip:clip.setdefault("key",asset)
             else:
