@@ -93,16 +93,88 @@ class EditAudioTests(ApiTestBase):
         self.shelf.add_service(dict(name="临时合成",url=f"http://127.0.0.1:{server.server_port}",is_default=True))
         return calls
 
-    def batch(self):
+    def adopt(self,r,s,choice):
+        result=self.post(self.queue,dict(action="confirm",book=r["book"],revision=r["revision"],plan=r["id"],
+            chapter=r["chapter"],position=s["position"],choice=choice,old=s.get("old")))
+        self.assertTrue(result.ok,result.text)
+
+    def batch(self,*,repeat=False,approve=True):
         state=self.get(self.queue).json()
-        result=self.post(self.queue,dict(service=state["services"][0]["id"],ids=[i["id"] for i in state["items"]]))
+        result=self.post(self.queue,dict(service=state["services"][0]["id"],ids=[
+            i["id"]+":"+str(s["position"]) for i in state["items"] for s in i["sentences"]
+            if repeat or not s.get("versions")]))
         self.assertTrue(result.ok,result.text)
         for _ in range(120):
             state=self.get(self.queue).json()
             if state["job"]["status"]!="running":
+                if approve and state["job"]["status"]=="completed":
+                    for r in state["items"]:
+                        for s in r["sentences"]:
+                            self.adopt(r,s,s["versions"][-1])
+                    return self.get(self.queue).json()
                 return state
             time.sleep(.05)
         self.fail("batch did not finish")
+
+    def test_toggle_review_repeat_and_keep_old(self):
+        calls=self.start_tts()
+        def toggle():
+            return self.post(self.queue,dict(action="toggle",book=self.key,chapter=0,position=1,
+                revision=self.rev,expected="山间很安静。",voice="v",speed=1))
+        self.assertTrue(toggle().json()["added"])
+        self.assertFalse(toggle().json()["added"])
+        self.assertFalse(self.get(self.queue).json()["items"])
+        self.assertTrue(toggle().json()["added"])
+        old=self.local(1)
+        first=self.batch(approve=False)["items"][0]["sentences"][0]
+        self.assertEqual(first["old"],old)
+        self.assertEqual(self.local(1),old)
+        row=self.batch(repeat=True,approve=False)["items"][0]
+        sentence=row["sentences"][0]
+        self.assertEqual(len(sentence["versions"]),2)
+        for vid in sentence["versions"]:
+            self.assertEqual(self.get(self.queue+"/"+vid).content,sample())
+        self.adopt(row,sentence,first["versions"][0])
+        self.assertTrue(self.local(1)["replaced"])
+        self.assertFalse(self.get(self.queue).json()["items"])
+        for vid in sentence["versions"]:
+            self.assertEqual(self.get(self.queue+"/"+vid).status_code,404)
+        self.assertTrue(toggle().json()["added"])
+        row=self.batch(approve=False)["items"][0]
+        sentence=row["sentences"][0]
+        self.adopt(row,sentence,"old")
+        self.assertEqual(self.local(1),sentence["old"])
+        self.assertEqual(calls,[["山间很安静。"]]*3)
+
+    def test_confirm_ready_sentence_during_batch(self):
+        from unittest.mock import patch
+        self.start_tts()
+        for pos,text in enumerate(("春风吹来了。","山间很安静。")):
+            result=self.post(self.queue,dict(action="toggle",book=self.key,chapter=0,position=pos,
+                revision=self.rev,expected=text,voice="v"))
+            self.assertTrue(result.ok,result.text)
+        state=self.get(self.queue).json()
+        pause=threading.Event()
+        def download(speaker,items):
+            yield 0,sample()
+            pause.wait(5)
+            yield 1,sample()
+        with patch("reader_app.edit_audio.download",download):
+            self.post(self.queue,dict(service=state["services"][0]["id"],ids=[state["items"][0]["id"]]))
+            try:
+                self.wait_for(lambda:self.get(self.queue).json()["job"]["downloaded"]==1)
+                row=self.get(self.queue).json()["items"][0]
+                first,second=row["sentences"]
+                self.adopt(row,first,first["versions"][0])
+                self.assertEqual(self.get(self.queue).json()["items"][0]["sentences"],[second])
+                self.assertTrue(self.local(0)["replaced"])
+                self.assertNotIn("replaced",self.local(1))
+            finally:
+                pause.set()
+                self.wait_for(lambda:self.get(self.queue).json()["job"]["status"]!="running")
+        row=self.get(self.queue).json()["items"][0]
+        self.adopt(row,row["sentences"][0],"old")
+        self.assertFalse(self.get(self.queue).json()["items"])
 
     def test_insert_reedit_and_atomic_retry(self):
         self.assertTrue(self.local(2)["found"])
@@ -120,7 +192,7 @@ class EditAudioTests(ApiTestBase):
         calls=self.start_tts()
         failed=self.batch()
         self.assertEqual(failed["job"]["status"],"failed",failed)
-        self.assertEqual(len(failed["items"][0]["sentences"]),1)
+        self.assertEqual([len(s.get("versions",[])) for s in failed["items"][0]["sentences"]],[1,0])
         self.assertEqual(lines,self.get(self.path+"/edition").json()["chapters"][0]["sentence_lines"][0])
         done=self.batch()
         self.assertEqual(done["job"]["status"],"completed",done)
@@ -160,16 +232,27 @@ class EditAudioTests(ApiTestBase):
                 c.call("Page.enable")
                 c.call("Page.navigate",url=self.base_url+"/reader?book="+self.key)
                 c.until("document.querySelector('.sent[data-s=\"1\"]')?.textContent==='山间很幽静。'")
+                x,y=c.js("""(()=>{const r=document.querySelector('.sent[data-s="0"]').getBoundingClientRect();
+                    return [r.x+r.width/2,r.y+r.height/2]})()""")
+                c.call("Input.dispatchMouseEvent",type="mouseMoved",x=x,y=y)
+                for marked in ("true","false"):
+                    c.call("Input.dispatchKeyEvent",type="keyDown",key="Delete",code="Delete")
+                    c.call("Input.dispatchKeyEvent",type="keyUp",key="Delete",code="Delete")
+                    c.until("document.querySelector('.sent:hover')?.classList.contains('queued')==="+marked)
                 c.js("document.querySelector('.sent[data-s=\"0\"]').click()")
                 c.until("performance.getEntriesByType('resource').some(e=>e.name.includes('edit-clip?')&&e.name.includes('position=2'))")
                 self.assertFalse(calls)
                 c.call("Page.navigate",url=self.base_url+"/manage#edits")
                 c.until("document.querySelector('#editList summary')!==null")
                 c.js("document.querySelector('#editList summary').click()")
-                self.assertEqual(c.js("document.querySelector('#editList li').textContent"),"山间很幽静。")
+                self.assertEqual(c.js("document.querySelector('#editList li label').textContent.trim()"),"山间很幽静。")
                 c.js("document.querySelector('#editAll').click();document.querySelector('#editRun').click()")
                 c.until("document.querySelector('#editStatus').textContent.includes('已完成')")
                 self.assertEqual(calls,[["山间很幽静。"]])
+                c.js("document.querySelector('[data-play]').click()")
+                c.until("performance.getEntriesByType('resource').some(e=>e.name.includes('edit-audio/'))")
+                c.js("document.querySelector('[data-use]').click()")
+                c.until("!document.querySelector('#editList li')")
                 c.call("Page.addScriptToEvaluateOnNewDocument",source="""
                     window.played=[];
                     const play=HTMLMediaElement.prototype.play;
@@ -190,9 +273,13 @@ class EditAudioTests(ApiTestBase):
                 c.call("Page.navigate",url=self.base_url+"/manage#retired")
                 c.until("document.querySelector('[data-retired]')!==null")
                 self.assertIn("山间很安静。",c.js("document.querySelector('#retiredList').textContent"))
+                self.assertIn("1 条分句录音 · 1 个音频块",c.js("document.querySelector('#retiredList').textContent"))
                 c.js("window.confirm=q=>{window.preview=q;return false};document.querySelector('[data-retired]').click()")
                 c.until("document.querySelector('#retiredStatus').textContent.includes('已取消')")
                 self.assertIn("山间很安静。",c.js("window.preview"))
+                self.assertIn("从 1 个音频块中移除 1 条分句录音",c.js("window.preview"))
+                self.assertNotIn("0 条分句缓存",c.js("window.preview"))
+                self.assertNotIn("WAV",c.js("window.preview"))
                 self.assertTrue((self.folder/"c0000-001.wav").exists())
                 c.js("document.querySelector('[data-retired-all]').click();document.querySelector('[data-retired-item]').click()")
                 self.assertTrue(c.js("document.querySelector('[data-retired-all]').indeterminate"))
@@ -330,6 +417,27 @@ class EditAudioTests(ApiTestBase):
         self.assertEqual(self.post(self.retired,preview).status_code,409)
         self.assertTrue((self.folder/"c0000-001.wav").exists())
 
+    def test_retired_sentence_cache_counts_only_matching_span(self):
+        from reader_app.clips import stamp
+        self.edit("山间很安静。","山间很幽静。")
+        path=self.folder/"c0000-001.wav"
+        mp=path.with_suffix(".json")
+        manifest=json.loads(mp.read_text())
+        seg=manifest["segments"][0]
+        manifest["segments"]=[dict(seg,part_count=2,part_index=i,start_ms=i*50,duration_ms=50) for i in range(2)]
+        manifest["segment_count"]=2
+        mp.write_text(json.dumps(manifest))
+        with self.shelf.connection() as db:
+            fid=db.execute("INSERT INTO clip_files(book,corpus,filename,stamp) VALUES(?,?,?,?)",
+                           (self.key,"legacy",path.name,stamp(path))).lastrowid
+            db.executemany("INSERT INTO clips VALUES(?,?,?,?)",[(fid,"old",0,100),(fid,"other",100,200)])
+        row,=self.get(self.retired).json()["items"]
+        self.assertEqual((row["occurrences"],row["cached_clips"],row["wavs"]),(1,1,0))
+        with self.shelf.connection() as db:
+            db.execute("UPDATE clip_files SET stamp='obsolete' WHERE id=?",(fid,))
+        row,=self.get(self.retired).json()["items"]
+        self.assertEqual((row["occurrences"],row["cached_clips"]),(1,0))
+
     def test_retired_batch_cache_and_scope(self):
         from reader_app.clips import stamp
         from reader_app import local_occurrence, edit_audio
@@ -364,6 +472,7 @@ class EditAudioTests(ApiTestBase):
             mp=path.with_suffix(".json")
             self.assertTrue(edit_audio._positions(mp,edit_audio._file_stamp(mp)))
         plan=preview(ids).json()
+        self.assertEqual((plan["occurrences"],plan["cached_clips"],plan["wavs"]),(2,1,0))
         self.assertEqual((plan["clip_rows"],plan["cache_files"],plan["chapters"]),(1,1,2))
         result=self.post(self.retired,dict(plan,action="delete",confirm=True,ids=ids[::-1]))
         self.assertTrue(result.ok,result.text)
@@ -506,6 +615,7 @@ class EditAudioTests(ApiTestBase):
             edit_audio.save(db,self.key,self.rev,state)
         preview=self.orphan_preview()
         self.assertEqual(preview["versions"],2)
+        self.assertEqual(preview["occurrences"],2)
         result=self.post(self.retired,preview)
         self.assertTrue(result.ok,result.text)
         for folder in (prior,self.folder):

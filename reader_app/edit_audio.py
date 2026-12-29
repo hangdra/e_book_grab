@@ -9,7 +9,7 @@ import time
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
-from ebook_crawler.narration import MAX_BYTES
+from ebook_crawler.narration import check_wav, digest
 from synthesis.src.novel_tts.platform.net import direct_session
 
 from . import bookid
@@ -147,7 +147,8 @@ def include_downloads(shelf,book,variant):
         plan = book["_edits"]["chapters"][ci]
         if plan["pending"] or plan["voice"]!=variant["voice"]["voice_id"]:
             continue
-        extra = [(p,p+1) for p,asset in gaps if cached_asset(shelf.narration,asset) or
+        extra = [(p,p+1) for p,asset in gaps if shelf.replacement(shelf.narration,book["id"],book["revision"],int(ci),p,asset) or
+                 cached_asset(shelf.narration,asset) or
                  shelf.clips.find_compatible(asset,book["id"])]
         spans[ci] = shelf._merge_intervals([tuple(pair) for pair in spans[ci]]+extra)
     return dict(variant,intervals=spans)
@@ -156,6 +157,7 @@ def include_downloads(shelf,book,variant):
 def apply_layout(chapter, plan):
     if plan:
         chapter.update(edit_voice=plan["voice"], edit_speed=plan["speed"], edit_pending=plan["pending"])
+        chapter["edit_marked"] = plan.get("marked",[])
         if plan["pending"]:
             chapter["sentence_lines"] = plan["lines"]
 
@@ -182,6 +184,22 @@ def record(shelf, db, book, snap, result, state, old_lines, data):
     plan = dict(id=uuid4().hex, title=chapter.get("title",""), voice=voice, speed=speed, pending=True,
                 lines=preserve(old_lines,chapter["text"],data),
                 target=bookid.chapter_sentence_lines(chapter))
+    before = flat(previous.get("target",old_lines))
+    after = flat(plan["target"])
+    unchanged = {i for i,(a,b) in enumerate(zip(before,after)) if a==b}
+    if previous.get("id"):
+        if (previous["voice"],previous["speed"])==(voice,speed):
+            plan["marked"] = [i for i in previous.get("marked",[]) if i in unchanged]
+            for pos, in db.execute("SELECT DISTINCT position FROM edit_candidates WHERE plan=?",(previous["id"],)).fetchall():
+                if pos in unchanged:
+                    db.execute("UPDATE edit_candidates SET plan=? WHERE plan=? AND position=?",
+                               (plan["id"],previous["id"],pos))
+        db.execute("DELETE FROM edit_candidates WHERE plan=?",(previous["id"],))
+    for row in db.execute("""SELECT position,original_asset,replacement FROM shelf_sentence_audio
+            WHERE book=? AND revision=? AND chapter=?""",(book["id"],snap["revision"],ci)).fetchall():
+        if row[0] in unchanged:
+            db.execute("INSERT OR REPLACE INTO shelf_sentence_audio VALUES(?,?,?,?,?,?)",
+                       (book["id"],result["revision"],ci,*row))
     # Keep provenance for downloaded single WAVs even after another edit
     # replaces the pending layout. Old indexed clips are also discoverable
     # from their manifests, including edits made before this ledger existed.
@@ -290,12 +308,9 @@ def lookup(shelf,narration,book,header,data,text,strict=False,file=False):
     if type(speaker.speed) not in (int,float) or not .25<=speaker.speed<=4:
         raise ApiError(400,"无效语速")
     if not file and voice:
-        with shelf.connection() as db:
-            override = db.execute("""SELECT replacement FROM shelf_sentence_audio
-                WHERE book=? AND revision=? AND chapter=? AND position=? AND original_asset=?""",
-                (key,rev,ci,data["position"],speaker.key(text))).fetchone()
-        if override and speaker.path(override[0]).is_file():
-            return dict(found=True,key=override[0],voice_id=voice,replaced=True)
+        override = shelf.replacement(speaker,key,rev,ci,data["position"],speaker.key(text))
+        if override:
+            return dict(found=True,key=override,voice_id=voice,replaced=True)
     hit = match(candidates(inputs),ci,text)
     if hit:
         folder,index,clip = hit
@@ -339,8 +354,17 @@ def resolve(shelf,narration,key,query):
 
 
 def missing(shelf,book,header,ci,state,plan,speaker):
+    texts = flat(plan["target"]) if plan["pending"] else chapter_texts(shelf,book,ci)
+    if not plan["pending"]:
+        for pos in plan.get("marked",[]):
+            yield dict(position=pos,text=texts[pos])
+        return
     inputs = candidates(sources(shelf,book,dict(sources=[header]+state["sources"]),ci,speaker.voice,True))
-    texts = flat(plan["target"])
+    with shelf.connection() as db:
+        queued = {r[0] for r in db.execute("SELECT DISTINCT position FROM edit_candidates WHERE plan=?",(plan["id"],))}
+        approved = {(p,k):v for p,k,v in db.execute("""SELECT position,original_asset,replacement
+            FROM shelf_sentence_audio WHERE book=? AND revision=? AND chapter=?""",
+            (book["id"],header["revision"],ci))}
     keys = [speaker.key(t) for t in texts]
     sizes = {}
     with speaker.db._connection() as db:
@@ -349,7 +373,12 @@ def missing(shelf,book,header,ci,state,plan,speaker):
             marks = ",".join("?" for _ in group)
             sizes.update(db.execute(f"SELECT asset,byte_count FROM speech_assets WHERE asset IN ({marks})",group))
     for pos,text in enumerate(texts):
-        if not speaker.voice or not (speaker.ready(keys[pos],sizes.get(keys[pos])) or match(inputs,ci,text)
+        replacement = approved.get((pos,keys[pos]))
+        if pos in queued or pos in plan.get("marked",[]):
+            yield dict(position=pos,text=text)
+        elif replacement and cached_asset(speaker,replacement):
+            continue
+        elif not speaker.voice or not (speaker.ready(keys[pos],sizes.get(keys[pos])) or match(inputs,ci,text)
                                     or shelf.clips.find_compatible(keys[pos],book["id"])):
             yield dict(position=pos,text=text)
 
@@ -366,7 +395,7 @@ def pending(shelf,narration):
             continue
         state = json.loads(payload)
         for chapter,plan in state["chapters"].items():
-            if not plan["pending"]:
+            if not plan["pending"] and not plan.get("marked"):
                 continue
             ci = int(chapter)
             speaker = copy(narration)
@@ -375,16 +404,120 @@ def pending(shelf,narration):
             yield book,header,ci,state,plan,speaker
 
 
+def previous_audio(shelf,speaker,book,header,ci,pos,text):
+    from .local_occurrence import chapter_geometry, lookup_prepared
+    chapter_hash,hashes,parts = chapter_geometry(shelf,book,header["revision"],ci,target=True)
+    if pos>=len(parts) or parts[pos]!=text:
+        raise ApiError(409,"目标分句已变化")
+    data = dict(chapter=ci,position=pos,voice=speaker.voice,speed=speaker.speed)
+    return lookup_prepared(shelf,speaker,book,header,data,chapter_hash,
+                           hashes[pos*16:pos*16+16].hex(),text=text,strict_voice=True)
+
+
 def listing(shelf,narration):
-    services = shelf.list_services()
     items = []
     for book,header,ci,state,plan,speaker in pending(shelf,narration):
         chapters = (book.get("content") or {}).get("chapters") or []
         title = chapters[ci].get("title") if ci<len(chapters) else ""
-        items.append(dict(id=plan["id"],book=book["id"],name=book["name"],chapter=ci,title=title or plan["title"],
-                          voice=speaker.voice,speed=speaker.speed,total=len(flat(plan["target"])),
-                          sentences=list(missing(shelf,book,header,ci,state,plan,speaker))))
-    return dict(items=items,services=services,job=getattr(shelf,"edit_job",{}))
+        sentences = list(missing(shelf,book,header,ci,state,plan,speaker))
+        with shelf.connection() as db:
+            versions = {}
+            for pos,vid in db.execute("SELECT position,id FROM edit_candidates WHERE plan=? ORDER BY rowid",(plan["id"],)):
+                versions.setdefault(pos,[]).append(vid)
+        for row in sentences:
+            pos = row["position"]
+            if pos in versions:
+                row["versions"] = versions[pos]
+            if pos in versions or pos in plan.get("marked",[]):
+                old = previous_audio(shelf,speaker,book,header,ci,pos,row["text"])
+                if old.get("found"):
+                    row["old"] = old
+        items.append(dict(id=plan["id"],book=book["id"],revision=header["revision"],name=book["name"],
+                          chapter=ci,title=title or plan["title"],voice=speaker.voice,speed=speaker.speed,
+                          sentences=sentences))
+    return dict(items=items,services=shelf.list_services(),job=getattr(shelf,"edit_job",{}))
+
+
+def toggle(shelf,narration,data):
+    from .local_occurrence import lookup as local_lookup
+    key,ci,pos = data.get("book"),data.get("chapter"),data.get("position")
+    speed = data.get("speed",1)
+    if (not isinstance(key,str) or not isinstance(data.get("expected"),str)
+            or not isinstance(data.get("voice",""),str) or type(speed) not in (int,float) or not .25<=speed<=4):
+        raise ApiError(400,"无效的分句或音色")
+    hit = local_lookup(shelf,narration,key,data)
+    book,header,_ = reader_row(shelf,key)
+    key,rev = book["id"],header["revision"]
+    with shelf.connection() as db:
+        state = load(db,key,rev)
+        plan = state["chapters"].setdefault(str(ci),dict(pending=False,manual=True))
+        if plan["pending"] and flat(plan["target"])[pos:pos+1]!=[data["expected"]]:
+            raise ApiError(409,"请先确认本章改稿，分句切换后再标记")
+        marked = plan.setdefault("marked",[])
+        if pos in marked:
+            marked.remove(pos)
+            db.execute("DELETE FROM edit_candidates WHERE plan=? AND position=?",(plan["id"],pos))
+            if not marked and plan.get("manual"):
+                del state["chapters"][str(ci)]
+            added = False
+        else:
+            voice = hit.get("voice_id") or data.get("voice") or plan.get("voice") or narration.voice
+            if marked or plan["pending"]:
+                if (voice and plan["voice"] and voice!=plan["voice"]) or speed!=plan["speed"]:
+                    raise ApiError(409,"请先完成本章其他音色或语速的待选句")
+            else:
+                chapters = (book.get("content") or {}).get("chapters") or []
+                plan.update(id=uuid4().hex,voice=voice,speed=speed,
+                            title=chapters[ci].get("title","") if ci<len(chapters) else "")
+            marked.append(pos)
+            added = True
+        save(db,key,rev,state)
+    return dict(added=added)
+
+
+def confirm(shelf,narration,data):
+    key,ci,pos,choice = (data.get(k) for k in ("book","chapter","position","choice"))
+    if not isinstance(key,str) or type(ci)!=int or type(pos)!=int or not isinstance(choice,str):
+        raise ApiError(400,"无效的确认请求")
+    book,header,_ = reader_row(shelf,key)
+    if not header or header["revision"]!=data.get("revision"):
+        raise ApiError(409,"正文已更新，请刷新")
+    rev = header["revision"]
+    with shelf.connection() as db:
+        state = load(db,key,rev)
+        plan = state["chapters"].get(str(ci),{})
+        if not plan.get("id") or plan["id"]!=data.get("plan"):
+            raise ApiError(409,"待选列表已变化")
+        speaker = copy(narration)
+        speaker.voice,speaker.speed = plan["voice"],plan["speed"]
+        remaining = list(missing(shelf,book,header,ci,state,plan,speaker))
+        row = next((r for r in remaining if r["position"]==pos),None)
+        if not row and not (pos==-1 and choice=="ready" and not remaining and plan["pending"]):
+            raise ApiError(409,"该句已变化，请刷新")
+        if choice=="old":
+            old = previous_audio(shelf,speaker,book,header,ci,pos,row["text"])
+            if not old.get("found") or old!=data.get("old"):
+                raise ApiError(409,"原音频已变化，请刷新后试听")
+        elif row:
+            audio = db.execute("SELECT audio FROM edit_candidates WHERE plan=? AND position=? AND id=?",
+                               (plan["id"],pos,choice)).fetchone()
+            if not audio:
+                raise ApiError(409,"候选已失效")
+            plan.pop("manual",None)
+            asset = digest("reader-review",choice)
+            speaker.publish(asset,audio[0])
+            db.execute("INSERT OR IGNORE INTO shelf_speech VALUES(?,?)",(key,asset))
+            db.execute("INSERT OR REPLACE INTO shelf_sentence_audio VALUES(?,?,?,?,?,?)",
+                       (key,rev,ci,pos,speaker.key(row["text"]),asset))
+        if pos in plan.get("marked",[]):
+            plan["marked"].remove(pos)
+        db.execute("DELETE FROM edit_candidates WHERE plan=? AND position=?",(plan["id"],pos))
+        if len(remaining)<=1:
+            plan["pending"] = False
+            for field in ("lines","target","id","marked","manual"):
+                plan.pop(field,None)
+        save(db,key,rev,state)
+    return dict(confirmed=True)
 
 
 def windows(sentences):
@@ -408,11 +541,11 @@ def download(speaker,items):
     options = dict(allow_redirects=False,timeout=(5,180))
     with direct_session() as client:
         with client.post(endpoint,json=dict(params,items=items,voice_id=speaker.voice,
-                         speed=speaker.speed,cache=True,auto_markup=True),**options) as response:
+                         speed=speaker.speed,cache=True,auto_markup=True,
+                         sampling_params=dict(seed=uuid4().int % (2**31))),**options) as response:
             if response.status_code in (404,405):
                 for item in items:
-                    speaker.render(speaker.key(item["text"]),item["text"])
-                    yield item["text"]
+                    yield int(item["id"]),speaker.fetch_audio(item["text"],force=True,seed=uuid4().int % (2**31))[0]
                 return
             if response.status_code!=200:
                 raise ApiError(502,f"批量合成返回 HTTP {response.status_code}")
@@ -422,7 +555,21 @@ def download(speaker,items):
             raise ApiError(502,"合成服务未返回有效批次")
         url = endpoint+"/"+wid
         deadline = time.monotonic()+600
-        while not result.get("complete"):
+        ready = set()
+        while True:
+            for item in result.get("items",[]):
+                if item.get("status")!="ready" or item["id"] in ready:
+                    continue
+                if not any(i["id"]==item["id"] for i in items):
+                    raise ApiError(502,"合成服务返回未知句号")
+                with client.get(url+"/audio",params=dict(params,item_id=item["id"]),stream=True,**options) as response:
+                    if response.status_code!=200:
+                        raise ApiError(502,f"下载音频返回 HTTP {response.status_code}")
+                    audio = speaker.read_audio(response)
+                ready.add(item["id"])
+                yield int(item["id"]),audio
+            if result.get("complete"):
+                break
             if result.get("status")=="cancelled" or time.monotonic()>deadline:
                 raise ApiError(502,"批次已取消或超时")
             time.sleep(1.2)
@@ -432,84 +579,90 @@ def download(speaker,items):
                 result = response.json()
                 if result.get("window_id")!=wid:
                     raise ApiError(502,"批次标识不一致")
-        ready = {i["id"] for i in result["items"] if i["status"]=="ready"}
-        for item in items:
-            if item["id"] not in ready:
-                continue
-            with client.get(url+"/audio",params=dict(params,item_id=item["id"]),stream=True,**options) as response:
-                if response.status_code!=200:
-                    raise ApiError(502,f"下载音频返回 HTTP {response.status_code}")
-                if response.headers.get("x-tts-engine")=="mock" and speaker.profile!="mock":
-                    raise ApiError(502,"合成服务返回占位音频")
-                audio = bytearray()
-                for part in response.iter_content(65536):
-                    audio.extend(part)
-                    if len(audio)>MAX_BYTES:
-                        raise ApiError(502,"单句音频过大")
-                speaker.publish(speaker.key(item["text"]),audio,response.headers.get("x-tts-cache-key"))
-            yield item["text"]
         if any(item["id"] not in ready for item in items):
             raise ApiError(502,"部分句子合成失败，已保留成功下载的音频")
+
+
+def invalidate_books(shelf,books):
+    manager = getattr(shelf,"_manage_detail_jobs",None)
+    if manager:
+        with manager.lock:
+            for key in books:
+                manager.jobs.pop(key,None)
+                manager.local_matrices.pop(key,None)
 
 
 def run(shelf,narration,ids,url,voice,job):
     from .book_deletion import audio_access
     try:
-        ready = []
-        selected = [entry for entry in pending(shelf,narration) if entry[4]["id"] in ids]
-        if len(selected)!=len(ids):
-            raise ApiError(409,"待合成列表已变化，请刷新")
-        for book,header,ci,state,plan,speaker in selected:
+        selected = []
+        unmatched = set(ids)
+        plans = {i.partition(":")[0] for i in ids}
+        for book,header,ci,state,plan,speaker in pending(shelf,narration):
+            pid = plan["id"]
+            if pid not in plans:
+                continue
             speaker.url = url
             speaker.voice = speaker.voice or voice
             if not speaker.voice:
                 raise ApiError(400,"请填写缺省音色 ID")
-            key = book["id"]
+            rows = []
+            for row in missing(shelf,book,header,ci,state,plan,speaker):
+                token = pid+":"+str(row["position"])
+                if token in ids or pid in ids:
+                    rows.append(row)
+                    unmatched.discard(token)
+                    unmatched.discard(pid)
+            if rows:
+                selected.append((book["id"],header["revision"],ci,pid,speaker,rows))
+        if unmatched:
+            raise ApiError(409,"待合成列表已变化，请刷新")
+        with shelf.lock:
+            shelf.edit_active = {(pid,r["position"]) for _,_,_,pid,_,rows in selected for r in rows}
+        for key,rev,ci,pid,speaker,rows in selected:
             with audio_access(shelf,key):
-                for items in windows(missing(shelf,book,header,ci,state,plan,speaker)):
-                    if reader_row(shelf,key)[1]["revision"] != header["revision"]:
+                for items in windows(rows):
+                    if reader_row(shelf,key)[1]["revision"]!=rev:
                         raise ApiError(409,"合成期间正文发生变化，请刷新队列")
-                    for text in download(speaker,items):
-                        asset = cached(speaker,text)
-                        if not asset:
-                            raise ApiError(502,"下载未完成")
-                        with shelf.connection() as db:
-                            db.execute("INSERT OR IGNORE INTO shelf_speech VALUES(?,?)",(key,asset))
-                        job["downloaded"] += 1
-            ready.append((book,header,ci,plan,speaker))
-        # A failed batch leaves every old layout active. Already verified
-        # WAVs remain reusable on retry, even after process restart.
-        with shelf.lock,shelf.connection() as db:
-            for book,header,ci,plan,speaker in ready:
-                key,rev = book["id"],header["revision"]
-                if reader_row(shelf,key)[1]["revision"] != rev:
-                    raise ApiError(409,"正文已变化，请刷新队列")
-                state = load(db,key,rev)
-                current = state["chapters"][str(ci)]
-                if current["id"] != plan["id"] or next(missing(shelf,book,header,ci,state,plan,speaker),None):
-                    raise ApiError(409,"分句或本地音频发生变化，请重试")
-                state["chapters"][str(ci)] = dict(pending=False,voice=speaker.voice,speed=speaker.speed)
-                save(db,key,rev,state)
-        books = sorted({row[0]["id"] for row in ready})
-        manager = getattr(shelf,"_manage_detail_jobs",None)
-        if manager:
-            with manager.lock:
-                for key in books:
-                    manager.jobs.pop(key,None)
-                    manager.local_matrices.pop(key,None)
-        job.update(books=books,status="completed")
+                    for pos,audio in download(speaker,items):
+                        check_wav(audio)
+                        with shelf.lock,shelf.connection() as db:
+                            state = load(db,key,rev)
+                            plan = state["chapters"].get(str(ci),{})
+                            if plan.get("id")!=pid or reader_row(shelf,key)[1]["revision"]!=rev:
+                                raise ApiError(409,"待合成列表已变化，请刷新")
+                            if not plan["voice"]:
+                                plan["voice"] = speaker.voice
+                                save(db,key,rev,state)
+                            db.execute("INSERT INTO edit_candidates VALUES(?,?,?,?,?)",(uuid4().hex,key,pid,pos,audio))
+                        with shelf.lock:
+                            shelf.edit_active.discard((pid,pos))
+                            job["downloaded"] += 1
+        job.update(status="completed")
     except Exception as exc:
         job.update(status="failed",error=str(exc) or "批次处理失败")
 
 
 def start(shelf,narration,data):
+    if not isinstance(data,dict):
+        raise ApiError(400,"无效的请求")
     with shelf.lock:
         if getattr(shelf,"edit_job",{}).get("status")=="running":
-            raise ApiError(409,"已有批次正在合成")
+            if data.get("action")!="confirm" or shelf.edit_active is None:
+                raise ApiError(409,"已有批次正在合成")
+            if type(data.get("position"))!=int or (str(data.get("plan")),data.get("position")) in shelf.edit_active:
+                raise ApiError(409,"该句正在合成，请稍后确认")
+        if data.get("action")=="toggle":
+            return toggle(shelf,narration,data)
+        if data.get("action")=="confirm":
+            result = confirm(shelf,narration,data)
+            invalidate_books(shelf,[data["book"]])
+            return result
         service = next((s for s in shelf.list_services() if s["id"]==data.get("service")),None)
         ids = data.get("ids")
         if not service or not isinstance(ids,list) or not ids or not all(isinstance(i,str) for i in ids):
             raise ApiError(400,"请选择已登记服务和待合成章节")
+        shelf.edit_active = None
         job = shelf.edit_job = dict(id=uuid4().hex,status="running",downloaded=0)
         threading.Thread(target=run,args=(shelf,narration,set(ids),service["url"].rstrip("/"),
                          str(data.get("voice") or "").strip(),job),daemon=True).start()

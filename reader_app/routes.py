@@ -27,6 +27,14 @@ class ReaderRequest(Handler):
             except (OSError,ValueError,TypeError,KeyError,sqlite3.Error,wave.Error,EOFError) as exc:
                 raise ApiError(409,"遗弃语料核验或清理失败："+str(exc)) from exc
             return self._send_json(result,cache="no-store")
+        candidate=re.fullmatch(r"/api/library/edit-audio/([a-f0-9]{32})",path)
+        if method=="GET" and candidate:
+            from .server import ApiError
+            with self.library.connection() as db:
+                row=db.execute("SELECT audio FROM edit_candidates WHERE id=?",(candidate[1],)).fetchone()
+            if not row:
+                raise ApiError(404,"候选录音已失效")
+            return self._send_bytes(row[0],"audio/wav")
         if path=="/api/library/edit-audio":
             from . import edit_audio
             if method=="GET":

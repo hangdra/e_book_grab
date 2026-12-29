@@ -261,11 +261,9 @@ def lookup_prepared(shelf,narration,book,header,data,chapter_hash,text_hash,*,te
         speaker=copy(narration);speaker.voice=str(index["voice_id"]);speaker.speed=data.get("speed",1.0)
         if type(speaker.speed) not in (float,int) or not .25<=speaker.speed<=4:raise ApiError(400,"无效语速")
         asset=speaker.key(clip.pop("text"))
-        with shelf.connection() as db:
-            override=db.execute("SELECT replacement FROM shelf_sentence_audio WHERE book=? AND revision=? AND chapter=? AND position=? AND original_asset=?",
-                (book["id"],revision,chapter,pos,asset)).fetchone()
-        if override and speaker.path(override[0]).is_file():
-            return dict(found=True,key=override[0],voice_id=index["voice_id"],voice_key=corpus,replaced=True)
+        override=shelf.replacement(speaker,book["id"],revision,chapter,pos,asset)
+        if override:
+            return dict(found=True,key=override,voice_id=index["voice_id"],voice_key=corpus,replaced=True)
         return dict(found=True,voice_id=index["voice_id"],voice_name=index.get("voice_name"),voice_key=corpus,
                     start_ms=clip["start_ms"],end_ms=clip["end_ms"],
                     url="/api/library/books/{}/readaloud/{}?{}".format(quote(book["id"],safe=""),quote(clip["file"],safe=""),

@@ -214,6 +214,7 @@
     border-radius:3px;
     cursor:pointer;
   }
+  .sent.queued{ text-decoration:underline dashed var(--accent) 2px; text-underline-offset:4px }
   .sent:hover:not(.hl){
     background: rgba(140,170,220,.20);
     box-shadow: 0 0 0 1px rgba(140,170,220,.10);
@@ -1887,6 +1888,7 @@
     html += pbuf.join('');
 
     content.innerHTML = html;
+    for(const pos of ch.edit_marked||[]) content.querySelector('.sent[data-s="'+pos+'"]')?.classList.add('queued');
     state.sentences = sentences;
     lastHl = null;
 
@@ -9800,6 +9802,23 @@
     startShortcutEdit(btn.dataset.action);
   });
 
+  let queueChange=Promise.resolve();
+  function toggleHovered(el){
+    const chapter=state.current, ch=state.chapters[chapter], position=Number(el.dataset.s);
+    const body={action:'toggle',book:state.libraryId,revision:state.revision,chapter,position,
+      expected:state.sentences[position].text,voice:shelfVoice()||'',speed:svc.speed,corpus:pre.local?.voiceKey||''};
+    queueChange=queueChange.then(async()=>{
+      const res=await fetch(libraryApi('/edit-audio'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      const result=await res.json();
+      if(!res.ok)throw new Error(result.error||'标记失败');
+      const marked=new Set(ch.edit_marked||[]);
+      if(result.added)marked.add(position);else marked.delete(position);
+      ch.edit_marked=Array.from(marked);
+      if(state.chapters[state.current]===ch)content.querySelector('.sent[data-s="'+position+'"]')?.classList.toggle('queued',result.added);
+      toast(result.added?'已加入待重新合成，再按删除键可取消':'已取消重新合成');
+    }).catch(err=>toast(err.message));
+  }
+
   document.addEventListener('keydown', e => {
     if (fixDialog.open) return;
     /* 正在录制新快捷键 */
@@ -9831,6 +9850,15 @@
     }
     if (isTypingTarget(e.target)) return;
     if (exportSel.open) return;
+    if (state.libraryId && !state.historical && !e.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey &&
+        (e.key==='Delete'||e.key==='Backspace')) {
+      const hovered=content.querySelector('.sent:hover');
+      if(hovered){
+        e.preventDefault();
+        if(!e.repeat)toggleHovered(hovered);
+        return;
+      }
+    }
 
     if (e.key === 'Escape') {
       if (bookmarkPanelOpen()) { closeBookmarkPanel(); return; }

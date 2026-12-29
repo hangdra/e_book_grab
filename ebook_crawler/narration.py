@@ -103,25 +103,31 @@ class Narration:
                 return False
             if not self.url or not self.voice:
                 raise ApiError("请在启动时配置 EBOOK_TTS_URL 和 EBOOK_TTS_VOICE。", 503)
-            try:
-                with direct_session() as client:
-                    with client.post(self.url + "/api/v1/tts", json={
-                        "voice_id": self.voice, "text": text, "format": "wav", "cache": not force, "speed": self.speed,
-                        **({"sampling_params": {"seed": seed}} if seed is not None else {}),
-                    }, timeout=(5, 180), allow_redirects=False, stream=True) as result:
-                        if result.status_code != 200:
-                            raise ApiError(f"合成服务返回 HTTP {result.status_code}，请检查音色与服务配置。", 502)
-                        if result.headers.get("x-tts-engine") == "mock" and self.profile != "mock":
-                            raise ApiError("合成服务返回了占位音频，请检查模型是否已加载。", 502)
-                        data = bytearray()
-                        for chunk in result.iter_content(65536):
-                            data.extend(chunk)
-                            if len(data) > MAX_BYTES:
-                                raise ApiError("单句音频过大。", 502)
-                        self.publish(key, data, result.headers.get("x-tts-cache-key"))
-                        return True
-            except requests.RequestException as exc:
-                raise ApiError("无法连接 Windows 合成服务，请检查网络后重试。", 502) from exc
+            self.publish(key, *self.fetch_audio(text, force=force, seed=seed))
+            return True
+
+    def fetch_audio(self, text, *, force=False, seed=None):
+        try:
+            with direct_session() as client:
+                with client.post(self.url + "/api/v1/tts", json={
+                    "voice_id": self.voice, "text": text, "format": "wav", "cache": not force, "speed": self.speed,
+                    **({"sampling_params": {"seed": seed}} if seed is not None else {}),
+                }, timeout=(5, 180), allow_redirects=False, stream=True) as result:
+                    if result.status_code != 200:
+                        raise ApiError(f"合成服务返回 HTTP {result.status_code}，请检查音色与服务配置。", 502)
+                    return self.read_audio(result), result.headers.get("x-tts-cache-key")
+        except requests.RequestException as exc:
+            raise ApiError("无法连接 Windows 合成服务，请检查网络后重试。", 502) from exc
+
+    def read_audio(self, result):
+        if result.headers.get("x-tts-engine") == "mock" and self.profile != "mock":
+            raise ApiError("合成服务返回了占位音频，请检查模型是否已加载。", 502)
+        data = bytearray()
+        for chunk in result.iter_content(65536):
+            data.extend(chunk)
+            if len(data) > MAX_BYTES:
+                raise ApiError("单句音频过大。", 502)
+        return data
 
     def snapshot(self, book, idx, edition):
         if edition not in ("original", "simplified"):

@@ -29,6 +29,16 @@ def _check(condition,message):
         raise ApiError(409,message)
 
 
+def _clip_file(db,key,folder,ap):
+    # ClipIndex calls the original root "legacy", even after an edit.
+    corpus = "voices/"+folder.name if folder.parent.name=="voices" else "legacy"
+    cached = db.execute("""SELECT id,stamp FROM clip_files
+                           WHERE book=? AND corpus=? AND filename=?""",
+                        (key,corpus,ap.name)).fetchone()
+    if cached and cached[1]==clip_stamp(ap):
+        return cached[0]
+
+
 def _records(shelf,book,state):
     """Derive old text from registered source chapters for pre-ledger edits."""
     records = {}
@@ -36,6 +46,7 @@ def _records(shelf,book,state):
     for source in state["sources"]:
         for _,folder,_,_ in edit_audio._current_indexes(shelf,book,source):
             folders.add(folder.resolve())
+    spans = defaultdict(set)
     for chapter,plan in state["chapters"].items():
         ci = int(chapter)
         live = set(edit_audio.flat(plan["lines"])+edit_audio.flat(plan["target"])) if plan["pending"] else set(
@@ -43,7 +54,7 @@ def _records(shelf,book,state):
         def add(text,pos,voice,speed):
             if not text or text in live:
                 return
-            record = records.setdefault((ci,text),dict(positions=set(),voices=set(),speeds={1},blocks=[],versions=set()))
+            record = records.setdefault((ci,text),dict(positions=set(),voices=set(),speeds={1},blocks=[],versions=set(),occurrences=set(),cached=set()))
             record["positions"].add(pos)
             if voice:
                 record["voices"].add(voice)
@@ -66,15 +77,45 @@ def _records(shelf,book,state):
                     continue
                 m = json.loads(path.read_bytes())
                 seen = set()
+                ranges = {}
                 for seg in m.get("segments",[]):
                     text = seg.get("sentence_text")
-                    if not text or text in seen or historical and (ci,text) not in records:
+                    if not text or historical and (ci,text) not in records:
                         continue
-                    seen.add(text)
                     item = add(text,seg["index"],index["voice_id"],m.get("speed",1))
-                    if item:
+                    if not item:
+                        continue
+                    item["occurrences"].add((path,seg["index"]))
+                    start,length = seg.get("start_ms"),seg.get("duration_ms")
+                    if type(start) is int and type(length) is int:
+                        bounds = ranges.setdefault((text,seg["index"]),[start,start+length])
+                        bounds[1] = start+length
+                    if text not in seen:
+                        seen.add(text)
                         item["blocks"].append((folder,index,ch,ck))
                         item["versions"].add(index.get("book_id"))
+                if ranges:
+                    spans[folder,ck["file"]].update((ci,text,a,b) for (text,_),(a,b) in ranges.items())
+    # Match the sentence's own time range, not every clip in its audio block.
+    lookup = {}
+    with shelf.connection() as db:
+        for (folder,name),entries in spans.items():
+            try:
+                ap = _safe_file(folder,name,required=False)
+                fid = _clip_file(db,book["id"],folder,ap)
+            except (OSError,ValueError):
+                continue
+            if fid is not None:
+                for ci,text,a,b in entries:
+                    lookup[fid,a,b] = records[ci,text]
+        ids = sorted({k[0] for k in lookup})
+        for i in range(0,len(ids),900):
+            batch = ids[i:i+900]
+            marks = ",".join("?" for _ in batch)
+            for row in db.execute(f"SELECT file_id,start_ms,end_ms FROM clips WHERE file_id IN ({marks})",batch):
+                item = lookup.get(tuple(row))
+                if item:
+                    item["cached"].add(tuple(row))
     return records
 
 
@@ -118,6 +159,7 @@ def _items(shelf,key=None):
             title = chapters[ci]["title"] if ci<len(chapters) else state["chapters"][str(ci)].get("title","")
             row = dict(id=cleanup._digest([work,rev,ci,text]),book=work,name=book["name"],chapter=ci,
                        title=title,text=text,positions=sorted(record["positions"]),voices=sorted(record["voices"]),
+                       occurrences=len(record["occurrences"]),cached_clips=len(record["cached"]),
                        versions=len(record["versions"]),blocks=len(record["blocks"]),wavs=len(wavs))
             yield row,book,state,record["blocks"],wavs
 
@@ -282,14 +324,9 @@ def _media(shelf,book,items,db):
             chapter["chunks"].remove(ck)
         chapter.pop("sample",None)
         chapter["retired_audio"]=True
-        # ClipIndex registers the root as "legacy" even after the book moves
-        # on to a different revision. Never match a newer file by name alone.
-        corpus = "voices/"+folder.name if folder.parent.name=="voices" else "legacy"
-        cached = db.execute("""SELECT id,stamp FROM clip_files
-                               WHERE book=? AND corpus=? AND filename=?""",
-                            (book["id"],corpus,ap.name)).fetchone()
-        if cached and cached[1]==clip_stamp(ap):
-            clips.add(cached[0])
+        fid = _clip_file(db,book["id"],folder,ap)
+        if fid is not None:
+            clips.add(fid)
     for path in caches:
         _check(is_within(path,shelf.dir/".cache") and is_within(path,shelf.dir),"缓存路径异常")
         if path.exists():
@@ -337,6 +374,8 @@ def _plan(shelf,db,items):
             size+=db.execute("SELECT bytes FROM pool.packs WHERE id=?",(pack,)).fetchone()[0]
     stamps = [cleanup._file(path,"source") for path in sorted(files)]
     selection = row if len(items)==1 else dict(book=key,name=row["name"],ids=[item[0]["id"] for item in items],
+                                               occurrences=sum(x[0]["occurrences"] for x in items),
+                                               cached_clips=sum(x[0]["cached_clips"] for x in items),
                                                blocks=blocks,wavs=len(wavs))
     summary = dict(selection,count=len(items),chapters=len({ci for ci,_ in targets}),
                    clip_rows=clip_rows,cache_files=cache_files,removed_refs=sum(released.values()),shared=len(released)-len(exclusive),

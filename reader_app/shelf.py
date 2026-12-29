@@ -20,6 +20,11 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS reader_edits(
     book TEXT PRIMARY KEY, revision TEXT NOT NULL, payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS edit_candidates(
+    id TEXT PRIMARY KEY, book TEXT NOT NULL, plan TEXT NOT NULL, position INTEGER NOT NULL,
+    audio BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS edit_by_sentence ON edit_candidates(plan,position);
 CREATE TABLE IF NOT EXISTS shelf_speech(
     book TEXT, asset TEXT, PRIMARY KEY(book, asset)
 );
@@ -1017,6 +1022,19 @@ class Shelf(Library):
                 return self.readaloud_dir/(safe_filename(str(book["id"]))+"-"+current["book_id"]+".readaloud")
         return super().resolve_audio(book)
 
+    @staticmethod
+    def _carry_audio(db,key,old,new,changed=-1):
+        db.execute("""INSERT OR REPLACE INTO shelf_sentence_audio
+            SELECT book,?,chapter,position,original_asset,replacement FROM shelf_sentence_audio
+            WHERE book=? AND revision=? AND chapter<>?""",(new,key,old,changed))
+
+    def replacement(self,speaker,key,revision,chapter,position,asset):
+        with self.connection() as db:
+            row=db.execute("""SELECT replacement FROM shelf_sentence_audio
+                WHERE book=? AND revision=? AND chapter=? AND position=? AND original_asset=?""",
+                (key,revision,chapter,position,asset)).fetchone()
+        return row[0] if row and speaker.path(row[0]).is_file() else None
+
     def _canonical_edit(self,book,data):
         with self.lock:
             snap=self._snapshot_for(book)
@@ -1049,6 +1067,7 @@ class Shelf(Library):
             result=self._commit_canonical(book,snap,text)
             with self.connection() as db:
                 db.execute("INSERT OR IGNORE INTO edited_positions VALUES(?,?,?)",(book["id"],chapter,pos))
+                self._carry_audio(db,book["id"],snap["revision"],result["revision"],chapter)
                 updated=edit_audio.record(self,db,book,snap,result,state,lines,data)
             return dict(self._canonical_payload(result),**updated)
 
@@ -1084,6 +1103,7 @@ class Shelf(Library):
                 raise ApiError(400,"新标题会改变卷章结构，请保留编号前缀")
             result=self._commit_canonical(book,snap,text)
             with self.connection() as db:
+                self._carry_audio(db,book["id"],snap["revision"],result["revision"])
                 db.execute("UPDATE reader_edits SET revision=? WHERE book=? AND revision=?",
                            (result["revision"],book["id"],snap["revision"]))
             return dict(self._canonical_payload(result),title=result["chapters"][chapter]["title"],
@@ -1348,13 +1368,10 @@ def _sentence_audio(shelf, narration, key, data):
     for index in range(pos, min(len(parts), pos + 64)):
         text = parts[index]
         asset = speaker.key(text)
-        with shelf.connection() as db:
-            override = db.execute(
-                "SELECT replacement FROM shelf_sentence_audio WHERE book=? AND revision=? AND chapter=? AND position=? AND original_asset=?",
-                (key, row["revision"], chapter, index, asset)).fetchone()
-        if override and speaker.path(override[0]).is_file():
+        override = shelf.replacement(speaker,key,row["revision"],chapter,index,asset)
+        if override:
             if not batch:
-                return {"key": override[0]}
+                return {"key": override}
             continue
         if prepared is not None:
             from .local_occurrence import lookup_prepared
