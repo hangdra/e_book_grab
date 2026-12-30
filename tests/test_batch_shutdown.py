@@ -282,6 +282,22 @@ class ShutdownTests(unittest.TestCase):
             self.assertIn("沐猴冠",segment["raw_text"])
             self.assertEqual(segment["n_text"],row["text"])
 
+    def test_pronunciation_asr_window(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from novel_tts.services import pronunciation as pron
+        with patch.object(pron.os,"cpu_count",return_value=20),patch.object(
+                self.synth.quality_pipeline,"_available_ram",side_effect=[None,4<<30,8<<30,16<<30]):
+            self.assertEqual([pron._recognition_workers() for _ in range(4)],[1,1,5,6])
+        clips=[(n,[0]*(n+1),24000) for n in range(32)]
+        def decode(local,clip):
+            i=clip[0]
+            return i,ValueError("retry") if i==7 else str(i)
+        with (ThreadPoolExecutor(4) as executor,patch.object(pron,"_decode_clip",side_effect=decode),
+              patch.object(pron.sc,"recognize_many",return_value={7:"7"}) as fallback):
+            results=pron._recognize_window(clips,4,executor,threading.local(),lambda:True)
+            self.assertEqual(results,{n:str(n) for n in range(32)})
+            fallback.assert_called_once_with([clips[7]])
+
     def test_retry_does_not_wait_for_unrelated_publication(self):
         from novel_tts.services import quality_regen as regen
         retry_started=threading.Event()

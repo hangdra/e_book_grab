@@ -50,12 +50,21 @@ class ManageCorpusLoadingTests(ApiTestBase):
         self.assertEqual(data["identity"]["book_md5"],old["book_md5"])
         self.assertEqual(len(data["chapters"]),100)
         self.assertFalse(data["remote"]["available"])
-        # Same work, actual new SQL revision: fallback exactly once and
-        # ensure a cached prior edition never leaks into the new directory.
+        # A compact SQL header now supplies the new directory without
+        # reparsing the entire book. Never accept the prior geometry.
         updated=self.service.canonical_commit(key,snap["revision"],snap["text"].replace("天气不错","天气阴沉",1))
         with patch.object(self.service,"canonical_snapshot",wraps=self.service.canonical_snapshot) as full:
             fresh=self._get(route+"directory")
-            self.assertGreaterEqual(full.call_count,1)
+            full.assert_not_called()
+        self.assertNotEqual(fresh["geometry_token"],directory["geometry_token"])
+        self.assertEqual(self.session.get(self.base_url+route+"local-matrix?geometry="+directory["geometry_token"],timeout=5).status_code,409)
+        if fresh["directory_pending"]:
+            self._get(route+"local-matrix?refresh=1")
+            deadline=time.monotonic()+8
+            while fresh["directory_pending"] and time.monotonic()<deadline:
+                time.sleep(.05)
+                fresh=self._get(route+"directory")
+            self.assertFalse(fresh["directory_pending"],fresh.get("error"))
         self.assertEqual(fresh["identity"]["book_md5"],updated["book_md5"])
         self.assertNotEqual(fresh["identity"]["book_md5"],old["book_md5"])
         with patch.object(self.service,"canonical_snapshot",side_effect=AssertionError("new cached revision reparsed")):
@@ -128,7 +137,8 @@ class ManageCorpusLoadingTests(ApiTestBase):
         active_gate=threading.Event();matrix_gate=threading.Event()
         active_entered=threading.Event();matrix_entered=threading.Event()
         arm=threading.Event()
-        original=lib.readaloud_corpora
+        from reader_app import voices_catalog
+        original=voices_catalog.local_matrix
         def active():
             if arm.is_set():
                 active_entered.set()
@@ -141,7 +151,7 @@ class ManageCorpusLoadingTests(ApiTestBase):
         profile=Path(self.tempdir.name)/"manage-chromium"
         op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with (patch.object(lib,"get_active_sync_job",side_effect=active),
-              patch.object(lib,"readaloud_corpora",side_effect=matrix),
+              patch.object(voices_catalog,"local_matrix",side_effect=matrix),
               patch.object(lib,"_service_raw",side_effect=ApiError(404,"isolated no remote")),
               patch.object(lib,"_tts_get_json",side_effect=ApiError(502,"isolated no upstream")),
               patch.object(lib,"_tts_post_json",side_effect=ApiError(502,"isolated no upstream"))):
@@ -165,7 +175,7 @@ class ManageCorpusLoadingTests(ApiTestBase):
                     c.until("document.querySelectorAll('#voicesChapterList [data-voices-chapter]').length===2")
                     self.assertTrue(active_entered.wait(2) and matrix_entered.wait(2))
                     self.assertTrue(c.js("document.querySelector('#btnVoicesStart').disabled && document.querySelector('#btnVoicesDelete').disabled"))
-                    self.assertIn("待核对",c.js("document.querySelector('#voicesChapterList').innerText"))
+                    self.assertIn("本地语料待核验",c.js("document.querySelector('#voicesChapterList').innerText"))
                     self.assertNotIn("暂无朗读数据",c.js("document.querySelector('#voicesChapterList').innerText"))
                     print("manage real Chromium click→directory before delayed active + matrix ms",round((time.perf_counter()-tick)*1000,2))
                     c.js("document.querySelector('#voicesChapterList [data-voices-chapter=\"1\"]').click()")

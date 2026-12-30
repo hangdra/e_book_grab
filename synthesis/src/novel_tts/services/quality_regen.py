@@ -328,14 +328,22 @@ def _check_window(clips,*,recognizer=None):
     return reports,heard,issues
 
 
-def _pipeline(windows,generate,postprocess,*,check=None,reservation=None,stop=lambda:False,next_round=None):
+def _pipeline(windows,generate,postprocess,*,check=None,reservation=None,stop=lambda:False,next_round=None,disk_room=None):
     """One GPU caller, independent prefetch/check lanes and an ordered writer."""
     from collections import deque
     pending=deque()
     retries=[]
     windows=iter(windows)
+    # Disk-backed windows may queue far ahead, but only two can be
+    # materialized between recognition and the ordered publisher.
+    slots=threading.Semaphore(2)
+    def review_packet(packet):
+        if disk_room:slots.acquire()
+        return check(*packet)
     def publish(future):
-        return postprocess(*future.result())
+        try:return postprocess(*future.result())
+        finally:
+            if disk_room:slots.release()
     # The writer drains first on exit, while the check lane is still alive.
     with (ThreadPoolExecutor(1,thread_name_prefix="regen-plan") as planner,
           ThreadPoolExecutor(1,thread_name_prefix="regen-check") as reviewer,
@@ -344,14 +352,17 @@ def _pipeline(windows,generate,postprocess,*,check=None,reservation=None,stop=la
         while window is not None and not stop():
             ahead=planner.submit(next,windows,None)
             size=reservation(window) if reservation else 0
-            while pending and (pending[0][0].done() or len(pending)>=(4 if reservation else 2) or
-                    (reservation and not synth.quality_pipeline.adaptive_tail_ram_ok(
-                        size+sum(n for _,n in pending)))):
+            def full():
+                if disk_room:return len(pending)>=128 or not disk_room(size)
+                return len(pending)>=(4 if reservation else 2) or (
+                    reservation and not synth.quality_pipeline.adaptive_tail_ram_ok(
+                        size+sum(n for _,n in pending)))
+            while pending and (pending[0][0].done() or full()):
                 retries.extend(pending.popleft()[0].result())
             if stop():break
             packet=generate(window)
             if check:
-                task=writer.submit(publish,reviewer.submit(check,*packet))
+                task=writer.submit(publish,reviewer.submit(review_packet,packet))
             else:
                 task=writer.submit(postprocess,*packet)
             pending.append((task,size))

@@ -195,6 +195,75 @@ class CorpusTransferTest(unittest.TestCase):
             self.assertEqual(self.dest.stats()["references"],8)
             self.assertIsNotNone(self.reader.virtual_chunk(other/"c0002-000.json"))
 
+    def test_update_old_service_and_oversize(self):
+        from reader_app import audio_updates as u
+        keys=[(1,2,i) for i in range(32)]
+        review=u.Review.__new__(u.Review)
+        for limit,reason in [(1,"分句请求范围错误"),(8,"分句下载批次过大")]:
+            def call(action,batch):
+                if len(batch)>limit:
+                    raise self.reader.ApiError(502,reason,{"remote_detail":reason})
+                return {"rows":[{"key":list(k)} for k in batch]}
+            review.call=call
+            self.assertEqual([tuple(r["key"]) for r in review.fetch_rows(keys)],keys)
+        review.call=lambda action,batch:{"rows":[{"key":list(k)} for k in reversed(batch)]}
+        with self.assertRaises(self.reader.ApiError):review.fetch_rows(keys)
+
+    def test_bulk_update_7335(self):
+        """Real manifests, SQLite refs and HTTP handlers, two repeated short Opus assets."""
+        import threading
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from novel_tts.api.reader import router
+        from reader_app import audio_updates as u
+        app=FastAPI();app.include_router(router)
+        client=self.enterContext(TestClient(app))
+        chunks=self.receive(self.package())
+        md5=self.lib._read_book(self.book)["md5"]
+        template=json.loads((self.folder/"c0002-000.json").read_bytes())
+        source=self.corpus.get_pool()
+        calls=[];entries=[];items=[]
+        with closing(source._checkpoint_connection()) as db:
+            ids=[p["asset_id"] for p in template["pool"]["parts"]]
+            packs=[db.execute("SELECT pack FROM assets WHERE id=?",(a,)).fetchone()[0] for a in ids]
+        for start in range(0,7335,32):
+            k=start//32;n=min(32,7335-start)
+            entries.append(dict(chunks[0],index=k,first=start,count=n,manifest=f"c0002-{k:03d}.json"))
+            for remote in (True,False):
+                path=self.lib.chunk_manifest_path(self.book,self.variant,0,k) if remote else self.folder/entries[-1]["manifest"]
+                p=template["pool"]["parts"][int(remote)]
+                rec=dict(template["pool"],count=n*p["count"],parts=[dict(p,start=i*p["count"]) for i in range(n)])
+                m=dict(template,chapter=0 if remote else 2,chunk=k,first=start,count=n,pool=rec,
+                       pool_owner=self.transfer.owner_for(path),pool_generation="source" if remote else "local",
+                       segments=[dict(template["segments"][0],index=start+i) for i in range(n)])
+                (source if remote else self.dest).publish(m["pool_owner"],m["pool_generation"],rec)
+                path.write_bytes(self.transfer.dumps(m))
+            items.extend(dict(key=[0,k,i],old=ids[0],pack=packs[1],generation="source") for i in range(n))
+        index=dict(book_md5=md5,book_id=self.book,variant_id=self.variant,voice_id="test",
+                   chapters=[dict(index=2,remote_index=0,md5=self.md5,chunks=entries)])
+        (self.folder/"index.json").write_bytes(self.transfer.dumps(index))
+        def post(base,url,body):
+            calls.append(len(body["keys"]))
+            res=client.post(url,json=body)
+            self.assertEqual(res.status_code,200,res.text[:120])
+            return res.json()
+        shelf=SimpleNamespace(get_book_raw=lambda key:dict(id="local"),resolve_audio=lambda b:self.folder,
+            _service_raw=lambda key:dict(url="http://127.0.0.1:32101"),_tts_post_json=post,
+            _iter_voice_dirs=lambda root:[],lock=threading.RLock(),_check_pool_migration_idle=lambda:None,
+            _running_sync_jobs_locked=lambda:[],book_content_identity=lambda b:dict(book_md5=md5))
+        self.enterContext(patch.object(self.reader,"_pool_backend",return_value=(self.dest,None,None)))
+        args=dict(service_id="fixture",voice_key=self.transfer.owner_for(self.folder),action="apply")
+        args["scope"]=u.Review(shelf,"local",args).scope
+        started=time.monotonic()
+        for start in range(0,len(items),32):
+            batch=items[start:start+32]
+            self.assertEqual(u.handle(shelf,"local",dict(args,items=batch))["updated"],len(batch))
+        print("7335 positions",len(calls),"requests, elapsed",round(time.monotonic()-started,3))
+        self.assertEqual(calls,[32]*229+[7])
+        for entry in entries:
+            m=json.loads((self.folder/entry["manifest"]).read_bytes())
+            self.assertEqual([p["asset_id"] for p in m["pool"]["parts"]],[ids[1]]*entry["count"])
+
     def test_incremental_audio_updates(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
@@ -242,6 +311,18 @@ class CorpusTransferTest(unittest.TestCase):
         plan=request("check")
         self.assertEqual(len(plan["items"]),2)
         self.assertNotIn("fetch",calls)
+        review=updates.Review(shelf,"local",args)
+        keys=[tuple(item["key"]) for item in plan["items"]]
+        self.assertEqual([tuple(r["key"]) for r in review.fetch_rows(keys)],keys)
+        self.assertEqual(calls.count("fetch"),1)
+        write=self.reader.atomic_write_bytes
+        def fail_index(target,content):
+            if target.name=="index.json":raise OSError("injected index failure")
+            return write(target,content)
+        with patch.object(self.reader,"atomic_write_bytes",side_effect=fail_index):
+            with self.assertRaisesRegex(self.reader.ApiError,"injected index failure"):
+                request("apply",scope=plan["scope"],items=plan["items"])
+        self.assertEqual(local.read_bytes(),old)
         chosen=dict(scope=plan["scope"],items=plan["items"][:1])
         self.assertEqual(request("preview",**chosen)["format"],"opus")
         self.assertEqual(local.read_bytes(),old)

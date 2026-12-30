@@ -483,12 +483,13 @@ async function watchBatch(job,chosen=null){
   $('batchBar').max=d.total;$('batchBar').value=d.done;
   const seconds=n=>(n||0).toFixed(1)+' 秒';
   $('batchTimes').textContent='各阶段累计用时（可重叠）　合成 '+seconds(d.engine_seconds)+
-    (d.asr_workers?'　识别与质检（最多 '+d.asr_workers+' 路） '+seconds(d.check_seconds)+'　编码 '+seconds(d.encode_seconds):
+    (d.asr_workers?'　识别（最多 '+d.asr_workers+' 路） '+seconds(d.asr_seconds)+'　质检 '+seconds(Math.max(0,(d.check_seconds||0)-(d.asr_seconds||0)))+'　编码 '+seconds(d.encode_seconds):
     '　识别、质检与编码 '+seconds(d.check_seconds))+'　写入 '+seconds(d.publish_seconds);
   const phase=d.stopped?'已停止':d.stopping?'正在停止':d.error?'合成中断':!d.running?'合成完成':d.paused?'已暂停送入新批次':'合成中';
   $('batchText').textContent=phase+(d.running&&d.attempt?' · 当前批第 '+d.attempt+' 次':'')+
     ' · '+d.done+' / '+d.total+' 片 · 已替换 '+(d.replaced??d.passed)+' · 核验通过 '+d.passed+' · 待复核 '+d.failed+
     (d.generated?' · 已生成 '+d.generated+' 次 · 已检测 '+(d.checked||0)+' 次':'')+
+    (d.queued_clips?' · 临时队列 '+d.queued_clips+' 片（'+Math.ceil(d.queued_bytes/1048576)+' MiB）':'')+
     (d.window?' · 配置批大小 '+d.batch_size+' · 本次送入 '+d.window+' 片':'');
   if(!controlBusy){
    $('pauseBatch').textContent=d.paused?'继续':'暂停';

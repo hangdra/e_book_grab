@@ -2,6 +2,8 @@
 import base64
 import json
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from urllib.parse import quote
 
@@ -188,9 +190,25 @@ class Review:
                 srv.atomic_write_bytes(self.path,tr.dumps(self.index))
         return dict(items=items,checked=len(keys),full=full,scope=self.scope,skipped=skipped,edited=self.edited)
 
-    def fetch(self, choice, m):
+    def fetch_rows(self,keys):
+        try:
+            rows=self.call("fetch",keys)["rows"]
+        except srv.ApiError as exc:
+            detail=exc.extra.get("remote_detail","")
+            if len(keys)<2:raise
+            if detail=="分句下载批次过大":
+                mid=len(keys)//2
+                return self.fetch_rows(keys[:mid])+self.fetch_rows(keys[mid:])
+            if detail!="分句请求范围错误":raise
+            # Older producers only accept one position per request.
+            with ThreadPoolExecutor(4) as executor:
+                return [r for part in executor.map(lambda k:self.fetch_rows([k]),keys) for r in part]
+        _require([tuple(r["key"]) for r in rows]==keys,"下载位置不完整或顺序已变化")
+        return rows
+
+    def fetch(self, choice, m, row=None):
         key = tuple(choice["key"])
-        row, = self.call("fetch",[key])["rows"]
+        if row is None:row, = self.fetch_rows([key])
         _require(tuple(row["key"])==key and self.validate(m,row)==choice["old"]
                  and row["generation"]==choice["generation"] and row["pack"]==choice["pack"])
         _require(self.compatible(m,row),"本地该句已编辑，保留原音")
@@ -201,13 +219,13 @@ class Review:
         tr._check_full(a,p,a,m["pool"])
         return a,p,blob,row
 
-    def apply_chunk(self,key,selected):
+    def prepare_chunk(self,key,selected,downloaded):
         ch,k = key
         path,raw,m = self.local(key)
         chapter,chunk = self.chunks[key]
         assets,packs,blobs = {},{},{}
         for choice in selected:
-            a,p,blob,row = self.fetch(choice,m)
+            a,p,blob,row = self.fetch(choice,m,downloaded[tuple(choice["key"])])
             if row.get("corrected"):
                 idx=choice["key"][2]
                 m["segments"][idx].update(text=row["text"],n_text=row["text"],corrected=True)
@@ -226,23 +244,42 @@ class Review:
         m["chapter"]=ch
         m["remote_generation"]=selected[0]["generation"]
         tr._validate_chunks([m],assets,packs,ch,self.voice,{k:chunk})
-        def write(target,content):
-            _require(target==path and path.read_bytes()==raw)
-            chunk.update(duration_ms=m["duration_ms"],bytes=m["bytes"])
-            self.index["updated_at"]=srv.now_iso()
-            srv.atomic_write_bytes(path,content)
-            try:
-                self.original=tr.dumps(self.index)
-                srv.atomic_write_bytes(self.path,self.original)
-            except Exception:
-                srv.atomic_write_bytes(path,raw)
-                raise
         item=corpus_receive._prepared(self.remote,ch,chapter["md5"],self.voice,chapter["index"],
-                                      self.folder,write,[m],assets,packs,blobs)
+                                      self.folder,None,[m],assets,packs,blobs)
+        return item,path,raw,chunk
+
+    def publish(self,prepared):
+        # Pin the complete new recipes before touching any existing files.
+        # Keep old refs until every manifest and the one book index are durable.
         with self.lib.lock:
             self.guard()
-            _require(path.read_bytes()==raw)
-            corpus_receive.receive_prepared(self.pool,[item])
+            for _,path,raw,_ in prepared:
+                _require(path.read_bytes()==raw,"下载期间本地语料已改变，请重新检查")
+            results=corpus_receive._commit(self.pool,[p[0] for p in prepared],None,{})
+            saved=[];retire=[]
+            try:
+                for (_,path,raw,chunk),(_,manifests) in zip(prepared,results,strict=True):
+                    (target,m),=manifests
+                    _require(target==path and path.read_bytes()==raw)
+                    old=json.loads(raw)
+                    chunk.update(duration_ms=m["duration_ms"],bytes=m["bytes"])
+                    srv.atomic_write_bytes(path,tr.dumps(m)+b"\n")
+                    saved.append((path,raw))
+                    if old.get("pool_generation") and old["pool_generation"]!=m["pool_generation"]:
+                        retire.append((old["pool_owner"],old["pool_generation"]))
+                self.index["updated_at"]=srv.now_iso()
+                content=tr.dumps(self.index)
+                srv.atomic_write_bytes(self.path,content)
+                self.original=content
+            except Exception:
+                for path,raw in reversed(saved):srv.atomic_write_bytes(path,raw)
+                raise
+            if retire:
+                try:
+                    with self.pool._tx() as db:
+                        db.executemany("DELETE FROM refs WHERE owner=? AND generation=?",retire)
+                except (OSError,ValueError,sqlite3.Error):
+                    srv.LOG.warning("语料更新已提交，旧引用暂留",exc_info=True)
 
 
 def handle(lib,book_id,req):
@@ -266,8 +303,31 @@ def handle(lib,book_id,req):
         for choice in selected:
             key=tuple(choice["key"][:2])
             groups.setdefault(key,[]).append(choice)
-        for key,choices in groups.items():
-            review.apply_chunk(key,choices)
-        return dict(updated=len(selected))
+        keys=[tuple(c["key"]) for c in selected]
+        _require(len(set(keys))==len(keys),"重复的语料位置")
+        fetch_time=prepare_time=write_time=0.
+        for start in range(0,len(keys),32):
+            batch=keys[start:start+32]
+            tick=time.monotonic()
+            downloaded=dict(zip(batch,review.fetch_rows(batch),strict=True))
+            fetched=time.monotonic()
+            fetch_time+=fetched-tick
+            prepared=[]
+            def flush():
+                nonlocal write_time
+                if not prepared:return
+                tick=time.monotonic()
+                review.publish(prepared)
+                write_time+=time.monotonic()-tick
+                prepared.clear()
+            prior=write_time
+            for key in dict.fromkeys(k[:2] for k in batch):
+                choices=[c for c in groups[key] if tuple(c["key"]) in downloaded]
+                item=review.prepare_chunk(key,choices,downloaded)
+                if sum(p[0].size for p in prepared)+item[0].size>corpus_receive.GROUP_BYTES:flush()
+                prepared.append(item)
+            flush()
+            prepare_time+=time.monotonic()-fetched-(write_time-prior)
+        return dict(updated=len(selected),fetch_sec=fetch_time,prepare_sec=prepare_time,write_sec=write_time)
     except (OSError,ValueError,TypeError,KeyError,IndexError,sqlite3.Error) as exc:
         raise srv.ApiError(409,"更新中断，请重新检查。"+str(exc)[:180]) from exc

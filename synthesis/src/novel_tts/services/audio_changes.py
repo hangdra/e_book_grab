@@ -77,14 +77,17 @@ def request(lib, book, md5, voice, action, cursor, keys):
                 return dict(result,gap=True)
             result["cursor"]["seq"]=after
             return dict(result, changes=changes, more=after!=end)
-        if action not in ("describe","fetch") or len(keys)>64 or (action=="fetch" and len(keys)!=1):
+        if action not in ("describe","fetch") or len(keys)>64 or (action=="fetch" and not 1<=len(keys)<=32):
             raise ValueError("分句请求范围错误")
         rows=[]
+        manifests={}
+        total_bytes=0
         for ch,k,pos in keys:
             if min(ch,k)<0 or pos < -1 or (action=="fetch" and pos<0):
                 raise ValueError("句片位置错误")
             path=lib.chunk_manifest_path(book,voice,ch,k)
-            m=pool_corpus.read_manifest(path)
+            if path not in manifests:manifests[path]=pool_corpus.read_manifest(path)
+            m=manifests[path]
             cm=meta["chapters"].get(str(ch))
             if not cm or not pool_corpus.is_virtual(m) or m["pool_owner"]!=pool_corpus.owner(path):
                 raise ValueError("变更块无法核验，保留本地录音")
@@ -107,6 +110,9 @@ def request(lib, book, md5, voice, action, cursor, keys):
                          pack=a["pack"],asset=a["id"],generation=m["pool_generation"])
                 if action=="fetch":
                     p=db.execute("SELECT * FROM packs WHERE id=?", (a["pack"],)).fetchone()
+                    total_bytes+=len(p["blob"])
+                    if len(keys)>1 and total_bytes>16*1024**2:
+                        raise ValueError("分句下载批次过大")
                     tr._check_full(a,p,part,rec)
                     if tr.digest(p["blob"])!=p["id"]:
                         raise ValueError("源音频校验失败")

@@ -6619,9 +6619,12 @@
     const list=$('#bookUpdateList'),status=$('#bookUpdateStatus'),bar=$('#bookUpdateProgress');
     const all=$('#bookUpdateAll'),apply=$('#bookUpdateApply'),check=$('#bookUpdateCheck'),stop=$('#bookUpdateStop');
     const issues=$('#bookUpdateIssues'),plans=new Map();
+    const unavailable=new Set(),warnings=new Set();
     let busy=false,stopped=false,services=[],errors=0;
     const post=(book,action,params={})=>jsonApi('/api/library/books/'+encodeURIComponent(book.id)+'/readaloud/audio-changes','POST',{action,...params});
     function warn(message){
+      if(warnings.has(message))return;
+      warnings.add(message);
       const p=document.createElement('p');p.textContent=message;
       issues.lastElementChild.append(p);issues.hidden=false;
       issues.firstElementChild.textContent='待处理提示（'+(++errors)+'）';
@@ -6687,12 +6690,21 @@
           const sources=[];
           for(const service of services){
             if(stopped)return;
+            if(unavailable.has(service.id))continue;
             const params={service_id:service.id,voice_key:voice.key};
             try{
               const data=await post(book,'check',params);
               if(data.items.length)sources.push({params,data,name:service.name||service.url||service.id});
               if(data.skipped)warn(book.name+' · '+service.name+' · 本地正文有改动，跳过 '+data.skipped+' 片');
-            }catch(e){warn(book.name+' · '+voice.name+' · '+service.name+' · '+e.message)}
+            }catch(e){
+              if(e.message.includes('本机合成服务未启动')){
+                unavailable.add(service.id);
+                warn(service.name+' · 本机合成服务未启动，本轮跳过该服务。其他来源仍可更新，启动后可重新检查。');
+              }else if(e.message.includes('正文不同且缺少本书编辑来源证明')||e.message.includes('章节映射不唯一')){
+                warn(book.name+' · '+voice.name+' · '+e.message+'。请核对本地正文版本与下载来源。');
+                break;
+              }else warn(book.name+' · '+voice.name+' · '+service.name+' · '+e.message);
+            }
           }
           if(sources.length)groups.push({voice,sources});
         }
@@ -6706,6 +6718,7 @@
       finally{busy=false;list.inert=false;controls()}
     }
     function scan(){return run(async()=>{
+      unavailable.clear();warnings.clear();
       plans.clear();list.replaceChildren();controls();errors=0;issues.hidden=true;issues.lastElementChild.replaceChildren();
       status.textContent='正在读取书架和服务列表…';bar.hidden=true;
       const data=await api('/api/library/state?directory=1');
@@ -6732,7 +6745,8 @@
       const total=picked.reduce((n,p)=>n+p.count,0);
       if(!picked.length||!confirm('确认下载并覆盖 '+picked.length+' 本书的 '+total+' 个本地句片？已成功的更新会保留。'))return;
       run(async()=>{
-        let done=0,failed=0;
+        let done=0,failed=0,network=0,prepare=0,write=0;
+        const times=()=>network+prepare+write?' · 下载 '+network.toFixed(1)+' 秒 · 校验整理 '+prepare.toFixed(1)+' 秒 · 写入 '+write.toFixed(1)+' 秒':'';
         for(const p of picked){
           if(stopped)break;
           const jobs=new Map();
@@ -6744,11 +6758,13 @@
             if(stopped)break;
             try{
               for(let i=0;i<items.length&&!stopped;i+=32){
-                progress('正在更新《'+p.book.name+'》 · '+source.name,done,total);
+                progress('正在更新《'+p.book.name+'》 · '+source.name+times(),done,total);
                 const batch=items.slice(i,i+32).map(({key,old,generation,pack})=>({key,old,generation,pack}));
                 const r=await post(p.book,'apply',{...source.params,scope:source.data.scope,items:batch});
                 if(r.updated!==batch.length)throw Error('提交数量不符');
+                network+=r.fetch_sec||0;prepare+=r.prepare_sec||0;write+=r.write_sec||0;
                 done+=r.updated;
+                progress('已覆盖《'+p.book.name+'》'+times(),done,total);
               }
             }catch(e){failed++;warn(p.book.name+' · '+source.name+' · '+e.message)}
           }
@@ -6759,7 +6775,7 @@
           }else await inspect(p.book);
           controls();
         }
-        progress(stopped?'已停止，请重新检查剩余更新':'下载结束，失败 '+failed+' 组，已确认更新',done,total);
+        progress((stopped?'已停止，请重新检查剩余更新':'下载结束，失败 '+failed+' 组，已确认更新')+times(),done,total);
         if(done)void load(true,{ids:picked.map(p=>p.book.id),resumeWaiting:true});
       })
     };

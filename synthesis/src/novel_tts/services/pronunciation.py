@@ -6,7 +6,10 @@ import time
 import base64
 import threading
 import os
-from concurrent.futures import ThreadPoolExecutor
+import multiprocessing
+import shutil
+import tempfile
+from concurrent.futures import ThreadPoolExecutor,ProcessPoolExecutor
 from . import library
 from pathlib import Path
 from functools import lru_cache
@@ -497,6 +500,41 @@ def _decode_clip(local,clip):
         return i,exc
 
 
+def _recognize_window(clips,workers,decoders,local,proceed):
+    if workers==1 or len(clips)<8:
+        return sc.recognize_many(clips)
+    # Longest first. Keep each CPU worker fed until the bounded engine
+    # window ends, without padding shorter recordings or reordering IDs.
+    ordered=sorted(clips,key=lambda c:-len(c[1])/c[2])
+    def decode(clip):
+        if not proceed():return clip[0],None
+        return _decode_clip(local,clip)
+    results=dict(decoders.map(decode,ordered))
+    failed=[clip for clip in ordered if isinstance(results[clip[0]],Exception)]
+    if failed and proceed():
+        results.update(sc.recognize_many(failed))
+    return results
+
+
+def _init_recognizer(workers,folder):
+    global _decoder_threads,_decoder_local
+    os.environ["SENSEVOICE_MODEL_DIR"]=folder
+    _decoder_threads=ThreadPoolExecutor(workers,thread_name_prefix="sense-cpu")
+    _decoder_local=threading.local()
+
+
+def _read_clips(path,ids,rate):
+    import numpy as np
+    with open(path,"rb") as f:
+        return [(i,np.load(f,allow_pickle=False),rate) for i in ids]
+
+
+def _recognize_file(path,ids,rate,workers):
+    clips=_read_clips(path,ids,rate)
+    results=_recognize_window(clips,workers,_decoder_threads,_decoder_local,lambda:True)
+    return {i:RuntimeError(str(v)) if isinstance(v,Exception) else v for i,v in results.items()}
+
+
 def _run_batch(lib,pool,requests,state,limit):
     import numpy as np
     from itertools import islice
@@ -516,20 +554,10 @@ def _run_batch(lib,pool,requests,state,limit):
 
     unavailable=sc.unavailable()
     workers=_recognition_workers() if not unavailable and (sc.model_dir()/"model.int8.onnx").is_file() else 1
-    local=threading.local()
-    def recognize(clips):
-        if workers==1 or len(clips)<8:return sc.recognize_many(clips)
-        # Start longer clips first. Decode separately to avoid padding short
-        # utterances to the longest one and keep exact per-occurrence IDs.
-        ordered=sorted(clips,key=lambda c:-len(c[1])/c[2])
-        results={}
-        for start in range(0,len(ordered),workers*4):
-            if not proceed():break
-            group=ordered[start:start+workers*4]
-            results.update(decoders.map(lambda clip:_decode_clip(local,clip),group))
-            failed=[clip for clip in group if isinstance(results[clip[0]],Exception)]
-            if failed:results.update(sc.recognize_many(failed))
-        return results
+    separate=not unavailable and (sc.model_dir()/"model.int8.onnx").is_file()
+    def room(size):
+        return (state.get("queued_bytes",0)+size < 12*1024**3 and
+                shutil.disk_usage(tempfile.gettempdir()).free > size+3*1024**3)
     def entries():
         for offset,req in requests:
             pattern=compile_rules(req.rules,req.book)
@@ -603,16 +631,49 @@ def _run_batch(lib,pool,requests,state,limit):
         with _run_lock:
             state["generated"]=state.get("generated",0)+len(outputs)
             state["engine_seconds"]=state.get("engine_seconds",0)+time.monotonic()-started
-        return pending,outputs,rate,seed,attempt,False
+        ids=[i for i,(pcm,error) in outputs.items() if error is None and pcm is not None
+             and np.size(pcm)>0 and np.isfinite(pcm).all()]
+        if not ids or not room(sum(outputs[i][0].nbytes+256 for i in ids)):
+            return pending,outputs,rate,seed,attempt,False
+        file=tempfile.NamedTemporaryFile(prefix="tts-correction-",delete_on_close=False)
+        try:
+            for i in ids:np.save(file,outputs[i][0],allow_pickle=False)
+            file.flush()
+        except Exception:
+            with file:pass
+            raise
+        n=file.tell()
+        with _run_lock:
+            state["queued_bytes"]=state.get("queued_bytes",0)+n
+            state["queued_clips"]=state.get("queued_clips",0)+len(ids)
+        return pending,{i:v for i,v in outputs.items() if i not in ids},rate,seed,attempt,False,(file,ids,n)
 
-    def check(pending,outputs,rate,seed,attempt,engine_failed):
+    def check(pending,outputs,rate,seed,attempt,engine_failed,spooled=None):
+        recognized=None
+        if spooled:
+            file,ids,n=spooled
+            try:
+                with file:
+                    if not proceed():return [],seed
+                    if separate:
+                        started=time.monotonic()
+                        recognized=process.submit(_recognize_file,file.name,ids,rate,workers).result()
+                        with _run_lock:
+                            elapsed=time.monotonic()-started
+                            state["asr_seconds"]=state.get("asr_seconds",0)+elapsed
+                            state["check_seconds"]=state.get("check_seconds",0)+elapsed
+                    outputs.update((i,(pcm,None)) for i,pcm,_ in _read_clips(file.name,ids,rate))
+            finally:
+                with _run_lock:
+                    state["queued_bytes"]-=n
+                    state["queued_clips"]-=len(ids)
         if state["stopping"] or not pending:return [],seed
         started=time.monotonic()
         valid={i for i,(pcm,error) in outputs.items()
                if error is None and pcm is not None and np.size(pcm)>0 and np.isfinite(pcm).all()}
         reports,heard_by_id,issues=regen._check_window(
             ((i,outputs[i][0],rate,pending[i][1]["target"],not unavailable) for i in sorted(valid)),
-            recognizer=recognize)
+            recognizer=(lambda clips:recognized) if recognized is not None else None)
         with _run_lock:
             state["checked"]=state.get("checked",0)+len(valid)
         retry=[];publish=[]
@@ -696,7 +757,8 @@ def _run_batch(lib,pool,requests,state,limit):
         jobs,retry_queue=retry_queue,[]
         return windows(jobs)
 
-    with ThreadPoolExecutor(workers,thread_name_prefix="pronunciation-asr") as decoders:
+    with ProcessPoolExecutor(1,mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_recognizer,initargs=(workers,str(sc.model_dir()))) as process:
         with _run_lock:state["asr_workers"]=workers
         regen._pipeline(initial_windows(),generate,postprocess,check=check,reservation=reservation,
-                        stop=lambda:state["stopping"],next_round=next_round)
+                        stop=lambda:state["stopping"],next_round=next_round,disk_room=room)
