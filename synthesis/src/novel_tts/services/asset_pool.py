@@ -116,6 +116,11 @@ class AssetPool:
                   PRIMARY KEY(owner,generation,sentence,part),
                   FOREIGN KEY(owner,generation) REFERENCES pending_chunks(owner,generation) ON DELETE CASCADE);
                 CREATE INDEX IF NOT EXISTS pending_asset ON pending_parts(asset);
+                CREATE TABLE IF NOT EXISTS pending_readings (
+                  owner TEXT NOT NULL, generation TEXT NOT NULL, sentence INTEGER NOT NULL, part INTEGER NOT NULL,
+                  spoken TEXT NOT NULL, PRIMARY KEY(owner,generation,sentence,part),
+                  FOREIGN KEY(owner,generation,sentence,part)
+                    REFERENCES pending_parts(owner,generation,sentence,part) ON DELETE CASCADE);
                 -- Accepted soft candidate, pinned by exact pending occurrence.
                 -- Marker and occurrence commit together; no provisional global key.
                 CREATE TABLE IF NOT EXISTS pending_slow (
@@ -492,8 +497,21 @@ class AssetPool:
 
     def checkpoint_get_all(self,owner,generation):
         with closing(self._checkpoint_connection()) as db:
-            return {(r["sentence"],r["part"]):self._checkpoint_metadata(r) for r in db.execute(
+            rows={(r["sentence"],r["part"]):self._checkpoint_metadata(r) for r in db.execute(
                 self._PENDING_META_SQL+" WHERE p.owner=? AND p.generation=?",(owner,generation))}
+            if rows:
+                for sentence,part,spoken in db.execute(
+                        "SELECT sentence,part,spoken FROM pending_readings WHERE owner=? AND generation=?",
+                        (owner,generation)):
+                    if (sentence,part) in rows:
+                        rows[sentence,part]["spoken"]=spoken
+            return rows
+
+    @staticmethod
+    def _save_reading(db,checkpoint,position):
+        if checkpoint.get("corrected_input"):
+            db.execute("INSERT INTO pending_readings VALUES(?,?,?,?,?)",
+                       (*position,checkpoint["corrected_input"]))
 
     @staticmethod
     def _same_pending(meta,key,reuse_key,slot):
@@ -669,6 +687,7 @@ class AssetPool:
             if tuple(check)!=expected:raise ValueError("pending scope/config collision")
             db.execute("INSERT INTO pending_parts VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                        (owner,generation,sentence,part,snap["id"],key,reuse_key,slot,seed,len(raw),peak))
+            self._save_reading(db,checkpoint,(owner,generation,sentence,part))
             if p.get("soft") is not None:
                 soft=p["soft"]
                 db.execute("INSERT INTO pending_slow VALUES(?,?,?,?,?,?,?,?,?,0)",
@@ -890,6 +909,7 @@ class AssetPool:
                 db.execute("INSERT INTO pending_parts VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (*args,meta["asset_id"],target["key"],target["reuse_key"],target["slot"],
                      meta["seed"],meta["count"],meta["raw_peak"]))
+                self._save_reading(db,cp,args)
                 db.execute("INSERT INTO pending_slow VALUES(?,?,?,?,?,?,?,?,?,0)",
                     (*args,meta["soft_base_seed"],meta["soft_budget"],meta["soft_attempts"],meta["soft_best_rate"],"pending"))
                 if meta.get("soft_assessment") is not None:self._write_assessment(db,args,meta["soft_assessment"])

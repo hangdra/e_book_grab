@@ -491,6 +491,8 @@ def run_summary(run_id):
 
 
 def page(book, variant, offset, selection=False, include_unavailable=False,run_id="",failed_only=False,*,targets=None):
+    from . import library
+    idle=not library.generation_slot_reserved()
     result = dict(status(), items=[], counts={})
     clause = _LIVE + (" AND s.book=? AND s.variant=?" if book else "")
     args = (book, variant) if book else ()
@@ -522,6 +524,7 @@ def page(book, variant, offset, selection=False, include_unavailable=False,run_i
                               " ORDER BY s.book,s.variant,s.chapter,s.chunk,s.sentence,s.part LIMIT 50 OFFSET ?",
                               (*args, offset)):
             detail = json.loads(row["detail"])
+            detail["resumable"]=idle and row["state"] in ("queued","running","prepared")
             if row["state"]=="failed" and regen._table(db,"sense_candidates"):
                 c=db.execute("""SELECT c.nonce,c.heard FROM sense_candidates c JOIN quality_regenerations r
                     ON c.token=r.token AND c.nonce=r.nonce WHERE c.token=?""",(row["token"],)).fetchone()
@@ -622,6 +625,8 @@ def act(lib, tokens, action, max_attempts=None):
     try:
         with review_coord.gate, pool._tx() as db:
             db.create_function("sense_matches", 2, matches, deterministic=True)
+            waiting=review_coord.reserve_request() if run_id and not own else None
+            nonces=[]
             if run_id:
                 db.execute("""CREATE TABLE IF NOT EXISTS sense_runs(
                     run_id TEXT,token TEXT,nonce TEXT UNIQUE,max_attempts INTEGER,attempts INTEGER DEFAULT 0,
@@ -629,8 +634,13 @@ def act(lib, tokens, action, max_attempts=None):
                 if max_attempts is None:
                     max_attempts=1+max(regen.quality.seed_retries(),regen.quality.slow_retries())
             for token in dict.fromkeys(tokens):
-                row = db.execute("SELECT s.asset,s.owner,r.state" + _LIVE +
+                row = db.execute("SELECT s.asset,s.owner,r.state,r.nonce" + _LIVE +
                                  " AND s.token=? AND " + _VERDICT + "='suspect'", (token,)).fetchone()
+                if own and row and len(tokens)==1 and row["state"] in ("queued","running","prepared"):
+                    # Explicitly resume only this occurrence, retaining its attempt budget.
+                    nonces.append(row["nonce"])
+                    run_id=""
+                    continue
                 if not row or row["state"] in ("queued", "running", "prepared"):
                     raise ValueError("所选语料已变更或已排队，请刷新")
                 db.execute("DELETE FROM sense_candidates WHERE token=?",(token,))
@@ -642,14 +652,17 @@ def act(lib, tokens, action, max_attempts=None):
                         raise ValueError("缺少原始合成配置，无法安全重合成")
                     stamp = regen._now()
                     nonce=uuid.uuid4().hex
+                    nonces.append(nonce)
                     db.execute("INSERT INTO sense_runs(run_id,token,nonce,max_attempts) VALUES(?,?,?,?)",
                                (run_id,token,nonce,max_attempts))
                     db.execute("""INSERT INTO quality_regenerations VALUES(?,?,?,?,?,?,NULL,NULL,NULL,NULL)
                         ON CONFLICT(token) DO UPDATE SET nonce=excluded.nonce,state='queued',
                         requested_at=excluded.requested_at,updated_at=excluded.updated_at,error=NULL""",
                         (token, nonce, "queued", row["asset"], stamp, stamp))
+            if waiting is not None:
+                waiting.append(("分句自检",tuple(nonces)))
         if own:
-            regen._start_locked(lib)
+            regen.start_requests(lib,[("分句自检",tuple(nonces))])
             own = False
         return dict(count=len(set(tokens)),**({"run_id":run_id} if run_id else {}))
     finally:

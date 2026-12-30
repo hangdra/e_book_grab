@@ -222,6 +222,16 @@ test('retry stage, pending parts and actual attempts are distinct and compatible
   assert.match(retryPresentation({retry_phase:'retry',retry_pending:0,retry_attempted:9}),/集中重试.*待重试 0.*已实际重试 9/);
   assert.match(retryPresentation({retry_phase:'idle',retry_pending:2,retry_attempted:null}),/空闲.*待重试 2.*已实际重试 —/);
 });
+test('batch regeneration counts remaining occurrences separately from attempts',()=>{
+  const job={status:'running',retry_phase:'retry',retry_total:10,retry_pending:2,retry_soft_pending:1,
+    retry_attempted:12,retry_soft_attempted:2,task_chars_total:10000,task_chars_done:9900};
+  render(job);
+  assert.match(fields.get('#phaseLine').textContent,/本批次重生成.*已处理 7\/10.*剩余 3 个片段.*已尝试 14 次/);
+  render({...job,retry_pending:0,retry_soft_pending:0});
+  assert.match(fields.get('#phaseLine').textContent,/已处理 10\/10.*剩余 0/);
+  render({...job,retry_total:undefined});
+  assert.doesNotMatch(fields.get('#phaseLine').textContent,/已处理|NaN/);
+});
 test('rendered passing progress excludes pending retries and terminal failures',()=>{
   const progress={task_chars_total:100,task_sentences_total:10,task_chars_done:60,task_sentences_done:6,qc_failures:8};
   render({...progress,status:'running',retry_phase:'first_pass',retry_pending:4,retry_attempted:0});

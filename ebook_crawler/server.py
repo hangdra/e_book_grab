@@ -41,6 +41,7 @@ class AdminServer(ThreadingHTTPServer):
         self.service = service
         self.narration = Narration(service.db)
         self.library = Shelf(service.data_dir / "reader", canonical_service=service)
+        service.reader_shelf = self.library
         self.library.narration = self.narration
         self.local_speech = LocalSpeech(service.db)
         self.origins_lock = threading.Lock()

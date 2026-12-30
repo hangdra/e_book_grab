@@ -1741,6 +1741,9 @@ def synthesize_groups_streaming(
     groups: list[list[str]],
     voice: VoiceAsset,
     *,
+    pronouncers: list | None = None,
+    on_corrected: Callable[[int],None] | None = None,
+    on_generated: Callable[[int,int,int],None] | None = None,
     pronunciation_map: list[dict] | None = None,
     speed: float = 1.0,
     engine_name: str | None = None,
@@ -2037,6 +2040,7 @@ def synthesize_groups_streaming(
     part_chars: list[int] = []
     group_part_ids: list[list[int]] = [[] for _ in groups]
     styled_voices: dict[str | None, VoiceAsset] = {None: voice}
+    corrected_parts=set()
     for group_index, units in enumerate(group_units):
         prior_header = None
         if persistent and group_keys is not None and resolved_partial_dirs[group_index] is not None:
@@ -2060,6 +2064,34 @@ def synthesize_groups_streaming(
                 if styled is None:
                     styled = _voice_with_emotion(voice, part.emotion)
                     styled_voices[part.emotion] = styled
+                # Restore the exact input of an accepted occurrence before
+                # consulting today's rules. Equal text at another position is independent.
+                ident=(orig_i,part_i)
+                saved=(saved_pending[group_index] or {}).get(ident)
+                if saved and (saved.get("spoken") or pronouncers or retry_failures is not None):
+                    slot0=int(saved["variant_slot"])
+                    if saved.get("spoken"):
+                        part.text=saved["spoken"]
+                    original,_=streaming_part_hashes(config_key,raw_sentence,part,part_i)
+                    if variation_key(original,slot0)!=saved["key"]:
+                        # Legacy checkpoints only have a hash. Never regenerate
+                        # over one whose original reading cannot be verified.
+                        if not saved.get("spoken") and pronouncers:
+                            part.text=pronouncers[group_index].rewrite(part.text)
+                            original,_=streaming_part_hashes(config_key,raw_sentence,part,part_i)
+                        if variation_key(original,slot0)!=saved["key"]:
+                            raise ValueError("已保存片段与当前读音不匹配，请核对原纠音规则")
+                    unit.text="".join(p.text for p in unit.parts)
+                elif not saved and pronouncers and targeted(group_index,orig_i,part_i):
+                    pattern=pronouncers[group_index]
+                    if pattern.search(part.text):
+                        rewritten=pattern.rewrite(part.text)
+                        if rewritten!=part.text:
+                            corrected_parts.add(len(part_texts))
+                            part.text=rewritten
+                            unit.text="".join(p.text for p in unit.parts)
+                            if durable:
+                                checkpoints[group_index].corrected_inputs[ident]=rewritten
                 part_index = len(part_texts)
                 part_texts.append(part.text)
                 part_voices.append(styled)
@@ -2746,6 +2778,10 @@ def synthesize_groups_streaming(
         if waited>0:
             performance.record_pipeline("checkpoint_drain_wait" if all else "checkpoint_enqueue_wait",waited)
 
+    def write_info(i):
+        ck=checkpoints[part_groups[i]]
+        return ck.write_info(part_idents[i]) if i in corrected_parts else ck.info
+
     def persist_checkpoint_batch(payloads):
         # Only the formal full-book batch opts in. Each package contains
         # independent lead PCM; aliases are committed only after their lead
@@ -2754,7 +2790,7 @@ def synthesize_groups_streaming(
         records=[]; errors=[]; alias_requests=[]; alias_records=[]
         def request(j,payload,asset_id=None):
             ck=checkpoints[part_groups[j]]
-            return dict(checkpoint=ck.info,ident=part_idents[j],key=part_keys[j],
+            return dict(checkpoint=write_info(j),ident=part_idents[j],key=part_keys[j],
                         reuse_key=reuse_keys[j],slot=variant_slots[j],pcm=payload["data"],
                         seed=payload["seed"],raw_peak=payload["peak"],asset_id=asset_id,
                         **({"soft":payload["soft"]} if payload.get("soft") is not None else {}))
@@ -2877,7 +2913,7 @@ def synthesize_groups_streaming(
             if not todo or any(ledger.get(retry_key(j)) is not None for j in todo):continue
             ck=checkpoints[part_groups[i]]
             if any(checkpoints[part_groups[j]].pool is not ck.pool for j in todo):continue
-            targets=[dict(checkpoint=checkpoints[part_groups[j]].info,ident=part_idents[j],
+            targets=[dict(checkpoint=write_info(j),ident=part_idents[j],
                          key=part_keys[j],reuse_key=reuse_keys[j],slot=variant_slots[j],base_seed=base)
                      for j in todo]
             tick=time.perf_counter()
@@ -2943,6 +2979,8 @@ def synthesize_groups_streaming(
         return {"stopped":False,"parts":sum(part_ready),"groups":len(groups),
                 "failed":len(selected_rejections())+len(empty_live_groups)+len(assembly_failed_groups),"cache_miss_parts":len(missing_ids)+sum(i in selected_parts for i in soft_rows),**_retry_result()}
 
+    if on_corrected and corrected_parts:
+        on_corrected(len({(part_groups[i],part_idents[i][0]) for i in missing_ids if i in corrected_parts}))
     previous = {}
     if persistent and ledger:
         for i in missing_ids:
@@ -3332,6 +3370,10 @@ def synthesize_groups_streaming(
                 # If user accepted all logical occurrences during engine work,
                 # discard this old result; no new diagnostic or publication.
                 if manually_skipped(i):continue
+                if on_generated and error is None and piece is not None:
+                    for k in [i,*aliases.get(i,[])]:
+                        if not part_ready[k]:
+                            on_generated(part_groups[k],*part_idents[k])
                 if retry_failures is not None and retry_phase == "retry":
                     retry_failures.attempted += sum(not part_ready[k] for k in [i,*aliases.get(i,[])])
                     performance.count(retried=1)

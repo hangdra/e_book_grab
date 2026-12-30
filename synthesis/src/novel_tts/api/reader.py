@@ -546,6 +546,12 @@ def start_batch_job(req: BatchJobRequest, request: Request) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.get("/batch/regeneration-progress")
+def regeneration_progress() -> dict:
+    from ..services import quality_regen
+    return {"regeneration":quality_regen.progress()}
+
+
 @router.get("/batch/job")
 def get_batch_job() -> dict:
     """最近一次批量合成任务（含逐书进度；服务重启后显示 interrupted）。"""

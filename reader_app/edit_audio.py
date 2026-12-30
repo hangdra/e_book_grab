@@ -1,7 +1,7 @@
 """Revision-bound playback overlays for reader corrections and their download queue."""
 from copy import copy
 from difflib import SequenceMatcher
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import json
 import re
 import threading
@@ -14,7 +14,7 @@ from synthesis.src.novel_tts.platform.net import direct_session
 
 from . import bookid
 from .server import ApiError, CHUNK_JSON_RE, _file_stamp, is_within
-from .local_occurrence import _clip, _current_indexes
+from .local_occurrence import _clip, _current_indexes, _index
 from .manage_catalog import reader_row
 
 
@@ -86,12 +86,130 @@ def save(db, key, revision, state):
                (key,revision,json.dumps(state,ensure_ascii=False)))
 
 
+def before_cleaning(shelf,key):
+    """Capture registered sources under the shared service lock before SQL invalidation."""
+    book,header,_ = reader_row(shelf,key)
+    if not header or not header.get("complete"):
+        return
+    if not header.get("revision"):
+        header = shelf._canonical_call("canonical_summary",key)
+        book = shelf._view_row(header,book)
+    with shelf.connection() as db:
+        state = load(db,key,header["revision"])
+        repairs = db.execute("""SELECT chapter,position,original_asset,replacement
+            FROM shelf_sentence_audio WHERE book=? AND revision=?""",(key,header["revision"])).fetchall()
+    if not state["sources"]:
+        _recover_sources(shelf,book,state)
+    source = shelf._canonical_payload(header)
+    if any(idx["book_id"]==source["book_id"] for _,_,idx,_ in _current_indexes(shelf,book,source)):
+        if source not in state["sources"]:
+            state["sources"].insert(0,source)
+    if state["sources"] or state["chapters"] or repairs:
+        if not book["content"]["chapters"]:
+            book = shelf._view_row(shelf._snapshot_for(book),book)
+        texts = {ci:chapter_texts(shelf,book,ci) for ci in {r[0] for r in repairs}}
+        return book,source,state,repairs,texts
+
+
+def _project_sources(shelf,book,state):
+    expected = {c["index"]:c for c in book["content"]["chapters"]}
+    for source in state["sources"]:
+        for _,folder,index,rows in _current_indexes(shelf,book,source):
+            if not source_header(shelf,book,state,folder,index):
+                continue
+            for ci,ch in rows.items():
+                if ci not in expected or (ch.get("md5")==expected[ci]["md5"] and not ch.get("retired_audio")):
+                    continue
+                state["chapters"].setdefault(str(ci),dict(id=uuid4().hex,pending=False,
+                    title=expected[ci].get("title",""),voice=index["voice_id"],speed=1,cleaning=True))
+    return state
+
+
+def after_cleaning(shelf,key,bridge):
+    prior,source,state,repairs,texts = bridge
+    snap = shelf._snapshot_for(prior)
+    if not snap.get("complete") or snap["revision"]==source["revision"]:
+        return
+    book = shelf._view_row(snap,prior)
+    old = {ch["index"]:ch["md5"] for ch in prior["content"]["chapters"]}
+    unchanged = {str(c["index"]) for c in book["content"]["chapters"] if old.get(c["index"])==c["md5"]}
+    state["chapters"] = {ci:p for ci,p in state["chapters"].items() if ci in unchanged}
+    _project_sources(shelf,book,state)
+    # A repair belongs to a particular occurrence. Only carry an offset
+    # change when the old and new chapter each contain one such sentence.
+    shifted = {}
+    for ci,before in texts.items():
+        if str(ci) in unchanged or ci>=len(snap["chapters"]):
+            continue
+        after = flat(bookid.chapter_sentence_lines(snap["chapters"][ci]))
+        counts = Counter(before)
+        counts.update(after)
+        positions = {t:p for p,t in enumerate(after) if counts[t]==2}
+        shifted[ci] = {p:positions[t] for p,t in enumerate(before) if t in positions}
+    with shelf.connection() as db:
+        for ci,pos,original,replacement in repairs:
+            target = pos if str(ci) in unchanged else shifted.get(ci,{}).get(pos)
+            if target is not None:
+                db.execute("INSERT OR IGNORE INTO shelf_sentence_audio VALUES(?,?,?,?,?,?)",
+                           (key,snap["revision"],ci,target,original,replacement))
+        save(db,key,snap["revision"],state)
+
+
+def _recover_sources(shelf,book,state):
+    """Read-only compatibility for replacements made before source registration."""
+    if not book.get("book_id_contract") or book.get("remote_split") or not book.get("complete"):
+        return state
+    root = shelf.resolve_audio(book,canonical_header=book)
+    if not root or root.is_symlink() or not root.is_dir() or not is_within(root,shelf.readaloud_dir):
+        return state
+    from .historical_audio_cleanup import _no_other_owners
+    for folder in [root,*shelf._iter_voice_dirs(root)]:
+        if folder.is_symlink() or not is_within(folder,root):
+            continue
+        index,rows = _index(folder)
+        if not index or not rows or not index.get("voice_id"):
+            continue
+        digest = index.get("book_md5")
+        if digest==book.get("book_md5") or not re.fullmatch("[0-9a-f]{32}",str(digest)):
+            continue
+        bid = bookid.book_id_from_md5(digest,**book["book_id_contract"])
+        if bid!=index.get("book_id"):
+            continue
+        try:
+            _no_other_owners(shelf,book,folder)
+        except ValueError:
+            continue
+        if not book["content"]["chapters"]:
+            from ebook_crawler.canonical import reader_snapshot
+            snap = reader_snapshot(shelf.canonical_service,book["id"])
+            if snap["revision"]!=book["revision"]:
+                return state
+            book = shelf._view_row(snap,book)
+        expected = {c["index"]:c["md5"] for c in book["content"]["chapters"]}
+        if not rows.keys()<=expected.keys():
+            continue
+        # A same-title directory or an unrelated split is never sufficient.
+        if not any(ch.get("md5")==expected[ci] for ci,ch in rows.items()):
+            for ci,ch in rows.items():
+                inputs = candidates([("",folder,index,ch)])
+                if inputs and any(match(inputs,ci,t) for t in chapter_texts(shelf,book,ci)):
+                    break
+            else:
+                continue
+        source = dict(work_id=book["id"],book_id=bid,book_md5=digest,complete=True)
+        if source not in state["sources"]:
+            state["sources"].append(source)
+    return _project_sources(shelf,book,state) if state["sources"] else state
+
+
 def current_state(shelf,book):
-    """Only an edit recorded against this exact canonical revision can bridge indexes."""
+    """Return registered edits or verified local sources for this revision."""
     if not book.get("canonical_ref") or not book.get("revision") or not hasattr(shelf,"connection"):
         return {}
     with shelf.connection() as db:
         state = load(db,book["id"],book["revision"])
+    if not state["sources"]:
+        _recover_sources(shelf,book,state)
     return state if state["sources"] else {}
 
 
@@ -295,11 +413,13 @@ def lookup(shelf,narration,book,header,data,text,strict=False,file=False):
     key,rev,ci = book["id"],header["revision"],data["chapter"]
     with shelf.connection() as db:
         state = load(db,key,rev)
+    if not state["sources"]:
+        _recover_sources(shelf,book,state)
     plan = state["chapters"].get(str(ci),{})
     if not state["chapters"]:
         return {"found":False}
     voice = data.get("voice") or ""
-    if not strict and plan.get("voice"):
+    if not strict and plan.get("voice") and not (voice and plan.get("cleaning")):
         voice = plan["voice"]
     speaker = copy(narration)
     speaker.voice = voice

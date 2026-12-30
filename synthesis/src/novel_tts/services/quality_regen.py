@@ -51,7 +51,7 @@ def page(lib,rules,offset,limit):
         for raw in db.execute(sql,[qi._MAX_PREVIEW_BYTES,*args,limit,offset]):
             r=dict(raw);d=json.loads(r["detail"]);reg=_regen(db,r["token"])
             status=reg["state"] if reg else "idle"
-            recover=bool(status=="prepared" and reg.get("error") and not busy)
+            recover=status in {"prepared","queued","running"} and not busy
             exposed="failed" if recover else "running" if status=="prepared" else status
             available=bool(r["audio_present"]);id="approved-"+r["token"]
             book=d.get("book_id")
@@ -61,8 +61,8 @@ def page(lib,rules,offset,limit):
             meta=books[book]
             current=bool(meta and (not meta.get("md5") or meta["md5"]==d.get("book_revision")))
             can=available and (status not in {"queued","running","prepared"} or recover) and current and bool(d.get("book_revision"))
-            why=("新配方已持久，发布待恢复；可选择继续，不会重复生成" if recover else
-                 "已加入尾部重新生成队列" if status=="queued" else "正在重新生成/发布，原引用受保护" if status in {"running","prepared"}
+            why=("独立任务已中断，可选择继续" if recover else
+                 "已预约独立重生成" if status=="queued" else "正在重新生成/发布，原引用受保护" if status in {"running","prepared"}
                  else reg.get("error") if reg and status=="failed" else "可勾选在任务末尾重新生成；新音通过质检后才替换" if can
                  else "无可用音频或当前书籍版本/身份不足")
             current_rate=(r["samples"]/r["rate"]/max(1,quality.spoken_units(d.get("text") or "")) if available else None)
@@ -172,26 +172,34 @@ def queue(lib,items):
     try:
         unique={x["id"]:x["token"] for x in items}
         with lib._BOOK_REGISTRATION_LOCK,review_coord.gate,closing(pool._checkpoint_connection()) as db:
+            waiting=None if allowed else review_coord.reserve_request()
+            nonces=[]
             checked=[]
             for id,token in unique.items():
                 row=_approval(db,id);reg=_regen(db,row["token"])
                 if reg and reg["state"] in {"queued","running","prepared"}:
-                    continue # idempotent duplicate scheduling
+                    if allowed:
+                        if token!=_token(row,reg):raise ValueError("记录已变化，请刷新")
+                        nonces.append(reg["nonce"])
+                    continue
                 if token!=_token(row,reg):raise ValueError("认可音频已变化，请刷新")
                 target(lib,row,db)
                 checked.append(row)
             with pool._tx() as writer:
                 for row in checked:
                     stamp=_now()
+                    nonces.append(uuid.uuid4().hex)
                     writer.execute("""INSERT INTO quality_regenerations VALUES(?,?,?,?,?,?,NULL,NULL,NULL,NULL)
                         ON CONFLICT(token) DO UPDATE SET nonce=excluded.nonce,state='queued',
                           expected_asset=excluded.expected_asset,requested_at=excluded.requested_at,updated_at=excluded.updated_at,
                           error=NULL,result_asset=NULL,plan=NULL""",
-                        (row["token"],uuid.uuid4().hex,"queued",row["asset"],stamp,stamp))
+                        (row["token"],nonces[-1],"queued",row["asset"],stamp,stamp))
+            if waiting is not None and nonces:
+                waiting.append(("质检",tuple(nonces)))
         if allowed:
             # Transfer ownership to one background worker; no GPU on HTTP thread.
-            _start_locked(lib);allowed=False
-        return dict(queued_count=len(checked),message="已预约定向重新生成；正在运行的批任务全部正常处理后再执行，合格后才替换原音。")
+            start_requests(lib,[("质检",tuple(nonces))]);allowed=False
+        return dict(queued_count=len(nonces),message="已预约定向重新生成；正在运行的批任务全部正常处理后再执行，合格后才替换原音。")
     finally:
         if allowed:lib.release_generation_slot()
 
@@ -378,10 +386,14 @@ def _pipeline(windows,generate,postprocess,*,check=None,reservation=None,stop=la
     return retries
 
 
-def _claim(pool):
+def _scope(nonces):
+    return " AND nonce IN (SELECT value FROM json_each(?))",(json.dumps(nonces),)
+
+def _claim(pool,nonces):
+    clause,args=_scope(nonces)
     with pool._tx() as db:
-        rows=[dict(r) for r in db.execute("SELECT * FROM quality_regenerations WHERE state='queued' ORDER BY requested_at LIMIT ?",
-                                         (max(32,2*_window_size()),))]
+        rows=[dict(r) for r in db.execute("SELECT * FROM quality_regenerations WHERE state='queued'"+clause+" ORDER BY requested_at LIMIT ?",
+                                         (*args,max(32,2*_window_size())))]
         if _table(db,"sense_runs"):
             for r in rows:
                 limits=db.execute("SELECT attempts,max_attempts,run_id FROM sense_runs WHERE nonce=?",(r["nonce"],)).fetchone()
@@ -565,15 +577,17 @@ def _queued_windows(jobs):
             yield window,inputs
 
 
-def run_pending(lib,should_stop=lambda:False):
-    """Called only with generation ownership, after all normal batch phases."""
+def run_pending(lib,should_stop=lambda:False,*,nonces):
+    """Recover, claim and publish only the submitted request identities."""
+    if not nonces:return
+    clause,args=_scope(nonces)
     pool=pool_corpus.get_pool()
     if pool is None:return
     # Reconcile prepared publication even after a crash. A running row whose
     # GPU result was never committed is resumable; no pending old audio lost.
     with pool._tx() as db:
-        db.execute("UPDATE quality_regenerations SET state='queued',updated_at=? WHERE state='running'",(_now(),))
-        prepared=[r[0] for r in db.execute("SELECT token FROM quality_regenerations WHERE state='prepared'")]
+        db.execute("UPDATE quality_regenerations SET state='queued',updated_at=? WHERE state='running'"+clause,(_now(),*args))
+        prepared=[r[0] for r in db.execute("SELECT token FROM quality_regenerations WHERE state='prepared'"+clause,args)]
     for token in prepared:
         if should_stop():return
         try:_finish_prepared(lib,pool,token)
@@ -673,7 +687,7 @@ def run_pending(lib,should_stop=lambda:False):
         yield from _queued_windows(jobs)
 
     while not should_stop():
-        batch=_claim(pool)
+        batch=_claim(pool,nonces)
         if not batch:return
         def windows():
             width=_window_size()
@@ -684,24 +698,40 @@ def run_pending(lib,should_stop=lambda:False):
             jobs=_pipeline(_queued_windows(jobs),generate,postprocess)
         for j in jobs:_set_state(pool,j["req"]["token"],j["req"]["nonce"],"queued")
 
-def _start_locked(lib):
+_current=None
+_last=None
+
+def _counts(kind,nonces):
+    clause,args=_scope(nonces)
+    with closing(pool_corpus.get_pool()._checkpoint_connection()) as db:
+        states=dict(db.execute("SELECT state,count(*) FROM quality_regenerations WHERE 1"+clause+" GROUP BY state",args))
+    passed=states.get("succeeded",0)
+    failed=states.get("failed",0)
+    return dict(kind=kind,total=len(nonces),done=passed+failed,remaining=len(nonces)-passed-failed,
+                passed=passed,failed=failed)
+
+def progress():
+    current=_current
+    return dict(_counts(*current),running=True) if current else _last
+
+def execute_requests(lib,requests):
+    global _current,_last
+    for kind,nonces in requests:
+        _current=(kind,nonces)
+        try:
+            run_pending(lib,nonces=nonces)
+        except Exception:
+            logger.exception("定向重生成失败")
+        finally:
+            try:
+                _last=dict(_counts(kind,nonces),running=False)
+            except Exception:
+                logger.exception("无法统计重生成进度")
+                _last=None
+            _current=None
+
+def start_requests(lib,requests):
     def work():
-        try:run_pending(lib)
-        except Exception:logger.exception("人工定向再生失败")
+        try:execute_requests(lib,requests)
         finally:lib.release_generation_slot()
-    # Match normal GPU lifecycle, but the generation lock is already held.
     threading.Thread(target=lib._gpu_lifecycle.scoped(work),name="quality-regeneration",daemon=True).start()
-
-def launch_if_queued(lib):
-    # Called after normal batch release, closing the tail admission race.
-    # An explicitly stopped batch never invokes this helper.
-    if not lib.try_acquire_generation_slot():return
-    try:
-        with ExitStack() as stack:
-            db=qi._db(stack,pool_corpus.root()/"pool.sqlite3","quality_regenerations")
-            pending=db and db.execute("SELECT 1 FROM quality_regenerations WHERE state IN ('queued','prepared','running') LIMIT 1").fetchone()
-        if pending:_start_locked(lib);return
-    except BaseException:
-        lib.release_generation_slot();raise
-    lib.release_generation_slot()
-

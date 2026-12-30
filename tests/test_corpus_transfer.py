@@ -211,13 +211,37 @@ class CorpusTransferTest(unittest.TestCase):
 
     def test_bulk_update_7335(self):
         """Real manifests, SQLite refs and HTTP handlers, two repeated short Opus assets."""
+        self._bulk_update(7335,32,32)
+
+    def test_sparse_update_2475(self):
+        self._bulk_update(2475,1,128,loopback=True)
+
+    def test_update_chunk_spanning_fetch_batches(self):
+        self._bulk_update(75,40,128)
+
+    def _bulk_update(self,total,width,batch_size,loopback=False):
+        from collections import Counter
         import threading
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
         from novel_tts.api.reader import router
         from reader_app import audio_updates as u
         app=FastAPI();app.include_router(router)
-        client=self.enterContext(TestClient(app))
+        if loopback:
+            import httpx, uvicorn
+            server=uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=0,log_config=None,ws="none",lifespan="off"))
+            thread=threading.Thread(target=server.run,daemon=True)
+            thread.start()
+            self.addCleanup(thread.join,5)
+            self.addCleanup(setattr,server,"should_exit",True)
+            deadline=time.monotonic()+10
+            while not server.started:
+                self.assertTrue(thread.is_alive() and time.monotonic()<deadline)
+                time.sleep(.01)
+            port=server.servers[0].sockets[0].getsockname()[1]
+            client=self.enterContext(httpx.Client(base_url=f"http://127.0.0.1:{port}",trust_env=False))
+        else:
+            client=self.enterContext(TestClient(app))
         chunks=self.receive(self.package())
         md5=self.lib._read_book(self.book)["md5"]
         template=json.loads((self.folder/"c0002-000.json").read_bytes())
@@ -226,8 +250,9 @@ class CorpusTransferTest(unittest.TestCase):
         with closing(source._checkpoint_connection()) as db:
             ids=[p["asset_id"] for p in template["pool"]["parts"]]
             packs=[db.execute("SELECT pack FROM assets WHERE id=?",(a,)).fetchone()[0] for a in ids]
-        for start in range(0,7335,32):
-            k=start//32;n=min(32,7335-start)
+        refs=([],[])
+        for start in range(0,total,width):
+            k=start//width;n=min(width,total-start)
             entries.append(dict(chunks[0],index=k,first=start,count=n,manifest=f"c0002-{k:03d}.json"))
             for remote in (True,False):
                 path=self.lib.chunk_manifest_path(self.book,self.variant,0,k) if remote else self.folder/entries[-1]["manifest"]
@@ -236,9 +261,16 @@ class CorpusTransferTest(unittest.TestCase):
                 m=dict(template,chapter=0 if remote else 2,chunk=k,first=start,count=n,pool=rec,
                        pool_owner=self.transfer.owner_for(path),pool_generation="source" if remote else "local",
                        segments=[dict(template["segments"][0],index=start+i) for i in range(n)])
-                (source if remote else self.dest).publish(m["pool_owner"],m["pool_generation"],rec)
+                if not loopback:
+                    (source if remote else self.dest).publish(m["pool_owner"],m["pool_generation"],rec)
+                else:
+                    refs[int(remote)].append((m["pool_owner"],m["pool_generation"],0,p["asset_id"]))
                 path.write_bytes(self.transfer.dumps(m))
             items.extend(dict(key=[0,k,i],old=ids[0],pack=packs[1],generation="source") for i in range(n))
+        if loopback:
+            for pool,rows in zip((self.dest,source),refs):
+                with pool._tx() as db:
+                    db.executemany("INSERT INTO refs VALUES(?,?,?,?)",rows)
         index=dict(book_md5=md5,book_id=self.book,variant_id=self.variant,voice_id="test",
                    chapters=[dict(index=2,remote_index=0,md5=self.md5,chunks=entries)])
         (self.folder/"index.json").write_bytes(self.transfer.dumps(index))
@@ -254,12 +286,41 @@ class CorpusTransferTest(unittest.TestCase):
         self.enterContext(patch.object(self.reader,"_pool_backend",return_value=(self.dest,None,None)))
         args=dict(service_id="fixture",voice_key=self.transfer.owner_for(self.folder),action="apply")
         args["scope"]=u.Review(shelf,"local",args).scope
+        if loopback:
+            paths=[self.folder/e["manifest"] for e in entries[:8]]
+            original={path:path.read_bytes() for path in paths}
+            write=self.reader.atomic_write_bytes
+            def fail_one(path,data):
+                if path==paths[3]:raise OSError("manifest failure")
+                write(path,data)
+            with patch.object(self.reader,"atomic_write_bytes",side_effect=fail_one):
+                with self.assertRaisesRegex(self.reader.ApiError,"manifest failure"):
+                    u.handle(shelf,"local",dict(args,items=items[:8]))
+            self.assertEqual(original,{path:path.read_bytes() for path in paths})
+            calls.clear()
+        commits=[]
+        commit=u.corpus_receive._commit
+        def count_commit(pool,prepared,*args):
+            commits.append(len(prepared))
+            return commit(pool,prepared,*args)
+        self.enterContext(patch.object(u.corpus_receive,"_commit",count_commit))
         started=time.monotonic()
-        for start in range(0,len(items),32):
-            batch=items[start:start+32]
-            self.assertEqual(u.handle(shelf,"local",dict(args,items=batch))["updated"],len(batch))
-        print("7335 positions",len(calls),"requests, elapsed",round(time.monotonic()-started,3))
-        self.assertEqual(calls,[32]*229+[7])
+        timing=Counter()
+        for start in range(0,len(items),batch_size):
+            batch=items[start:start+batch_size]
+            result=u.handle(shelf,"local",dict(args,items=batch))
+            timing.update(result["write_ms"])
+            timing.update({k:result[k]*1000 for k in ("write_sec","fetch_sec","prepare_sec")})
+            self.assertEqual(result["updated"],len(batch))
+            self.assertAlmostEqual(sum(v for k,v in result["write_ms"].items() if "wal_guard" not in k)/1000,
+                                   result["write_sec"],delta=.05)
+        print(total,"positions",len(calls),"requests, elapsed",round(time.monotonic()-started,3),
+              "seconds",{k:round(v/1000,3) for k,v in timing.items()})
+        self.assertEqual(calls,[min(32,total-i) for i in range(0,total,32)])
+        if loopback:
+            self.assertEqual(commits,[128]*19+[43])
+            with closing(self.dest._checkpoint_connection()) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM refs WHERE generation='local'").fetchone()[0],0)
         for entry in entries:
             m=json.loads((self.folder/entry["manifest"]).read_bytes())
             self.assertEqual([p["asset_id"] for p in m["pool"]["parts"]],[ids[1]]*entry["count"])

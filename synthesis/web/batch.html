@@ -328,6 +328,7 @@
 
   <section class="card" id="progressCard" aria-labelledby="progressTitle">
     <header class="dash-head"><div><span class="dash-kicker">任务总览</span><h2 id="progressTitle">5. 合成进度</h2></div><span class="dash-state" id="phaseLine">等待开始</span></header>
+    <div id="regenLine" role="status" hidden></div>
     <div class="dash-inner">
     <div id="dashCopyToolbar" class="dash-copy-toolbar" aria-label="看板复制保护">
       <span id="dashCopyStatus" role="status">实时展示 · 框选自动保护</span>
@@ -2966,6 +2967,12 @@
     } else {
       phase = source.message || '等待开始';
     }
+    if (source.status==='running' && source.retry_phase==='retry') {
+      const remaining=Number(source.retry_pending||0)+Number(source.retry_soft_pending||0);
+      const total=Number(source.retry_total);
+      const completed=total>0&&total>=remaining?' · 已处理 '+(total-remaining)+'/'+total:'';
+      phase='本批次重生成'+completed+' · 剩余 '+remaining+' 个片段 · 已尝试 '+(Number(source.retry_attempted||0)+Number(source.retry_soft_attempted||0))+' 次';
+    }
     stableText($('#phaseLine'), phase);
     $('#phaseLine').className = 'status ' + (['error','completed_with_failures'].includes(source.status) ? 'danger' :
       source.status === 'done' ? 'success' : 'muted');
@@ -3557,6 +3564,17 @@
 
   loadSynthStats();
   loadVram();
+  async function pollRegeneration(){
+    const line=$('#regenLine');
+    try {
+      const {regeneration:r}=await api('/api/v1/reader/batch/regeneration-progress');
+      line.hidden=!r;
+      if(r) stableText(line,(r.running?'独立任务':'上次独立任务')+' · '+r.kind+'重生成'+(r.running?'中':r.remaining?'未完成':'已结束')+
+        ' · 已处理 '+r.done+'/'+r.total+' · 剩余 '+r.remaining+' · 成功 '+r.passed+' · 失败 '+r.failed);
+    } catch { line.hidden=true; }
+    finally { setTimeout(pollRegeneration,2500); }
+  }
+  pollRegeneration();
   setInterval(loadVram, 5000);
   // Cheap control-plane read, never part of inference/coverage or copied diagnostics.
   queueShutdownRead(0);

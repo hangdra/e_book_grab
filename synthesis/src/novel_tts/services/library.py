@@ -1855,16 +1855,6 @@ def _prepare_book_job(
         if key in task_set:
             resume_pool_keys.add(key)
             continue
-        # Crash after manifest+summary but before release: only reclaim the
-        # exact generation proved published by the matching complete chunk.
-        manifest=pool_corpus.read_manifest(chunk_manifest_path(book_id,variant,*key))
-        marker=(manifest or {}).get("pending_checkpoint")
-        chapter_meta=meta_chapters.get(str(key[0]))
-        if marker=={k:row[k] for k in ("owner","generation")} and chapter_meta and key[1] in _valid_chunks(chapter_meta,_read_summary(book_id,variant,key[0])) and pool_corpus.valid(manifest):
-            try:
-                pool_corpus.release_checkpoint(marker)
-            except (OSError,ValueError,RuntimeError,reuse_index.sqlite3.Error):
-                logger.warning("完整分块的持久断点引用待下次安全回收",exc_info=True)
     partial_files = [
         part
         for chapter, chunk in tasks
@@ -2194,6 +2184,8 @@ _BATCH_SAVED_KEYS = (
     "shared_error",
     "retry_selected_count",
     "retry_affected_chunks",
+    "retry_phase","retry_total","retry_pending","retry_attempted",
+    "retry_soft_pending","retry_soft_attempted","retry_soft_finalized",
     "current_book_id",
     "message",
     "created_at",
@@ -2683,6 +2675,7 @@ def _public_batch(batch: dict, already_running: bool = False) -> dict:
             "failure_count": sum(item["failure_count"] for item in items_out),
             "retry_selected_count": int(batch.get("retry_selected_count") or 0),
             "retry_affected_chunks": int(batch.get("retry_affected_chunks") or 0),
+            "retry_total": int(batch.get("retry_total") or 0),
             "retry_phase": str(batch.get("retry_phase") or "idle"),
             "retry_pending": int(batch.get("retry_pending") or 0),
             "retry_attempted": int(batch.get("retry_attempted") or 0),
@@ -2784,6 +2777,7 @@ def _run_batch(
     """后台批量任务：所有所选书的待合成块合并成一个全局句池，按句长排序切批。"""
     global _BATCH_STOP
     performance.reset_pipeline()
+    shared_retry = None
     status = "done"
     message = ""
     started_ts = float(batch.get("started_at_ts") or time.time())
@@ -2825,11 +2819,11 @@ def _run_batch(
     try:
         if batch.get("pronounce_rules"):
             from . import pronunciation
-            batch["message"]="正在完成合成前纠音替换"
-            changes,count=pronunciation.prepare(contexts,batch["pronounce_rules"],stop_event)
-            batch["pronounce_count"]=count
+            batch["message"]="正在准备本批次纠音规则"
+            batch["pronounce_count"]=0
             for ctx in contexts:
-                ctx["pronounce_changes"]=changes.get(ctx["book_id"],{})
+                ctx["pronouncer"]=pronunciation.compile_rules(batch["pronounce_rules"],ctx["book_id"])
+            batch["message"]="正在合成本批次缺失片段"
         with _BATCH_LOCK:
             for ctx in contexts:
                 item = item_by_book.get(str(ctx["book_id"]))
@@ -2887,8 +2881,7 @@ def _run_batch(
         if shared_retry is not None:
             from . import review_coord
             review_coord.set_active(shared_retry)
-            shared_retry.select({(str(c["partial_dir"]),(ch,k))
-                                 for c in contexts for ch,k in c["tasks"]})
+
         for key in order:
             if stop_event.is_set():
                 break
@@ -2908,6 +2901,7 @@ def _run_batch(
                 deferred_out=pending_by_config.setdefault(key,[]) if shared_retry is not None else None,
             )
         if shared_retry is not None and not stop_event.is_set():
+            batch["retry_total"]=shared_retry.pending()+len(getattr(shared_retry,"soft_pending_ids",()))
             for key in order:
                 if stop_event.is_set():
                     break
@@ -2926,11 +2920,6 @@ def _run_batch(
                     str(job0.get("engine") or "") or None,output_profile,
                     batch=batch,extra_stop_event=stop_event,on_context_done=_on_context_done,
                     shared_retry=shared_retry,phase_limit="retry",deferred_tasks=pending)
-        # Explicit user-selected replacements are a separate end-of-task
-        # queue. Normal inference/automatic retries and all writers finished.
-        if not stop_event.is_set():
-            from . import quality_regen
-            quality_regen.run_pending(sys.modules[__name__],stop_event.is_set)
         # 停止/异常时还没轮到或没跑完的配置组，统一标记为 stopped。
         for ctx in contexts:
             job = ctx["job"]
@@ -2994,7 +2983,7 @@ def _run_batch(
                 _save_job(ctx["book_id"], ctx["variant"], job)
             _sync_item(ctx, "error")
     finally:
-        if "shared_retry" in locals() and shared_retry is not None:
+        if shared_retry is not None:
             from . import review_coord
             review_coord.clear_active(shared_retry)
             review_coord.sync(shared_retry)
@@ -3012,7 +3001,7 @@ def _run_batch(
                     item["status"] = str(job.get("status") or item.get("status"))
                 item["message"] = str(job.get("message") or item.get("message") or "")
             batch["status"] = status
-            if "shared_retry" in locals() and shared_retry is not None:
+            if shared_retry is not None:
                 batch["retry_phase"]="idle"
                 batch["retry_pending"]=shared_retry.pending()
                 batch["retry_attempted"]=shared_retry.attempted
@@ -3032,10 +3021,18 @@ def _run_batch(
             _save_batch(batch)
             if _BATCH_STOP is stop_event:
                 _BATCH_STOP = None
-        release_generation_slot()
-        if not stop_event.is_set() and status!="error":
+        # Hand off the generation slot only for separately submitted requests.
+        # The batch worker never drains a regeneration queue.
+        requests=getattr(shared_retry,"regen_requests",())
+        if requests and not stop_event.is_set() and status!="error":
             from . import quality_regen
-            quality_regen.launch_if_queued(sys.modules[__name__])
+            try:
+                quality_regen.start_requests(sys.modules[__name__],requests)
+            except Exception:
+                release_generation_slot()
+                logger.exception("独立重生成任务启动失败")
+        else:
+            release_generation_slot()
 
 
 def _shutdown_batch_eligibility(batch):
@@ -4166,7 +4163,7 @@ def _run_contexts(
                         speed,
                         ctx["chunk_sentences"],
                         output_profile=output_profile,
-                        sense_verified=bool(batch and batch.get("sense_after")),
+                        schedule_chunk_check=batch is None,
                     )
                     performance.record_pipeline("save_chunk", (time.perf_counter()-save_tick)*1000,
                                                 items=len(sentences), bytes=int(manifest.get("bytes") or 0))
@@ -4177,7 +4174,10 @@ def _run_contexts(
                                                 items=len(sentences))
                     # A prior terminal error is repaired only after the exact original
                     # sentence has a successfully published complete chunk.
-                    failure_store.resolve_chunk(_failure_file(), ctx["book_id"], ctx["variant"], chapter, first, sentences)
+                    if "retry_selection" not in ctx:
+                        generated=ctx.get("generated_parts",{}).pop((chapter,chunk),set())
+                        failure_store.resolve_chunk(_failure_file(),ctx["book_id"],ctx["variant"],chapter,
+                                                    first,sentences,generated=generated if batch is not None else None)
                     # 最终块已原子落盘：这一块的中间片段文件不再需要，删掉。
                     partials.discard(ctx["partial_dir"], chapter, chunk)
                     ctx.get("_index_rows", {}).pop(
@@ -4350,8 +4350,6 @@ def _run_contexts(
                     else None)
         retry_phase = "retry" if phase_limit == "retry" else "first_pass"
         next_retry_tasks = []
-        if deferred is not None and retry_phase != "retry":
-            deferred.select({(str(ctx["partial_dir"]),(chapter,chunk)) for ctx,chapter,chunk in flat_tasks})
         def retry_status(phase=None,persist=True):
             if deferred is None:
                 return
@@ -4359,6 +4357,10 @@ def _run_contexts(
             review_coord.sync(deferred)
             with _BATCH_LOCK:
                 batch["retry_phase"] = phase or retry_phase
+                if batch["retry_phase"]=="retry":
+                    batch["message"]="正在重生成本批次未通过检查的片段"
+                elif batch["retry_phase"]=="first_pass":
+                    batch["message"]="正在合成并检查本批次片段"
                 batch["retry_pending"] = deferred.pending()
                 batch["retry_attempted"] = deferred.attempted
                 batch["retry_soft_pending"]=len(getattr(deferred,"soft_pending_ids",()))
@@ -4694,11 +4696,22 @@ def _run_contexts(
                             for i in range(start,start+len(entry[4]))
                         ])
                 performance.set_pipeline_phase("producer","engine_qc",queue_depth=write_queue.qsize())
+                def generated(group,sentence,part):
+                    ctx,ch,chunk=window[group][:3]
+                    positions=ctx.setdefault("generated_parts",{}).setdefault((ch,chunk),set())
+                    positions.update(((sentence,part),(sentence,None)))
+
+                def corrected(count):
+                    with _BATCH_LOCK:
+                        batch["pronounce_count"]+=count
+
                 outcome = synth_service.synthesize_groups_streaming(
                     [entry[4] for entry in window],
                     voice,
-                    pronunciation_map=[entry[0].get("pronounce_changes",{}) for entry in window]
-                        if batch and batch.get("pronounce_rules") else None,
+                    **(dict(on_generated=generated) if batch is not None and not targeted else {}),
+                    **(dict(pronouncers=[entry[0]["pronouncer"] for entry in window],
+                            on_corrected=corrected if retry_phase=="first_pass" else None)
+                       if batch and batch.get("pronounce_rules") else {}),
                     speed=speed,
                     engine_name=engine_name,
                     sample_rate=job_sample_rate,
@@ -4822,8 +4835,7 @@ def _run_contexts(
             results = synth_service.synthesize_groups(
                 [entry[4] for entry in batch_entries],
                 voice,
-                pronunciation_map=[entry[0].get("pronounce_changes",{}) for entry in batch_entries]
-                    if batch and batch.get("pronounce_rules") else None,
+
                 speed=speed,
                 engine_name=engine_name,
                 sample_rate=job_sample_rate,
@@ -4966,7 +4978,7 @@ def _save_chunk(
     speed: float,
     chunk_sentences: int,
     output_profile: dict | None = None,
-    sense_verified: bool = False,
+    schedule_chunk_check: bool = True,
 ) -> dict:
     if locate(book_id) is None:
         raise FileNotFoundError("读音数据目录已删除")
@@ -5189,7 +5201,7 @@ def _save_chunk(
             pool_corpus.release_checkpoint(shared["pending_checkpoint"])
         except (OSError,ValueError,RuntimeError,reuse_index.sqlite3.Error):
             logger.warning("已发布分块的持久断点引用暂留",exc_info=True)
-    if shared and not sense_verified:
+    if shared and schedule_chunk_check:
         try:
             from . import sense_check
             sense_check.on_publish(book_id, variant, chapter, chunk)

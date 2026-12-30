@@ -395,8 +395,61 @@ class EditAudioTests(ApiTestBase):
 
     retired="/api/library/retired-audio"
 
+    def clean_replace(self,pattern,replacement):
+        data=dict(book_ids=[self.key],mode="literal",pattern=pattern,replacement=replacement)
+        revision=self.service.text_tools("search",data)["results"][0]["revision"]
+        self.service.text_tools("replace",dict(data,confirm=True,revision=revision))
+        self.rev=self.service.canonical_summary(self.key)["revision"]
+
+    def test_cleaning_reuses_shifted_sentences(self):
+        from reader_app import historical_audio_cleanup
+        self.clean_replace("山间很安静。","林间起雾了。天色渐暗。")
+        from reader_app import manage_catalog,stats_cache
+        book,_,_=manage_catalog.reader_row(self.shelf,self.key)
+        stats=stats_cache.inspect(self.shelf,book,book["content"],payload_sizes=True)
+        self.assertEqual(stats["historical_keys"],[])
+        chapters=stats["coverage"]["voices"]["legacy"]["chapters"]
+        self.assertEqual(chapters[0]["covered"],2)
+        self.assertTrue(chapters[1]["complete"])
+        self.assertFalse(historical_audio_cleanup.listing(self.shelf,self.key)["scopes"])
+        self.assertTrue(self.local(0)["found"])
+        self.assertFalse(self.local(1)["found"])
+        self.assertTrue(self.local(3)["found"])
+        self.assertTrue(self.local(0,1)["found"])
+        self.clean_replace("林间起雾了。","树木茂盛。")
+        preview=self.orphan_preview()
+        self.assertEqual(preview["text"],"山间很安静。")
+        self.assertTrue(self.post(self.retired,preview).ok)
+        self.assertTrue(self.local(3)["found"])
+
+    def test_cleaning_preledger_and_external_reference(self):
+        from unittest.mock import patch
+        from reader_app import historical_audio_cleanup
+        with patch.object(self.service,"reader_shelf",None):
+            self.clean_replace("山间很安静。","林间起雾了。")
+        self.assertFalse(historical_audio_cleanup.listing(self.shelf,self.key)["scopes"])
+        self.assertTrue(self.local(2)["found"])
+        preview=self.orphan_preview()
+        self.service.canonical_import("第一章 别处\n    山间很安静。","第二本",source="reader")
+        self.assertEqual(self.get(self.retired).json()["items"],[])
+        self.assertEqual(self.post(self.retired,preview).status_code,409)
+
+    def test_cleaning_moves_unique_repair(self):
+        from copy import copy
+        speaker=copy(self.speaker)
+        speaker.voice="v"
+        asset=speaker.key("秋雨已经停了。")
+        replacement="a"*64
+        speaker.publish(replacement,sample())
+        with self.shelf.connection() as db:
+            db.execute("INSERT INTO shelf_sentence_audio VALUES(?,?,?,?,?,?)",(self.key,self.rev,0,2,asset,replacement))
+        self.clean_replace("山间很安静。","林间起雾了。天色渐暗。")
+        self.assertEqual(self.local(3)["key"],replacement)
+
     def orphan_preview(self):
-        items=self.get(self.retired).json()["items"]
+        response=self.get(self.retired)
+        self.assertTrue(response.ok,response.text)
+        items=response.json()["items"]
         self.assertEqual(len(items),1,items)
         response=self.post(self.retired,dict(items[0],action="preview"))
         self.assertTrue(response.ok,response.text)
@@ -567,7 +620,12 @@ class EditAudioTests(ApiTestBase):
         mp.write_text(json.dumps(manifest))
         (folder/"index.json").write_text(json.dumps(index))
         self.edit("山间很安静。","山间很幽静。")
-        self.assertEqual(self.orphan_preview()["removed_refs"],1)
+        preview=self.orphan_preview()
+        self.assertEqual(preview["removed_refs"],1)
+        pool.publish("other-book","1",recipe)
+        self.assertEqual(self.get(self.retired).json()["items"],[])
+        self.assertEqual(self.post(self.retired,preview).status_code,409)
+        pool.release("other-book","1")
         self.edit("春风吹来了。","春风又来了。",pos=0)
         def batch_preview():
             ids=[r["id"] for r in self.get(self.retired).json()["items"]]
@@ -588,7 +646,7 @@ class EditAudioTests(ApiTestBase):
         self.assertTrue((self.folder/"c0000-001.wav").is_file())
         result=self.post(self.retired,batch_preview())
         self.assertTrue(result.ok,result.text)
-        changed=json.loads(mp.read_text())
+        changed=json.loads(mp.read_text(encoding="utf8"))
         self.assertEqual([s["index"] for s in changed["segments"]],[2])
         self.assertEqual(changed["segments"][0]["start_ms"],0)
         self.assertEqual(len(changed["pool"]["parts"]),1)

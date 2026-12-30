@@ -1,5 +1,5 @@
 """Reversible candidates until explicit, revision-bound sentence cleanup."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from copy import deepcopy
 import hashlib
@@ -96,6 +96,13 @@ def _records(shelf,book,state):
                         item["versions"].add(index.get("book_id"))
                 if ranges:
                     spans[folder,ck["file"]].update((ci,text,a,b) for (text,_),(a,b) in ranges.items())
+                    if m.get("storage_kind")==KIND:
+                        rate = m["sample_rate"]
+                        parts = m["pool"]["parts"]
+                        for (text,_),(a,b) in ranges.items():
+                            assets = records[ci,text].setdefault("assets",Counter())
+                            assets.update(p["asset_id"] for p in parts
+                                          if a*rate <= p["start"]*1000 < b*rate)
     # Match the sentence's own time range, not every clip in its audio block.
     lookup = {}
     with shelf.connection() as db:
@@ -135,22 +142,20 @@ def _wavs(shelf,book,text,record,profiles):
 
 
 def _items(shelf,key=None):
-    with shelf.connection() as db:
-        rows = list(db.execute("SELECT book,revision,payload FROM reader_edits WHERE (? IS NULL OR book=?)",(key,key)))
-    if not rows:
-        return
+    from .manage_catalog import _row_inputs
+    _,rows = _row_inputs(shelf,[key] if key else None,remember=False)
     with closing(cleanup._connect(shelf.narration.db.path)) as speech:
         profiles = speech.execute("SELECT DISTINCT profile,voice FROM speech_assets").fetchall()
-    for work,rev,raw in rows:
-        try:
-            book,header,_ = edit_audio.reader_row(shelf,work)
-        except ApiError as exc:
-            if exc.status==404:
-                continue
-            raise
-        if not header or header["revision"]!=rev or not header.get("complete"):
+    for book,header,_ in rows:
+        if not header or not header.get("revision") or not header.get("complete"):
             continue
-        state = json.loads(raw)
+        work,rev = book["id"],header["revision"]
+        with shelf.connection() as db:
+            state = edit_audio.load(db,work,rev)
+        if not state["sources"]:
+            edit_audio._recover_sources(shelf,book,state)
+        if not state["chapters"]:
+            continue
         chapters = book["content"].get("chapters") or []
         for (ci,text),record in _records(shelf,book,state).items():
             wavs = _wavs(shelf,book,text,record,profiles)
@@ -161,7 +166,52 @@ def _items(shelf,key=None):
                        title=title,text=text,positions=sorted(record["positions"]),voices=sorted(record["voices"]),
                        occurrences=len(record["occurrences"]),cached_clips=len(record["cached"]),
                        versions=len(record["versions"]),blocks=len(record["blocks"]),wavs=len(wavs))
-            yield row,book,state,record["blocks"],wavs
+            yield row,book,state,record["blocks"],wavs,record.get("assets",{})
+
+
+def _exclusive(db,asset,count):
+    row = db.execute("""SELECT
+        (SELECT count(*) FROM pool.refs WHERE asset=a.id),
+        EXISTS(SELECT 1 FROM pool.staged WHERE asset=a.id),
+        EXISTS(SELECT 1 FROM pool.pending_parts WHERE asset=a.id),pack
+        FROM pool.assets a WHERE id=?""",(asset,)).fetchone()
+    if row and row[0]==count and not row[1] and not row[2]:
+        return row[3]
+
+
+def _unreferenced(shelf):
+    rows = list(_items(shelf))
+    remaining = {row["text"] for row,*_ in rows}
+    if not remaining:
+        return []
+    with closing(cleanup._connect(shelf.sqlite.resolve())) as db:
+        db.execute("ATTACH DATABASE ? AS library",(shelf.narration.db.path.resolve().as_uri()+"?mode=ro",))
+        # Scan the library once. Recheck overlapping phrases whenever a hit
+        # removes a longer or shorter alternative from the pattern.
+        pattern = re.compile("|".join(map(re.escape,remaining)))
+        for record in db.execute("""SELECT content,simplified FROM library.chapter_contents
+                                    UNION ALL SELECT body,NULL FROM sections"""):
+            for body in record:
+                while body and pattern.search(body):
+                    remaining.difference_update(pattern.findall(body))
+                    if not remaining:
+                        return []
+                    pattern = re.compile("|".join(map(re.escape,remaining)))
+        result = []
+        pools = cleanup._pools()
+        if len(pools)==1:
+            db.execute("ATTACH DATABASE ? AS pool",(pools[0].as_uri()+"?mode=ro",))
+        for row,_,_,_,wavs,assets in rows:
+            if row["text"] not in remaining:
+                continue
+            if assets and (len(pools)!=1 or any(_exclusive(db,a,n) is None for a,n in assets.items())):
+                continue
+            if any(db.execute("""SELECT 1 FROM shelf_speech WHERE asset=? AND book<>?
+                    UNION ALL SELECT 1 FROM shelf_sentence_audio WHERE replacement=? AND book<>? LIMIT 1""",
+                    (asset,row["book"],asset,row["book"])).fetchone() for asset in wavs):
+                continue
+            result.append(row)
+        return result
 
 
 def _check_live(db,items):
@@ -265,7 +315,7 @@ def _media(shelf,book,items,db):
     caches = set()
     clips = set()
     groups = {}
-    for row,_,_,blocks,_ in items:
+    for row,_,_,blocks,_,_ in items:
         for block in blocks:
             folder,index,ch,ck = block
             saved,texts = groups.setdefault(folder/ck["manifest"],(block,set()))
@@ -336,7 +386,7 @@ def _media(shelf,book,items,db):
 
 
 def _plan(shelf,db,items):
-    row,book,state,_,_ = items[0]
+    row,book,state,_,_,_ = items[0]
     key = book["id"]
     targets = {(r["chapter"],r["text"]) for r,*_ in items}
     wavs = sorted({asset for item in items for asset in item[4]})
@@ -360,13 +410,9 @@ def _plan(shelf,db,items):
         for asset in removed:
             released[asset]+=1
     for asset,count in released.items():
-        n,staged,pending,pack = db.execute("""SELECT
-            (SELECT count(*) FROM pool.refs WHERE asset=a.id),
-            EXISTS(SELECT 1 FROM pool.staged WHERE asset=a.id),
-            EXISTS(SELECT 1 FROM pool.pending_parts WHERE asset=a.id),pack
-            FROM pool.assets a WHERE id=?""",(asset,)).fetchone()
-        if n==count and not staged and not pending:
-            exclusive[asset]=pack
+        pack = _exclusive(db,asset,count)
+        _check(pack is not None,"旧句仍有外部引用或待提交任务，已保留")
+        exclusive[asset]=pack
     size=0
     for pack in set(exclusive.values()):
         if all(r[0] in exclusive for r in db.execute("SELECT id FROM pool.assets WHERE pack=?",(pack,))):
@@ -454,7 +500,7 @@ def _commit(shelf,db,plan):
 
 def action(shelf,data):
     if data is None:
-        return dict(items=[item[0] for item in _items(shelf)])
+        return dict(items=_unreferenced(shelf))
     key = data.get("book")
     delete = data.get("action")=="delete"
     _check(isinstance(key,str) and data.get("action") in ("preview","delete"),"无效的清理请求")

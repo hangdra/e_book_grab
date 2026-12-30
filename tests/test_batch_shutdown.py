@@ -619,20 +619,13 @@ class ShutdownTests(unittest.TestCase):
 
     def test_real_tail_work_must_finish_before_countdown(self):
         from novel_tts.services import quality_regen
-        tail=threading.Event();allow_tail=threading.Event()
-        original=quality_regen.run_pending
-        def gated(*a,**kw):
-            tail.set()
-            if not allow_tail.wait(8):raise RuntimeError("test tail gate")
-            return original(*a,**kw)
-        with patch.object(quality_regen,"run_pending",side_effect=gated):
+        with patch.object(quality_regen,"start_requests") as start:
             with self.real_batch() as (ident,book,engine,writing,writer):
-                try:
-                    self.post(ident,True);engine.set();self.assertTrue(writing.wait(5));writer.set()
-                    self.assertTrue(tail.wait(5))
-                    self.assertEqual(self.get()["state"],"armed");self.assertFalse(self.timers)
-                finally:allow_tail.set()
+                self.post(ident,True);engine.set();self.assertTrue(writing.wait(5))
+                self.assertEqual(self.get()["state"],"armed");self.assertFalse(self.timers)
+                writer.set()
                 self.wait_for(lambda:self.get()["state"]=="countdown")
+            start.assert_not_called()
             self.post(ident,False)
         self.assertFalse(self.shutdowns)
 
@@ -717,19 +710,21 @@ class ShutdownTests(unittest.TestCase):
                 VALUES ('synthetic-token','synthetic-nonce',?,'old-asset',?,?)""",(state,stamp,stamp))
 
     def test_real_failed_tail_record_cancels_even_normal_batch_done(self):
-        from novel_tts.services import quality_regen
-        with patch.object(quality_regen,"run_pending",side_effect=lambda *a,**kw:self._tail_record("failed")):
-            with self.real_batch() as (ident,book,engine,writing,writer):
-                self.post(ident,True);engine.set();self.assertTrue(writing.wait(5));writer.set()
+        with self.real_batch() as (ident,book,engine,writing,writer):
+            self.post(ident,True);engine.set();self.assertTrue(writing.wait(5))
+            self._tail_record("failed")
+            writer.set()
         self.assertEqual(self.lib.batch_state()["status"],"done")
         self.assertIn("再生失败",self.get()["reason"]);self.assertFalse(self.timers or self.shutdowns)
 
     def test_real_unpublished_tail_record_cancels_even_normal_batch_done(self):
         from novel_tts.services import quality_regen
-        with (patch.object(quality_regen,"run_pending",side_effect=lambda *a,**kw:self._tail_record("prepared")),
-              patch.object(quality_regen,"launch_if_queued",return_value=None)):
+        with patch.object(quality_regen,"run_pending") as drain:
             with self.real_batch() as (ident,book,engine,writing,writer):
-                self.post(ident,True);engine.set();self.assertTrue(writing.wait(5));writer.set()
+                self.post(ident,True);engine.set();self.assertTrue(writing.wait(5))
+                self._tail_record("prepared")
+                writer.set()
+            drain.assert_not_called()
         self.assertEqual(self.lib.batch_state()["status"],"done")
         self.assertIn("未发布",self.get()["reason"]);self.assertFalse(self.timers or self.shutdowns)
 

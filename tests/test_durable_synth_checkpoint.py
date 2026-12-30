@@ -36,6 +36,71 @@ class DurableSynthCheckpointTest(unittest.TestCase):
     def factory(self,*args):
         return self.corpus.pending_chunk(*args,fmt="wav",bitrate=0)
 
+    def test_only_missing_hundred_characters_are_corrected_checked_and_generated(self):
+        from novel_tts.services import sense_check,failure_store
+        lines=["银行"+"甲"*97+"。" for _ in range(100)]
+        options=dict(groups=[lines],voice=self.voice,auto_markup=False,
+                     partial_dir=self.root/"book",group_keys=[(0,0)],checkpoint_factory=self.factory,
+                     sampling={"seed":42})
+        self.synth.synthesize_groups_streaming(**options,retry_targets={0:{(i,0) for i in range(99)}})
+        self.calls.clear()
+        expected=lines[0].replace("银行","银航")
+        checked=[];rewritten=[];counts=[];results=[]
+        rules=SimpleNamespace(search=lambda text:True,rewrite=lambda text:rewritten.append(text) or expected)
+        ledger=failure_store.RetryFailures(self.root/"failures.sqlite3")
+        with (patch.object(sense_check,"recognize_many",return_value={0:expected}) as recognize,
+              patch.object(sense_check,"matches",side_effect=lambda text,heard:checked.append(text) or text==heard),
+              patch.object(self.synth.quality,"check_audio",return_value=self.synth.quality.QualityReport()) as qc):
+            self.synth.synthesize_groups_streaming(**options,pronouncers=[rules],on_corrected=counts.append,
+                retry_failures=ledger,sense_retries=1,qc_retries=1,on_group=lambda i,r:results.append(r))
+        self.assertEqual(len(results),1)
+        self.assertEqual(rewritten,[lines[99]])
+        self.assertEqual(counts,[1])
+        self.assertEqual(self.calls,[expected])
+        self.assertEqual(checked,[expected])
+        self.assertEqual(sum(len(c.args[0]) for c in recognize.call_args_list),1)
+        self.assertEqual([c.args[2] for c in qc.call_args_list],[expected])
+
+    def test_resume_without_rules_preserves_prior_corrected_audio(self):
+        lines=["银行营业。","银行关门。"]
+        results=[]
+        options=dict(groups=[lines],voice=self.voice,auto_markup=False,
+                     partial_dir=self.root/"book",group_keys=[(0,0)],checkpoint_factory=self.factory,
+                     sampling={"seed":42},on_group=lambda i,r:results.append(r))
+        rules=SimpleNamespace(search=lambda text:True,rewrite=lambda text:text.replace("银行","银航"))
+        self.synth.synthesize_groups_streaming(**options,pronouncers=[rules],retry_targets={0:{(0,0)}})
+        self.assertEqual(self.calls,["银航营业。"])
+        pool=self.corpus.get_pool()
+        with pool._tx() as db:
+            prior=db.execute("SELECT asset FROM pending_parts WHERE sentence=0").fetchone()[0]
+        self.calls.clear()
+        self.synth.synthesize_groups_streaming(**options)
+        self.assertEqual(self.calls,["银行关门。"])
+        self.assertEqual([x.text for x in results[0].segments],["银航营业。","银行关门。"])
+        self.assertEqual(results[0].reusable_parts[0]["asset_id"],prior)
+        results[0].pending_checkpoint.release()
+        with pool._tx() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pending_readings").fetchone()[0],0)
+
+    def test_regeneration_scope_excludes_old_queued_running_and_prepared(self):
+        from novel_tts.services import quality_regen as regen
+        pool=self.corpus.get_pool(create=True)
+        with pool._tx() as db:
+            for nonce,state in (("a","queued"),("b","running"),("c","prepared"),("new","queued")):
+                db.execute("INSERT INTO quality_regenerations(token,nonce,state,expected_asset,requested_at,updated_at) VALUES(?,?,?,'asset','now','now')",(nonce,nonce,state))
+        with patch.object(regen,"_finish_prepared") as replay:
+            regen.run_pending(None,lambda:True,nonces=("new",))
+            replay.assert_not_called()
+        self.assertEqual([r["nonce"] for r in regen._claim(pool,("new",))],["new"])
+        with patch.object(regen,"_current",("质检",("new",))):
+            self.assertEqual(regen.progress(),dict(kind="质检",total=1,done=0,passed=0,failed=0,remaining=1,running=True))
+            with pool._tx() as db:
+                db.execute("UPDATE quality_regenerations SET state='succeeded' WHERE nonce='new'")
+            self.assertEqual(regen.progress(),dict(kind="质检",total=1,done=1,passed=1,failed=0,remaining=0,running=True))
+        with pool._tx() as db:
+            self.assertEqual(dict(db.execute("SELECT nonce,state FROM quality_regenerations")),
+                             dict(a="queued",b="running",c="prepared",new="succeeded"))
+
     def test_tail_slow_stop_keeps_best_qc_passed_candidate(self):
         import numpy as np
         initial=np.ones(100,dtype=np.float32)

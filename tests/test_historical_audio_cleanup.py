@@ -39,6 +39,21 @@ class HistoricalCleanupTests(unittest.TestCase):
         voices=next((self.f.root_audio/"voices").iterdir())
         return voices,migration._json(voices/"index.json")
 
+    def test_pinned_pool_with_internal_gap_and_duplicate(self):
+        self.migrate()
+        idx=migration._json(self.idx)
+        m=migration._json(self.mp)
+        ck=idx["chapters"][0]["chunks"][0]
+        ck["count"]=m["count"]=4
+        for s in m["segments"]:
+            if s["index"]>=1:s["index"]+=1
+        migration._write(self.idx,idx)
+        migration._write(self.mp,m)
+        self.assertEqual(self.preview()["geometry_proof"],"indexed_partial")
+        m["segments"][1]["index"]=0
+        migration._write(self.mp,m)
+        self.preview(status=409)
+
     def test_after_update_reclaims_old_only_and_preserves_current_http(self):
         folder,new_index=self.migrate()
         p=self.preview()

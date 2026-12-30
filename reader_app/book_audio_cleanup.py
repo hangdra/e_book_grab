@@ -277,7 +277,8 @@ def _pending(db,roots):
     """Select only exact, canonically constructed in-book checkpoint scopes."""
     chunks=[]
     for root in roots:
-        raw=str(root.resolve());prefix=raw.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")+"/%"
+        raw=os.path.normcase(str(root.resolve()))
+        prefix=(raw+os.sep).replace("\\","\\\\").replace("%","\\%").replace("_","\\_")+"%"
         rows=db.execute("""SELECT owner,generation,scope,chapter,chunk,group_hash,config_key,rate,format,bitrate
           FROM pending_chunks WHERE scope=? OR scope LIKE ? ESCAPE '\\'""",(raw,prefix)).fetchall()
         for row in rows:

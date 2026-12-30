@@ -20,7 +20,15 @@ def attach(ledger):
 
 def set_active(ledger):
     global _active
-    with gate:_active=ledger
+    with gate:
+        ledger.regen_requests=[]
+        _active=ledger
+
+def reserve_request():
+    # Caller holds gate through commit and registration.
+    if _active is None:
+        raise RuntimeError("批次已结束，请重新提交")
+    return _active.regen_requests
 
 def clear_active(ledger):
     global _active

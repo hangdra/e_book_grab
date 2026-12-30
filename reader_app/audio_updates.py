@@ -45,8 +45,17 @@ def _book(lib,book_id):
     if book.get("canonical_ref"):
         header=lib._canonical_call("canonical_summary",book["canonical_ref"])
         _require(header.get("complete"),"正在编辑或正文不完整")
-        book=dict(book,revision=header["revision"])
+        _require(header.get("revision") and header.get("work_id",book["canonical_ref"])==book["canonical_ref"])
+        book=dict(book,revision=header["revision"],_review_md5=header.get("book_md5"))
     return book
+
+
+def _current_md5(lib,book):
+    # canonical_summary reads the revision and digest in one SQL snapshot.
+    # book_content_identity would render and split the entire novel again.
+    if book.get("canonical_ref") and book.get("_review_md5"):
+        return book["_review_md5"]
+    return lib.book_content_identity(book)["book_md5"]
 
 
 class Review:
@@ -61,7 +70,7 @@ class Review:
         self.path = self.folder/"index.json"
         self.original = self.path.read_bytes()
         self.index = json.loads(self.original)
-        self.current = lib.book_content_identity(book)["book_md5"]
+        self.current = _current_md5(lib,book)
         self.md5 = self.index.get("book_md5") or self.current
         _require(self.md5 and self.current)
         self.edited = self.current != self.md5
@@ -128,8 +137,9 @@ class Review:
         self.lib._check_pool_migration_idle()
         _require(not self.lib._running_sync_jobs_locked(), "本地下载或维护正在运行，请稍后更新")
         book = _book(self.lib,self.book_id)
-        _require(book.get("revision")==self.book.get("revision")
-                 and self.lib.book_content_identity(book)["book_md5"]==self.current
+        _require(book.get("canonical_ref")==self.book.get("canonical_ref")
+                 and book.get("revision")==self.book.get("revision")
+                 and _current_md5(self.lib,book)==self.current
                  and any(k==self.key and p==self.folder for k,p,_ in _voices(self.lib,book))
                  and self.path.read_bytes()==self.original, "检查后本地版本已改变，请重新检查")
 
@@ -248,38 +258,58 @@ class Review:
                                       self.folder,None,[m],assets,packs,blobs)
         return item,path,raw,chunk
 
-    def publish(self,prepared):
+    def publish(self,prepared,metrics):
         # Pin the complete new recipes before touching any existing files.
         # Keep old refs until every manifest and the one book index are durable.
-        with self.lib.lock:
+        tick=time.perf_counter()
+        with closing(tr.ReceiveWriter()) as writer,self.lib.lock:
+            tr._elapsed(metrics,"lock",tick)
+            tick=time.perf_counter()
             self.guard()
             for _,path,raw,_ in prepared:
                 _require(path.read_bytes()==raw,"下载期间本地语料已改变，请重新检查")
-            results=corpus_receive._commit(self.pool,[p[0] for p in prepared],None,{})
+            tr._elapsed(metrics,"guard",tick)
+            results=corpus_receive._commit(self.pool,[p[0] for p in prepared],writer,metrics)
+            tick=time.perf_counter()
             saved=[];retire=[]
+            def publish_manifest(pair):
+                (_,path,raw,chunk),(_,manifests)=pair
+                (target,m),=manifests
+                _require(target==path and path.read_bytes()==raw)
+                old=json.loads(raw)
+                chunk.update(duration_ms=m["duration_ms"],bytes=m["bytes"])
+                srv.atomic_write_bytes(path,tr.dumps(m)+b"\n")
+                saved.append((path,raw))
+                if old.get("pool_generation") and old["pool_generation"]!=m["pool_generation"]:
+                    retire.append((old["pool_owner"],old["pool_generation"]))
             try:
-                for (_,path,raw,chunk),(_,manifests) in zip(prepared,results,strict=True):
-                    (target,m),=manifests
-                    _require(target==path and path.read_bytes()==raw)
-                    old=json.loads(raw)
-                    chunk.update(duration_ms=m["duration_ms"],bytes=m["bytes"])
-                    srv.atomic_write_bytes(path,tr.dumps(m)+b"\n")
-                    saved.append((path,raw))
-                    if old.get("pool_generation") and old["pool_generation"]!=m["pool_generation"]:
-                        retire.append((old["pool_owner"],old["pool_generation"]))
+                pairs=zip(prepared,results,strict=True)
+                if len(prepared)<4:
+                    for pair in pairs:publish_manifest(pair)
+                else:
+                    # _commit guarantees unique paths. Join even on failure before rollback.
+                    with ThreadPoolExecutor(4) as executor:
+                        list(executor.map(publish_manifest,pairs))
+                tr._elapsed(metrics,"manifest",tick)
+                tick=time.perf_counter()
                 self.index["updated_at"]=srv.now_iso()
                 content=tr.dumps(self.index)
                 srv.atomic_write_bytes(self.path,content)
                 self.original=content
+                tr._elapsed(metrics,"index",tick)
             except Exception:
                 for path,raw in reversed(saved):srv.atomic_write_bytes(path,raw)
                 raise
+            tick=time.perf_counter()
             if retire:
                 try:
-                    with self.pool._tx() as db:
+                    with writer.transaction(self.pool) as db:
                         db.executemany("DELETE FROM refs WHERE owner=? AND generation=?",retire)
-                except (OSError,ValueError,sqlite3.Error):
+                except (OSError,ValueError,sqlite3.Error,RuntimeError):
                     srv.LOG.warning("语料更新已提交，旧引用暂留",exc_info=True)
+            tr._elapsed(metrics,"retire",tick)
+            tick=time.perf_counter()
+        tr._elapsed(metrics,"close",tick)
 
 
 def handle(lib,book_id,req):
@@ -306,28 +336,35 @@ def handle(lib,book_id,req):
         keys=[tuple(c["key"]) for c in selected]
         _require(len(set(keys))==len(keys),"重复的语料位置")
         fetch_time=prepare_time=write_time=0.
+        metrics={}
+        prepared=[]
+        pending=set()
+        def flush():
+            nonlocal write_time
+            if not prepared:return
+            tick=time.monotonic()
+            review.publish(prepared,metrics)
+            write_time+=time.monotonic()-tick
+            prepared.clear()
+            pending.clear()
         for start in range(0,len(keys),32):
             batch=keys[start:start+32]
             tick=time.monotonic()
             downloaded=dict(zip(batch,review.fetch_rows(batch),strict=True))
             fetched=time.monotonic()
             fetch_time+=fetched-tick
-            prepared=[]
-            def flush():
-                nonlocal write_time
-                if not prepared:return
-                tick=time.monotonic()
-                review.publish(prepared)
-                write_time+=time.monotonic()-tick
-                prepared.clear()
             prior=write_time
             for key in dict.fromkeys(k[:2] for k in batch):
+                # A split chunk must read the previously published recipe.
+                if key in pending:flush()
                 choices=[c for c in groups[key] if tuple(c["key"]) in downloaded]
                 item=review.prepare_chunk(key,choices,downloaded)
                 if sum(p[0].size for p in prepared)+item[0].size>corpus_receive.GROUP_BYTES:flush()
                 prepared.append(item)
-            flush()
+                pending.add(key)
             prepare_time+=time.monotonic()-fetched-(write_time-prior)
-        return dict(updated=len(selected),fetch_sec=fetch_time,prepare_sec=prepare_time,write_sec=write_time)
+        flush()
+        return dict(updated=len(selected),fetch_sec=fetch_time,prepare_sec=prepare_time,write_sec=write_time,
+                    write_ms=metrics)
     except (OSError,ValueError,TypeError,KeyError,IndexError,sqlite3.Error) as exc:
         raise srv.ApiError(409,"更新中断，请重新检查。"+str(exc)[:180]) from exc

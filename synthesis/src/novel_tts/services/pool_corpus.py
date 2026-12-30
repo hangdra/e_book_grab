@@ -86,9 +86,14 @@ class PendingChunk:
             raise ValueError("无效逐句断点范围")
         own,gen=checkpoint_ids(scope,chapter,chunk,group_hash,config_key,sample_rate,fmt,bitrate)
         self.identity=dict(owner=own,generation=gen)
+        self.corrected_inputs={}
         self.info=dict(**self.identity,scope=scope,chapter=int(chapter),chunk=int(chunk),
                        group_hash=group_hash,config_key=config_key,rate=int(sample_rate),format=fmt,bitrate=bitrate)
         self.pool=get_pool(create=True)
+
+    def write_info(self,part_ident):
+        spoken=self.corrected_inputs.get(part_ident)
+        return dict(self.info,corrected_input=spoken) if spoken else self.info
 
     def get_any(self,part_ident):
         return self.pool.checkpoint_get(self.identity["owner"],self.identity["generation"],part_ident)
@@ -104,7 +109,7 @@ class PendingChunk:
         return self.pool.checkpoint_read(self.identity["owner"],self.identity["generation"],metadata)
 
     def put(self,part_ident,key,reuse_key,slot,pcm,seed=None,raw_peak=None,asset_id=None,soft=None):
-        return self.pool.checkpoint_put(self.info,part_ident,key,reuse_key,slot,pcm,seed,raw_peak,asset_id,soft)
+        return self.pool.checkpoint_put(self.write_info(part_ident),part_ident,key,reuse_key,slot,pcm,seed,raw_peak,asset_id,soft)
 
     def compose(self,parts,gain,count):
         return self.pool.checkpoint_compose(self.info,parts,gain,count)

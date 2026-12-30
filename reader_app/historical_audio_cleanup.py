@@ -21,7 +21,7 @@ from collections import OrderedDict
 
 from .server import ApiError, AUDIO_EXTENSIONS, _reader_pool_roots, atomic_write_bytes, is_within, read_json_file
 from . import historical_audio as history
-from .local_pool_migration import _groups, _safe_file, _json, _owner, MD5, KIND
+from .local_pool_migration import _safe_file, _json, _owner, MD5, KIND
 from .manage_catalog import reader_row
 from synthesis.src.novel_tts.services.identity import book_md5
 
@@ -301,21 +301,22 @@ def _proof(shelf,book,identity,scope_id):
                 m=_json(mp);fm,fa=state[mp]
                 if fm["stamp"] is None or _sha(mp)!=fm["sha256"]:raise ValueError("历史清单缺失或在核验中改变")
                 pinned=_declared_source(m,index,ch);chapter_pinned=chapter_pinned and pinned
-                rate,total,groups=_groups(m,ch,ck,index)
-                if ck["first"]!=end:sparse=True
+                from .book_audio_cleanup import _deletion_geometry
+                rate,total,groups=_deletion_geometry(m,ch,ck,index,pinned)
+                if ck["first"]!=end or len(groups)!=ck["count"]:sparse=True
                 end=ck["first"]+ck["count"]
                 vm=history._check_file(folder,ck,mp,ap,rate,total,m)
                 if vm is not None:
                     virtual+=1;owner=_owner(mp);generation=m.get("pool_generation");recipe=m["pool"]
                     if recipe.get("version")!=1 or not math.isfinite(float(recipe.get("gain"))) or float(recipe["gain"])<0:
                         raise ValueError("共享池旧块配方版本或增益无效")
-                    end=0
+                    sample_end=0
                     for i,p in enumerate(recipe.get("parts") or []):
                         aid=str(p.get("asset_id") or "");start=p.get("start");n=p.get("count")
                         if (not aid or type(start) is not int or type(n) is not int or
-                            start<end or n<=0 or start+n>total):
+                            start<sample_end or n<=0 or start+n>total):
                             raise ValueError("共享池资产 ID 或整数采样位置无效")
-                        end=start+n
+                        sample_end=start+n
                         checks.setdefault(aid,[]).append((n,rate))
                         expected.append((owner,generation,i,aid))
                     if not recipe.get("parts"):raise ValueError("共享池旧块没有有效资产")

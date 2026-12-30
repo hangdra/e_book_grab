@@ -816,6 +816,7 @@
     </div>
     <p class="hint">按书汇总所有已配置朗读服务的纠音和重合成记录。只更新已下载的句片，跳过本地改过的句子。全量核验请到单书的「朗读数据」中手动执行。</p>
     <div id="bookUpdateStatus" role="status"></div>
+    <small id="bookUpdateWriteTimes" hidden></small>
     <progress id="bookUpdateProgress" hidden></progress>
     <details id="bookUpdateIssues" hidden><summary></summary><div></div></details>
     <div id="bookUpdateList"></div>
@@ -823,10 +824,10 @@
 
   <section class="panel" id="panel-retired" hidden>
     <div class="toolbar">
-      <strong>准遗弃列表</strong><span id="retiredCount"></span>
+      <strong>准遗弃列表 · 无引用旧句</strong><span id="retiredCount"></span>
       <button class="btn" id="retiredRefresh">刷新</button>
     </div>
-    <p class="hint">分句录音按音频块中的原句位置计数。补合成或修复时另存的录音会单独列出。删除前会核对全库引用，删除时同步清理相关缓存。</p>
+    <p class="hint">清洗替换或阅读编辑后，原文未变的分句继续使用。这里只列出书库正文已不再引用的旧句。删除前会再次核对引用，保留共享音频。</p>
     <div id="retiredStatus" role="status"></div>
     <div id="retiredList"></div>
   </section>
@@ -1215,7 +1216,7 @@
       </section>
     </div>
     <section id="voicesHistoryPanel" hidden>
-      <div class="voices-hint">历史语料属于不同分句版本，与当前章节独立管理。只删除所选旧版本，保留其它音色、当前版本及被引用的共享资产。</div>
+      <div class="voices-hint">清洗替换后，仍可复用的分句计入当前语料。无引用旧句请到<a href="/manage#retired" target="_blank" rel="noopener">准遗弃列表</a>逐句预览。此处仅管理独立历史版本。</div>
       <div id="voicesHistoryList"></div>
     </section>
     <div class="sync-progress" id="voicesProgress" hidden>
@@ -6719,6 +6720,7 @@
     }
     function scan(){return run(async()=>{
       unavailable.clear();warnings.clear();
+      $('#bookUpdateWriteTimes').hidden=true;
       plans.clear();list.replaceChildren();controls();errors=0;issues.hidden=true;issues.lastElementChild.replaceChildren();
       status.textContent='正在读取书架和服务列表…';bar.hidden=true;
       const data=await api('/api/library/state?directory=1');
@@ -6746,6 +6748,11 @@
       if(!picked.length||!confirm('确认下载并覆盖 '+picked.length+' 本书的 '+total+' 个本地句片？已成功的更新会保留。'))return;
       run(async()=>{
         let done=0,failed=0,network=0,prepare=0,write=0;
+        const detail=$('#bookUpdateWriteTimes'),totals={};
+        detail.hidden=true;
+        const labels={lock:'等待书库锁',guard:'版本复核',persist_group_blob_read_wall_ms:'读取音频包',
+          persist_sql_begin_wall_ms:'开启事务与等锁',persist_sql_work_wall_ms:'数据库读写',
+          persist_sql_commit_wall_ms:'数据库提交',manifest:'分块清单',index:'整书索引',retire:'旧引用释放',close:'关闭连接'};
         const times=()=>network+prepare+write?' · 下载 '+network.toFixed(1)+' 秒 · 校验整理 '+prepare.toFixed(1)+' 秒 · 写入 '+write.toFixed(1)+' 秒':'';
         for(const p of picked){
           if(stopped)break;
@@ -6757,12 +6764,19 @@
           for(const [source,items] of jobs){
             if(stopped)break;
             try{
-              for(let i=0;i<items.length&&!stopped;i+=32){
+              const batchSize=128;
+              for(let i=0;i<items.length&&!stopped;i+=batchSize){
                 progress('正在更新《'+p.book.name+'》 · '+source.name+times(),done,total);
-                const batch=items.slice(i,i+32).map(({key,old,generation,pack})=>({key,old,generation,pack}));
+                const batch=items.slice(i,i+batchSize).map(({key,old,generation,pack})=>({key,old,generation,pack}));
                 const r=await post(p.book,'apply',{...source.params,scope:source.data.scope,items:batch});
                 if(r.updated!==batch.length)throw Error('提交数量不符');
                 network+=r.fetch_sec||0;prepare+=r.prepare_sec||0;write+=r.write_sec||0;
+                if(r.write_ms){
+                  for(const k of Object.keys(labels))totals[k]=(totals[k]||0)+(r.write_ms[k]||0);
+                  detail.textContent='累计写入明细 · '+Object.keys(labels).sort((a,b)=>totals[b]-totals[a])
+                    .map(k=>labels[k]+' '+(totals[k]/1000).toFixed(2)+' 秒').join(' · ');
+                  detail.hidden=false;
+                }
                 done+=r.updated;
                 progress('已覆盖《'+p.book.name+'》'+times(),done,total);
               }

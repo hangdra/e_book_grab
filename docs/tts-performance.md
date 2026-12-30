@@ -271,7 +271,7 @@ flowchart TD
 
 **调用与数据**　以下服务路径相对 `synthesis/src/novel_tts/services/`。在 `library._save_chunk` 完成发布后，`sense_check.on_publish` 只调度后台任务。手选检测经 `api/reader.py` 中的 `POST /api/v1/reader/sense` 提交书籍与音色对。单个后台线程按章读取清单，用 `asset_pool.AssetPool._read_asset` 验证音频，识别器使用 CPU 两线程。应读文本优先取 `segments.n_text`，两侧做 NFKC、大小写折叠并仅保留字母和数字。`sense_check.matches` 对不同字取 pypinyin 全部带调读音与补充读音的并集，双方有交集即通过，包括生僻读音。`_optional_er` 允许省略汉字后的儿化尾音，按前后字排除儿童、儿子、女儿等用法。其他漏字、增字、未知读音和不同的非汉字不会通过同音规则。自检、重合成复检和差异高亮使用同一读音规则。识别结果不能证明音色、语调或发音全部正确。
 
-共享池 SQLite 新增 `sense_checks`，记录位置、资产和状态，疑似项另存应读、识别文本和重合成依据。GET 同一路径按当前引用统计并分页，每页 50 条。旧疑似项通过 `_VERDICT` 对保存文本只读复判，同音项计入通过并排除在全选和提交范围之外，无需重跑识别。已排队、运行中或待发布的请求不变。跨页全选取得当前筛选下可提交的令牌快照，已排队项不会重复提交。人工放行只更新检查状态。重合成沿用 `quality_regen.run_pending` 与现有生成锁，批任务中在尾部执行。新清单带 `sense_config`，旧清单按原任务参数恢复配置并核对断点摘要及句片哈希。新候选先检查 PCM，再经 SenseVoice 校验，成功后使用原有 prepared 发布恢复流程。其他引用不随本次操作改变。后台扫描队列在进程退出时丢失，可重新选书续查，已提交的检查结果保留。关闭自动检查只影响之后发布的块。
+共享池 SQLite 新增 `sense_checks`，记录位置、资产和状态，疑似项另存应读、识别文本和重合成依据。GET 同一路径按当前引用统计并分页，每页 50 条。旧疑似项通过 `_VERDICT` 对保存文本只读复判，同音项计入通过并排除在全选和提交范围之外，无需重跑识别。已排队、运行中或待发布的请求不变。跨页全选取得当前筛选下可提交的令牌快照，已排队项不会重复提交。人工放行只更新检查状态。重合成沿用 `quality_regen.run_pending` 与现有生成锁，批任务运行时提交的独立请求在批次写入终态后由独立线程按请求范围执行。新清单带 `sense_config`，旧清单按原任务参数恢复配置并核对断点摘要及句片哈希。新候选先检查 PCM，再经 SenseVoice 校验，成功后使用原有 prepared 发布恢复流程。其他引用不随本次操作改变。后台扫描队列在进程退出时丢失，可重新选书续查，已提交的检查结果保留。关闭自动检查只影响之后发布的块。
 
 **验证与限制**　使用系统临时数据目录，运行 `python -m unittest discover -s tests -t . -v -p test_quality_review.py` 和同入口的 `test_sense_ui.py`。临时 WAV 与模拟识别覆盖旧配置恢复、原音试听、放行、失败保持原音、仅替换选中片和重扫去重。Chromium 随机回环端口模拟 51 条，跨页放行一条后重合成请求精确包含其余 50 条。隔离安装 sherpa-onnx 2.0.4，使用本机 Huihui Desktop 合成 22050 Hz 的“今天天气很好，我们一起去公园散步。”，本机 int8 模型识别文字匹配，去掉“一起”的对照不匹配。未验证真实书库、GPU 重合成、长时间 CPU 吞吐或误报率。后续应以授权标注样本分别统计漏字、重复和同音误报，评估字典中罕见读音对复核量的影响。
 
@@ -316,7 +316,7 @@ flowchart TD
  B -->|是| D{词典通过校验吗}
  D -->|否| E[拒绝启动并提示修改]
  D -->|是| D1[优先保护本书合格词及上下文规则命中位置]
- D1 --> F[先扫描全部待合成块并完成替换映射]
+ D1 --> F[按章节、块、句、片核对断点，只替换缺失位置]
  F --> G[按实际朗读文本计算句片键并合成]
  G --> H[保存原文与合成输入]
  I[独立纠音自检页] --> J[多选书籍与音色，按组合查询并合并清单]
@@ -373,7 +373,7 @@ synthesis/web/batch.html 的「纠音替换（合成前）」默认关闭，只�
 
 外部数据来自 [@aiti-ai/tts-polyphone 0.2.18](https://registry.npmjs.org/@aiti-ai/tts-polyphone/-/tts-polyphone-0.2.18.tgz)，核对 npm SHA-512 后从 defaults.mjs 提取，services/tts_polyphone.json 保存 MIT 许可及全部规则。GET /api/v1/reader/pronunciation/library 可查看。Rewriter 按上游顺序应用 177 条文字和 19 条正则规则。另有 5 条实验规则只展示。该词库用于生成目标文字与勾选纠音的新批次，不回写已发布录音。
 
-POST /api/v1/reader/batch/job 携带 pronounce_rules 快照。library._run_batch 在开始推理前调用 services/pronunciation.py 的 prepare，为本批待合成块生成映射和命中句数。synth.synthesize_groups 与 synthesize_groups_streaming 在注入标记前使用映射，保留原始 groups。清单的 raw_text、sentence_text、md5 对应原文，n_text 对应实际朗读输入。quality_review._part_plan 复验原文及实际输入生成的既有键。已发布块仍按原有规则跳过，编辑词典不会覆盖现有录音。
+POST /api/v1/reader/batch/job 携带 pronounce_rules 快照。library._run_batch 按书籍调用 pronunciation.compile_rules，synth.synthesize_groups_streaming 按句片位置核对同一配置的断点后应用规则。保留原始 groups，历史已纠音的断点必须通过原键校验，规则不匹配时报告错误并保留原音。清单的 raw_text、sentence_text、md5 对应原文，n_text 对应实际朗读输入。quality_review._part_plan 复验原文及实际输入生成的既有键。已发布块仍按原有规则跳过，编辑词典不会覆盖现有录音。
 
 独立检查按当前词典重新识别命中片段，不写普通分句自检的结果。停止后结束当前请求，关闭页面不保留检测进度。这里比较识别文字的读音集合，无法直接测量声调，出现生僻多音或长度不符时建议人工试听。后续可增加跨设备词典同步和多次检查记录。
 
@@ -391,7 +391,10 @@ pronunciation.html 的「忽略当前改字」保存成功后在当前页面执�
 
 ```mermaid
 flowchart TD
- A[分句并应用可选纠音词典] --> B[批量合成新录音]
+ S[所选书籍、章节和未完成分块] --> P{当前句片有匹配断点吗}
+ P -->|已完成| R[只引用原音参与拼接]
+ P -->|缺失且在选择范围内| A[应用可选纠音词典]
+ A --> B[批量合成新录音]
  B --> C{启用分句自检吗}
  C -->|是| D{SenseVoice 与朗读文本匹配吗}
  C -->|否| E{音频质检通过吗}
@@ -405,11 +408,28 @@ flowchart TD
  F -->|没有| I[记入失败清单，跳过该片]
  G -->|没有| I
  E -->|通过| J[保存片段，整块就绪后发布]
+ R --> J
+ J --> K[写入本批终态，不追加整块自检]
+ K --> L{期间另有手工提交吗}
+ L -->|有且正常收尾| M[独立线程只执行该请求的 nonce 集合]
+ L -->|没有或已停止| N[释放合成槽位，保留历史队列]
 ```
+
+**增量范围与进度（2026-12-31，现行）**　定位到 synthesis/src/novel_tts/services 下的 library._run_contexts、synth.synthesize_groups_streaming 和 failure_store.resolve_chunk。已发布块直接跳过。未完成块内按配置、原文摘要、句和片序号核对断点，同文的不同位置分别处理。只统计缺失位置的纠音命中，复用音频不进识别与音频质检。整块发布后只核销本次新生成位置的失败记录，指定失败重试按选择的记录核销。未完成的慢速择优仍属于缺口。输入长度上限及拒绝策略不变。
+
+| 场景 | 执行与验收 |
+|---|---|
+| 本批自动重试 | GET /api/v1/reader/batch/job 的 retry_phase 为 retry 时，批量页显示 retry_total、硬失败及慢速待处理数、已处理差额和尝试次数。 |
+| 独立分句或质检重生成 | sense_check.act 和 quality_regen.queue 提交明确位置。review_coord 在批次收尾前冻结请求，quality_regen.run_pending 仅恢复、领取及发布所传 nonce。GET /api/v1/reader/batch/regeneration-progress 只统计当前或最近一次独立请求的成功、失败与剩余，待发布仍计入剩余。 |
+| 中断或历史积压 | 新批次不接管 queued、running、prepared，也不清除旧数据。生成槽位空闲时可显式继续选中记录。关机前仍保留全局未发布安全检查。 |
+
+**断点兼容（2026-12-31）**　asset_pool.AssetPool 启动时用 CREATE TABLE IF NOT EXISTS 增加 pending_readings。pool_corpus.PendingChunk.write_info 仅对实际改字的句片传入朗读文本，按 owner、generation、sentence、part 与 pending_parts 同事务保存。原始音频与旧断点不回填。续传时先校验保存的朗读输入和原片段键，关闭或修改词典仍可沿用已保存的读法。正常发布释放断点时由外键级联释放辅助记录。旧版只有哈希的纠音片段如无法匹配，停止并提示核对原规则，不覆盖旧音。
+
+**验证及边界**　临时 SQLite、模拟引擎和模拟识别执行 python -m unittest discover -s tests -t . -v -k test_durable_synth_checkpoint。100 句同文每句 100 字，预存前 99 句，只对最后一句执行一次纠音、推理、识别和质检。另一用例核对历史三种状态均不被本次领取。第三例先纠音再关闭词典续传，旧录音资产 ID 不变，断点释放后辅助记录为零。三例通过。node tests/test_batch_dashboard.js 的 18 项检查通过，其中重生成示例共 10 片、剩余 3 片、已尝试 14 次，显示已处理 7 片。未实测真实 GPU 与长时任务，后续可用隔离书库核对大队列下的进度轮询开销。
 
 `synthesis/web/batch.html` 在启动前提交 `POST /api/v1/reader/batch/job`。分句自检 `sense_after` 默认关闭。两个额外重试次数 `sense_retries`、`qc_retries` 分别默认 1 和 3，可填 0 至 20 的整数，运行中锁定。旧版在发布后扫描全书、运行中修改开关的流程已停用。复用的历史录音可从分句自检页检查。
 
-`library._run_batch` 先调用 `pronunciation.prepare`。在 `synth.synthesize_groups_streaming` 的 `deliver_window` 中，`sense_check.recognize_many` 先核对该窗口新录音，再让匹配的片段进入 `quality.check_audio`。重试生成的新录音重复这一顺序。每个句片的失败账本用 `sense_failures` 分离两类消耗，某一项用尽即停止该片。批量页慢速超标同样受质检上限约束，不再超限追加 Qwen 单条补救。引擎图容量不足时的同种子恢复仍属原生成步骤。独立人工复核沿用原流程。
+`library._run_batch` 只编译本批词典。在 `synth.synthesize_groups_streaming` 的 `deliver_window` 中，`sense_check.recognize_many` 先核对该窗口新录音，再让匹配的片段进入 `quality.check_audio`。重试生成的新录音重复这一顺序。每个句片的失败账本用 `sense_failures` 分离两类消耗，某一项用尽即停止该片。批量页慢速超标同样受质检上限约束，不再超限追加 Qwen 单条补救。引擎图容量不足时的同种子恢复仍属原生成步骤。独立人工复核沿用原流程。
 
 `library._save_batch` 保存纠音命中句数、SenseVoice 不通过次数和质检失败次数。页面在运行时限频记录变化，结束时汇总。后两项按实际失败尝试累计，含后来重试成功的录音。自检未通过不计入音频质检失败。自动关机仍需 `shutdown_completion.verify_qc_skips` 核对失败凭据，自检失败不能当作音频质检耗尽的凭据。
 

@@ -126,16 +126,21 @@ def _not_sync_pending(db):
             if _has_sync(db) else "")
 
 
-def resolve_chunk(path: Path, book_id: str, variant: str, chapter: int, first: int, sentences: list[str]):
+def resolve_chunk(path: Path, book_id: str, variant: str, chapter: int, first: int, sentences: list[str], *, generated=None):
+    if generated is not None and not generated:return 0
     # Resolve only exact raw sentence occurrences in an actually published
     # successful block, never merely on a retry request. All its parts passed.
     db=_connect(path)
     if db is None:return 0
     with closing(db) as db, db:
-        rows=db.execute("""SELECT id,sentence_index,raw_text FROM failures
+        rows=db.execute("""SELECT id,sentence_index,part_index,raw_text FROM failures
           WHERE book_id=? AND variant_id=? AND chapter=? AND status='unresolved'
           AND sentence_index>=? AND sentence_index<?"""+_not_sync_pending(db),(book_id,variant,chapter,first,first+len(sentences))).fetchall()
-        ids=[r["id"] for r in rows if r["raw_text"]==str(sentences[r["sentence_index"]-first])]
+        ids=[]
+        for r in rows:
+            i=r["sentence_index"]-first
+            if generated is not None and (i,r["part_index"]) not in generated:continue
+            if r["raw_text"]==str(sentences[i]):ids.append(r["id"])
         db.executemany("UPDATE failures SET status='resolved',resolved_at=?,resolution='synthesized' WHERE id=? AND status='unresolved'",
                        [(_now(),i) for i in ids])
         return len(ids)

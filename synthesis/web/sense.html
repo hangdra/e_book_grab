@@ -210,6 +210,10 @@ function render(rows){
     if(!locked)actions.append(button('合格，放行',async()=>{
       await api('',{action:'approve',tokens:[r.token]});selected.delete(r.token);await reload();
     }));
+    if(locked&&r.resumable)actions.append(button('继续此片',async()=>{
+      await api('',{action:'regenerate',tokens:[r.token]});
+      await reload();
+    }));
     if(!locked&&r.can_regen){
       const redo=button('重合成此片',()=>regenerate([r.token]));
       redo.className='primary';actions.append(redo);

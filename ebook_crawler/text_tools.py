@@ -212,10 +212,16 @@ def run(service, action, payload):
                     backup = service._backup_before_preprocess([book])
                     if not backup:
                         raise ApiError("无法创建备份，未替换。", 500)
+                    shelf = getattr(service, "reader_shelf", None)
+                    if shelf:
+                        from reader_app import edit_audio
+                        bridge = edit_audio.before_cleaning(shelf, key)
                     service.db.save_chapter_cleaning_results(
                         key, changes, history_rule=(payload.get("mode", "literal"),
                                                     payload["pattern"], payload.get("replacement", "")))
                     info["simplified_invalidated"] = service._invalidate_simplified(key)
+                    if shelf and bridge:
+                        edit_audio.after_cleaning(shelf, key, bridge)
                     info["backup_dir"] = backup.relative_to(service.data_dir).as_posix()
         results.append(dict(book_id=key, name=book["title"], **info))
     return {"results": results}

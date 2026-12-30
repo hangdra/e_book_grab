@@ -17,6 +17,30 @@ class CanonicalBookTests(TestCase):
         self.service.auto_translate_on_complete=False
         self.addCleanup(self.service.shutdown)
 
+    def test_audio_update_guard_uses_current_header(self):
+        import json
+        from reader_app import audio_updates as u
+        from reader_app.shelf import Shelf
+
+        svc=self.service
+        snap=svc.canonical_import("第一章 山中\n    甲说。乙答。","测试")
+        key=snap["work_id"]
+        shelf=Shelf(self.root/"reader",canonical_service=svc)
+        folder=shelf.resolve_audio(shelf.get_book_raw(key))
+        folder.mkdir(parents=True,exist_ok=True)
+        index=dict(book_id="test",variant_id="v",book_md5=snap["book_md5"],chapters=[])
+        (folder/"index.json").write_bytes(json.dumps(index).encode())
+        args=dict(service_id="fixture",voice_key=u.tr.owner_for(folder))
+        with patch.object(shelf,"_service_raw",return_value=dict(url="http://127.0.0.1:32101")), \
+             patch.object(u.srv,"_pool_backend",return_value=(None,)), \
+             patch.object(svc,"canonical_snapshot",side_effect=AssertionError("unexpected full book parse")):
+            review=u.Review(shelf,key,args)
+            self.assertEqual(review.current,snap["book_md5"])
+            with shelf.lock:review.guard()
+        svc.canonical_commit(key,snap["revision"],snap["text"].replace("乙答","乙说"))
+        with shelf.lock,self.assertRaises(u.srv.ApiError):
+            review.guard()
+
     def test_reader_content_checks_revision_before_loading_body(self):
         from reader_app.shelf import Shelf
 

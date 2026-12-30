@@ -438,7 +438,7 @@ class ManualQualityTests(QualityIssueTests):
                 dup=self.client.post("/api/v1/reader/batch/quality-issues/regenerate",json={"items":[dict(id=original["id"],token=original["regenerate_token"])]})
                 self.assertEqual(dup.status_code,200,dup.text);self.assertEqual(dup.json()["queued_count"],0)
                 stage[0]="bad"
-                quality_regen.run_pending(self.lib)
+                quality_regen.run_pending(self.lib,nonces=ledger.regen_requests[-1][1])
                 self.assertEqual(history()["regenerate_status"],"failed")
                 self.assertTrue(calls);self.assertTrue(all("Slow" in text for text,seed in calls))
                 current=self.pc.read_manifest(self.lib.chunk_manifest_path(self.book,self.variant,0,0))
@@ -446,7 +446,7 @@ class ManualQualityTests(QualityIssueTests):
                 self.assertEqual([p["asset_id"] for p in current["pool"]["parts"]],old_parts)
                 enqueue();stage[0]="good";calls.clear()
                 with patch.object(self.lib,"_write_summary",side_effect=OSError("injected publication crash")):
-                    quality_regen.run_pending(self.lib)
+                    quality_regen.run_pending(self.lib,nonces=ledger.regen_requests[-1][1])
                 self.assertEqual(len(calls),1);self.assertEqual(history()["regenerate_status"],"running")
                 now=self.pc.read_manifest(self.lib.chunk_manifest_path(self.book,self.variant,0,0))
                 self.assertNotEqual(now["pool_generation"],old["pool_generation"])
@@ -454,7 +454,7 @@ class ManualQualityTests(QualityIssueTests):
                 self.assertEqual(new_parts[0],old_parts[0]);self.assertEqual(new_parts[2],old_parts[2]);self.assertNotEqual(new_parts[1],old_parts[1])
                 self.assertTrue(pool.has_owner(old["pool_owner"],old["pool_generation"]))
                 calls.clear()
-                quality_regen.run_pending(self.lib)
+                quality_regen.run_pending(self.lib,nonces=ledger.regen_requests[-1][1])
                 self.assertFalse(calls);self.assertEqual(history()["regenerate_status"],"succeeded")
                 self.assertFalse(pool.has_owner(old["pool_owner"],old["pool_generation"]))
                 self.assertTrue(pool.has_owner(now["pool_owner"],now["pool_generation"]))
@@ -643,7 +643,7 @@ class ManualQualityTests(QualityIssueTests):
                     url_run=api+"?failed_only=true&run_id="+submission.json()["run_id"]
                     self.assertEqual(self.client.get(url_run).json()["regen"]["done"],0)
                     with patch.object(sc,"recognize",return_value=heard) as detector:
-                        quality_regen.run_pending(self.lib)
+                        quality_regen.run_pending(self.lib,nonces=ledger.regen_requests[-1][1])
                     self.assertEqual(detector.call_count,2 if want=="failed" else 1)
                     finished=self.client.get(url_run).json()
                     self.assertEqual(finished["regen"]["done"],1)
@@ -714,6 +714,8 @@ class ManualQualityTests(QualityIssueTests):
         from novel_tts.services import quality_regen
         original_run=quality_regen.run_pending
         def regen(*args,**kw):
+            self.assertEqual(batch["status"],"done")
+            self.assertIsNot(threading.current_thread(),th)
             stage[0]="regen";return original_run(*args,**kw)
         with (patch.object(self.synth,"_engine_for",return_value=engine),
               patch.object(self.synth.quality,"check_audio",side_effect=qc),
@@ -750,6 +752,10 @@ class ManualQualityTests(QualityIssueTests):
                 if th.is_alive():stop.set();th.join(5)
             self.assertFalse(th.is_alive());self.assertEqual(errors,[])
             self.assertEqual(batch["status"],"done",batch)
+            for _ in range(500):
+                if not self.lib.generation_slot_reserved():break
+                threading.Event().wait(.01)
+            self.assertFalse(self.lib.generation_slot_reserved())
             self.assertEqual(len([x for x in calls if x[0]=="normal"]),4,calls)
             self.assertEqual(len([x for x in calls if x[0]=="regen"]),1,calls)
             self.assertIn("Slow",calls[-1][1])
@@ -806,12 +812,12 @@ class ManualQualityTests(QualityIssueTests):
                 response=self.client.post("/api/v1/reader/batch/quality-issues/regenerate",
                                          json={"items":[dict(id=row["id"],token=row["regenerate_token"])]})
                 self.assertEqual(response.status_code,200,response.text)
-                stop.set();quality_regen.run_pending(self.lib,stop.is_set)
+                stop.set();quality_regen.run_pending(self.lib,stop.is_set,nonces=ledger.regen_requests[-1][1])
                 self.assertEqual(calls,[]);self.assertEqual(history()["regenerate_status"],"queued")
-                stop.clear();quality_regen.run_pending(self.lib,stop.is_set)
+                stop.clear();quality_regen.run_pending(self.lib,stop.is_set,nonces=ledger.regen_requests[-1][1])
                 self.assertTrue(stop.is_set());self.assertEqual(history()["regenerate_status"],"queued")
                 self.assertEqual(self.cp.get_any((1,0))["asset_id"],old)
-                pause[0]=False;stop.clear();quality_regen.run_pending(self.lib,stop.is_set)
+                pause[0]=False;stop.clear();quality_regen.run_pending(self.lib,stop.is_set,nonces=ledger.regen_requests[-1][1])
                 self.assertEqual([seed for _,seed in calls],[43,44])
                 self.assertEqual(history()["regenerate_status"],"succeeded")
                 self.assertNotEqual(self.cp.get_any((1,0))["asset_id"],old)
