@@ -139,6 +139,99 @@ class LiveSynthTest(unittest.TestCase):
         self.assertEqual(result["failed"],1)
         self.assertEqual(result["ready"],1)
 
+    def test_mixed_window_empty_spoken_groups_never_abort_normal_groups(self):
+        punctuation={0:"……",5:"！！！",11:"？！",19:"——",30:"。"}
+        texts=[punctuation.get(i,chr(0x4e00+i)+"测试。") for i in range(32)]
+        done={};failed={}
+        result=self.live.live_synthesize(texts,self.voice,
+            on_result=lambda i,r:done.update({i:r}),
+            on_failed=lambda i,d:failed.update({i:d}),**self.options)
+        self.assertEqual((result["ready"],result["failed"],result["missing"]),(27,5,0))
+        self.assertEqual(set(failed),set(punctuation))
+        self.assertTrue(all(d["reason"]=="empty_spoken_text" and d["attempts"]==0 for d in failed.values()))
+        self.assertEqual(set(done),set(range(32))-set(punctuation))
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(set(self.calls[0][0]),{texts[i] for i in done})
+        self.assertTrue(all(r.pool_recipe and len(self.live.live_audio(r))==r.sample_count for r in done.values()))
+        self.assertFalse(any(self.live.live_lookup(t,self.voice,**self.options) for t in punctuation.values()))
+        self.assertEqual(self.corpus.get_pool().stats()["pending_refs"],0)
+        from contextlib import closing
+        with closing(self.live._connect()) as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM live_recipes").fetchone()[0],27)
+
+    def test_all_empty_spoken_groups_no_pool_or_gpu(self):
+        failed=[]
+        r=self.live.live_synthesize(["……","？","——"],self.voice,
+            on_failed=lambda i,d:failed.append((i,d)),**self.options)
+        self.assertEqual((r["ready"],r["failed"],r["missing"]),(0,3,0))
+        self.assertEqual([i for i,d in failed],[0,1,2])
+        self.assertTrue(all(d["reason"]=="empty_spoken_text" for i,d in failed))
+        self.assertEqual(self.calls,[])
+        self.assertIsNone(self.corpus.get_pool())
+
+    def test_live_metadata_publish_failure_only_one_group_and_retry_checkpoint(self):
+        import sqlite3
+        from contextlib import closing
+        connect=self.live._connect
+        fault=[True]
+        def fail_first_publish(create=False):
+            if create and fault[0]:
+                fault[0]=False
+                # pool.publish already committed refs; no live metadata yet.
+                raise sqlite3.OperationalError("isolated injected live metadata transaction fault")
+            return connect(create)
+        texts=["甲测试。","乙测试。","丙测试。"]
+        ready={};failed={}
+        with patch.object(self.live,"_connect",side_effect=fail_first_publish),self.assertLogs(self.live.logger,level="WARNING"):
+            out=self.live.live_synthesize(texts,self.voice,
+                on_result=lambda i,r:ready.update({i:r}),
+                on_failed=lambda i,d:failed.update({i:d}),**self.options)
+        self.assertEqual((out["ready"],out["failed"],out["missing"]),(2,1,0))
+        i=next(iter(failed))
+        self.assertEqual(failed[i]["reason"],"live_publish_failed")
+        self.assertEqual(set(ready),{0,1,2}-{i})
+        pool=self.corpus.get_pool()
+        self.assertEqual(pool.stats()["pending_refs"],1)
+        with closing(self.live._connect()) as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM live_recipes").fetchone()[0],2)
+        self.calls.clear()
+        retried=[]
+        r=self.live.live_synthesize([texts[i]],self.voice,on_result=lambda _,value:retried.append(value),**self.options)
+        self.assertEqual(r["ready"],1)
+        self.assertEqual(self.calls,[]) # exact checkpoint, no duplicate generation
+        self.assertEqual(pool.stats()["pending_refs"],0)
+        self.assertEqual(pool.stats()["references"],3)
+        self.assertEqual(len(self.live.live_audio(retried[0])),retried[0].sample_count)
+        with closing(self.live._connect()) as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM live_recipes").fetchone()[0],3)
+
+    def test_live_compose_failure_isolated_formal_error_propagates(self):
+        cls=self.corpus.PendingChunk
+        compose=cls.compose
+        fault=[True]
+        def fail_first_compose(checkpoint,*args,**kwargs):
+            if fault[0]:
+                fault[0]=False
+                raise ValueError("isolated injected recipe assembly fault")
+            return compose(checkpoint,*args,**kwargs)
+        texts=["甲字。","乙字。","丙字。"]
+        ready={};failed={}
+        with patch.object(cls,"compose",fail_first_compose),self.assertLogs("novel_tts.services.synth",level="WARNING"):
+            result=self.live.live_synthesize(texts,self.voice,
+                on_result=lambda i,r:ready.update({i:r}),
+                on_failed=lambda i,d:failed.update({i:d}),**self.options)
+        self.assertEqual((result["ready"],result["failed"],result["missing"]),(2,1,0))
+        i=next(iter(failed))
+        self.assertEqual(failed[i]["reason"],"live_recipe_assemble_failed")
+        self.assertEqual(self.corpus.get_pool().stats()["pending_refs"],1)
+        self.calls.clear()
+        self.assertEqual(self.live.live_synthesize([texts[i]],self.voice,**self.options)["ready"],1)
+        self.assertEqual(self.calls,[])
+        self.assertEqual(self.corpus.get_pool().stats()["pending_refs"],0)
+        fault[0]=True
+        with patch.object(cls,"compose",fail_first_compose),self.assertRaisesRegex(ValueError,"injected recipe assembly"):
+            self.synth.synthesize_groups_streaming([["正式书测试。"]],self.voice,
+                auto_markup=False,sampling={"seed":42},partial_dir=self.root/"formal"/"partial",
+                group_keys=[(0,0)],checkpoint_factory=lambda *a:self.corpus.pending_chunk(*a,fmt="wav",bitrate=0),
+                on_group=lambda *a:None)
+
     def test_stop_durable_and_retire_only_live_refs(self):
         self.enterContext(patch.object(self.synth,"settings",replace(self.synth.settings,batch_size=2)))
         out=[]

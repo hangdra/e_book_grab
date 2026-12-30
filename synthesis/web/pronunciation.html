@@ -1,0 +1,623 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>纠音自检</title>
+<style>
+*{box-sizing:border-box}body{background:#f5f6f1;color:#203b35;font:15px/1.6 system-ui;margin:24px auto;padding:0 16px;max-width:1080px}
+header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}h1{margin-right:auto;font-size:26px}
+a,summary,b{color:#176757}details,section,article{background:white;border:1px solid #d6dfda;border-radius:12px;padding:16px;margin-bottom:12px}
+button,select,textarea{font:inherit;border:1px solid #bbcfc7;border-radius:7px;background:white;color:inherit;padding:7px 12px;max-width:100%}
+button,summary{cursor:pointer}button:disabled{opacity:.55;cursor:default}.primary{background:#176757;color:white}textarea{width:100%;margin-bottom:10px}
+p{margin:6px 0;overflow-wrap:anywhere}small{color:#58726d}audio{max-width:100%}#msg{position:sticky;top:0;padding:10px;background:#edf3e9;z-index:1}
+mark{border-radius:4px;padding:1px 2px;background:#ffe0a2;color:#693700;font-weight:bold}
+mark.target{background:#b4f1d4;color:#074e38}article .row{margin-top:12px}
+article .row .redo{margin-left:auto}
+.itemHeading{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.ordinal{margin-left:auto;font-variant-numeric:tabular-nums;color:#176757;background:#edf5f1;border-radius:6px;padding:1px 9px;white-space:nowrap}
+input,progress{accent-color:#176757}
+#books{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:8px;max-height:200px;overflow:auto;margin:12px 0}
+#books label{overflow-wrap:anywhere;cursor:pointer}
+#books input{width:17px;height:17px;vertical-align:middle}
+#attempts{font:inherit;width:4em;padding:6px;border:1px solid #bbcfc7;border-radius:7px}
+#batchTools{margin:12px 0;border-top:1px solid #d6dfda;padding-top:12px}
+#batchBar,#scanBar{display:block;width:100%;height:14px}
+#scanProgress{background:#edf3e9;padding:10px 14px;border-radius:10px;font-variant-numeric:tabular-nums}
+#scanProgress.active{position:sticky;top:0;z-index:2;box-shadow:0 3px 12px #203b3515}
+#scanProgress.active + #msg{position:static}
+#scanTitle{margin-right:auto}
+#scanGroups{margin:8px 0 0;padding:6px 10px;max-height:24vh;overflow:auto}
+#scanGroups p{border-top:1px solid #d6dfda;padding-top:5px}
+#scanGroups .current{color:#176757;font-weight:600}
+article:has(.pick:checked){border-color:#268376;background:#f6fffb}
+main{overflow-anchor:none;display:flow-root}
+.pick{width:18px;height:18px;cursor:pointer;margin:0 4px 0 0}
+article .adopt:not([hidden]){display:block;margin:8px 0 0 auto}
+.listen{margin-top:12px;color:#176757;font-weight:bold}
+.listen audio{display:block;width:min(100%,420px);margin-top:4px}
+@media(max-width:520px){article .row{gap:4px}article .row button{padding:7px 5px;font-size:13px}}
+.checks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:14px 0}
+.checks a{display:block;text-decoration:none;background:white;color:#176757;border:1px solid #d6dfda;border-radius:12px;padding:12px 16px}
+.checks strong{font-size:17px}
+.checks small{display:block;margin-top:3px}
+.checks a[aria-current]{background:#e5f4ed;border-color:#176757;box-shadow:inset 0 3px #176757}
+.checks a:hover,.checks a:focus-visible{outline:2px solid #358274;outline-offset:1px}
+@media(max-width:520px){.checks a{padding:10px}.checks small{font-size:13px}}
+</style>
+<header><h1>纠音自检</h1><a href="batch">批量合成</a><a href="corpus">语料管理</a></header>
+<nav class="checks" aria-label="自检类型">
+<a href="sense"><strong>分句自检</strong><small>逐句核对录音，复核漏读、多读和错读</small></a>
+<a href="pronunciation" aria-current="page"><strong>纠音自检</strong><small>按词典查找读音问题，试听并批量纠音</small></a>
+</nav>
+<details id="external"><summary>外部词库 · tts-polyphone 0.2.18 · 启用 196 条，实验区 5 条仅供查看</summary>
+<pre id="library" style="white-space:pre-wrap;max-height:360px;overflow:auto"></pre></details>
+<details><summary id="passTitle">合格列表 · 仅当前书籍</summary>
+<label>编辑书籍 <select id="book" aria-label="合格列表所属书籍"></select></label>
+<p>每行一个原词，不填写替换字。合格项优先于本地和外部词典，后续检查和合成跳过这些改字。上下文规则按整行保留或移除。</p>
+<textarea id="passed" rows="7" placeholder="沐猴冠"></textarea>
+<div class="row"><button id="savePassed" class="primary">保存合格列表</button><button id="reloadPassed">重新加载</button></div></details>
+<details><summary>本地纠音词典 · 编辑合成前替换规则（优先于外部词库）</summary>
+<p>每行一个词组，原词 = 朗读替身。仅支持等长汉字，优先匹配长词。保存到当前浏览器，供后续勾选纠音的批次使用。</p>
+<textarea id="rules" rows="9"></textarea>
+<div class="row"><button id="save" class="primary">保存词典</button><button id="reset">加载默认词典</button></div></details>
+<section><div class="row"><button id="allBooks">全选书籍与音色</button><small id="bookCount"></small></div>
+<div id="books"></div>
+<div class="row"><button id="find">查看替换清单<span id="listCount"></span></button>
+<label><input id="includeDone" type="checkbox"> 显示已纠音</label>
+<button id="scan" class="primary" disabled>检测命中录音</button><button id="stop" disabled>停止检测</button></div>
+<div class="row" id="batchTools">
+<label><input id="all" type="checkbox" disabled> 全选</label>
+<label>每片最多重新合成 <input id="attempts" type="number" value="3" min="1" max="20" required> 次</label>
+<button id="batch" class="primary" disabled>重新合成所选（0）</button></div>
+<div hidden id="batchProgress"><div class="row"><b id="batchText" role="status"></b>
+<button id="pauseBatch" disabled>暂停</button><button id="stopBatch" disabled>停止</button></div>
+<progress id="batchBar" value="0" max="1" aria-label="批量纠音进度"></progress>
+<small id="batchTimes"></small></div>
+<p>读音和音频质检都通过后自动替换。未通过的句片在本轮结束后集中重试。达到上限仍未通过时，自动替换为最后一次生成的有效录音，标为待复核。单条重合成需试听后手动替换。</p>
+<small><mark>原字</mark> → <mark class="target">替换字</mark>　按目标重合成后，试听满意再替换。候选最多保留 30 分钟，服务端仅留最近 16 条。</small>
+</section>
+<div id="scanProgress" hidden>
+<div class="row"><b id="scanTitle"></b><small id="scanTime"></small></div>
+<progress id="scanBar" value="0" max="1" aria-label="命中录音检测总进度"></progress>
+<p id="scanCurrent"></p>
+<details id="scanGroups"><summary>各书籍与音色的检测明细</summary><div id="groupStats"></div></details>
+</div>
+<p id="msg" role="status">正在加载…</p><main></main>
+<script>
+const $=id=>document.getElementById(id),url='/api/v1/reader/pronunciation',key='tts.pronunciation.v1';
+let books=[],defaults,rows=[],stop=false;
+const checkedBooks=()=>[...$('books').querySelectorAll(':checked')].map(i=>books[i.value]);
+function changeBooks(){
+ clearRows();
+ const n=checkedBooks().length;
+ $('bookCount').textContent='已选 '+n+' / '+books.length+' 组';
+ $('allBooks').textContent=n&&n===books.length?'取消全选':'全选书籍与音色';
+ show(n?'点击「查看替换清单」汇总所选录音':'请选择书籍与音色');
+}
+$('books').onchange=changeBooks;
+$('allBooks').onclick=()=>{
+ const checked=checkedBooks().length<books.length;
+ $('books').querySelectorAll('input').forEach(el=>el.checked=checked);changeBooks();
+};
+function releaseAudio(card){
+ card.querySelectorAll('audio').forEach(a=>{
+  a.pause();
+  if(a.src.startsWith('blob:'))URL.revokeObjectURL(a.src);
+  a.removeAttribute('src');
+ });
+}
+document.addEventListener('play',e=>{
+ if(e.target.tagName==='AUDIO')document.querySelectorAll('audio').forEach(a=>{if(a!==e.target)a.pause()});
+},true);
+const show=s=>$('msg').textContent=s;
+async function api(path,body){
+ const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});
+ if(!r.ok)throw Object.assign(Error((await r.json()).detail||'服务异常'),{status:r.status});
+ return body?.listen?r.blob():r.json();
+}
+function highlight(node,label,text,raw,target,green){
+ const value=Array.from(text),a=Array.from(raw),b=Array.from(target);
+ if(value.length!==a.length){node.textContent=label+text;return}
+ node.replaceChildren();
+ let plain=label;
+ for(const [i,c] of value.entries()){
+  if(a[i]===b[i]){plain+=c;continue}
+  if(plain){node.append(plain);plain=''}
+  const mark=document.createElement('mark');mark.textContent=c;
+  if(green||c===b[i])mark.className='target';
+  node.append(mark)
+ }
+ if(plain)node.append(plain);
+}
+function selection(){
+ const n=rows.filter(r=>r.checked).length;
+ $('all').checked=n>0&&n===rows.length;$('all').indeterminate=n>0&&n<rows.length;
+ $('all').disabled=!rows.length||$('find').disabled;
+ $('batch').textContent='重新合成所选（'+n+'）';
+ $('batch').disabled=!n||$('find').disabled;
+}
+$('all').onchange=()=>{
+ const checked=$('all').checked;
+ rows.forEach(row=>row.checked=checked);
+ main.querySelectorAll('.pick').forEach(p=>p.checked=checked);selection();
+};
+function busy(v){
+ $('allBooks').disabled=v;
+ $('books').querySelectorAll('input').forEach(el=>el.disabled=v);
+ main.inert=v;
+ for(const id of ['book','find','includeDone','rules','save','reset','passed','savePassed','reloadPassed'])$(id).disabled=v;
+ $('scan').disabled=v||!rows.length;
+ $('attempts').disabled=v;
+ selection();
+}
+async function run(fn){
+ busy(true);
+ try{await fn()}catch(e){show(String(e.message))}finally{busy(false);$('stop').disabled=true}
+}
+const main=document.querySelector('main'),limit=500,estimate=260,visible=new Map(),previews=new Map();
+let items=[],first=0,frame=0;
+function statusOf(row,text,color=''){
+ row.status=text;row.color=color;
+ const node=visible.get(row)?.statusLine;
+ if(node){node.textContent=text;node.style.color=color}
+}
+function unmount(row){
+ const card=visible.get(row);
+ if(card){releaseAudio(card);card.remove();visible.delete(row)}
+}
+function renderWindow(start,anchor=null){
+ first=Math.max(0,Math.min(start,items.length-limit));
+ const windowRows=items.slice(first,first+limit),keep=new Set(windowRows);
+ const top=anchor?.getBoundingClientRect().top;
+ for(const row of visible.keys())if(!keep.has(row))unmount(row);
+ let next=null;
+ for(let i=windowRows.length-1;i>=0;i--){
+  const row=windowRows[i];
+  let card=visible.get(row);
+  if(!card){
+   card=makeCard(row);visible.set(row,card);
+   main.insertBefore(card,next);
+  }
+  const number=first+i+1;
+  if(card.number!==number||card.total!==items.length){
+   card.number=number;card.total=items.length;
+   card.querySelector('.ordinal').textContent=number+' / '+items.length;
+  }
+  next=card;
+ }
+ main.style.paddingTop=first*estimate+'px';
+ main.style.paddingBottom=(items.length-first-windowRows.length)*estimate+'px';
+ if(anchor?.isConnected)window.scrollBy(0,anchor.getBoundingClientRect().top-top);
+}
+function slide(){
+ frame=0;
+ if(items.length<=limit)return;
+ const cards=main.children,end=first+limit;
+ const a=cards[0].getBoundingClientRect(),b=cards[limit-1].getBoundingClientRect();
+ // Large scrollbar jumps can land entirely in the estimated padding.
+ if((a.top>innerHeight&&first) || (b.bottom<0&&end<items.length)){
+  const atEnd=scrollY+innerHeight>=document.documentElement.scrollHeight-2;
+  const index=a.top>innerHeight?first-Math.ceil(a.top/estimate):end+Math.floor(-b.bottom/estimate);
+  renderWindow(atEnd?items.length-limit:index-Math.floor(limit/2));
+  if(atEnd)window.scrollTo(0,document.documentElement.scrollHeight);
+  else if(index>=0&&index<items.length)cards[index-first].scrollIntoView();
+ }else if(first&&cards[100].getBoundingClientRect().top>0){
+  renderWindow(first-150,cards[0]);
+ }else if(end<items.length&&cards[399].getBoundingClientRect().bottom<innerHeight){
+  renderWindow(first+150,cards[399]);
+ }
+}
+function scheduleSlide(){if(!frame)frame=requestAnimationFrame(slide)}
+window.addEventListener('scroll',scheduleSlide,{passive:true});
+window.addEventListener('resize',scheduleSlide);
+function setItems(list,start=0){
+ items=list;rows=items.filter(row=>row.position);
+ $('listCount').textContent='（共 '+items.length+' 条）';
+ renderWindow(start);
+ selection();
+}
+function clearRows(){
+ previews.clear();setItems([]);$('listCount').textContent='';$('scan').disabled=true;
+ $('batchProgress').hidden=true;$('scanProgress').hidden=true;
+}
+function fill(rules){$('rules').value=Object.entries(rules).map(([a,b])=>a+' = '+b).join('\n');clearRows()}
+function parse(){
+ const rules={};
+ for(const line of $('rules').value.split('\n')){
+  if(!line.trim())continue;
+  const m=line.match(/^\s*([一-鿿]+)\s*=\s*([一-鿿]+)\s*$/);
+  if(!m||rules[m[1]])throw Error('请检查格式或重复词组 '+line);
+  rules[m[1]]=m[2];
+ }
+ return rules;
+}
+$('save').onclick=()=>run(async()=>{
+ const rules=parse();await api(url+'/validate',{rules});
+ localStorage.setItem(key,JSON.stringify(rules));show('已保存 '+Object.keys(rules).length+' 条规则');
+});
+$('external').ontoggle=async()=>{
+ if(!$('external').open||$('library').textContent)return;
+ try{
+  const lib=await api(url+'/library');
+  const list=rows=>rows.map(r=>(r.regex?'[上下文] ':'')+r.from+' → '+r.to).join('\n');
+  $('library').textContent=list(lib.DEFAULT_RULES)+'\n\n实验区（未启用）\n'+list(lib.EXPERIMENTAL_RULES)+'\n\n'+lib.license;
+ }catch(e){show(e.message)}
+};
+$('reset').onclick=()=>{fill(defaults);show('已加载默认词典，保存后生效')};
+$('rules').oninput=clearRows;
+let approved=[],loadedBook='',loadedIndex=-1;
+function passURL(book){return url+'/approved?book='+encodeURIComponent(book)}
+async function loadPassed(){
+ const index=$('book').selectedIndex,b=books.find(item=>item.book===$('book').value);
+ loadedBook='';setApproved([]);
+ if(!b)return;
+ const items=await api(passURL(b.book));
+ loadedBook=b.book;loadedIndex=index;setApproved(items);
+}
+$('book').onchange=()=>run(async()=>{
+ if($('passed').value!==approved.join('\n')&&!confirm('切换书籍或音色将放弃未保存的合格列表修改，继续吗？')){
+  $('book').selectedIndex=loadedIndex;return;
+ }
+ await loadPassed();show('已加载本书合格列表');
+});
+function setApproved(items){
+ approved=items;$('passed').value=items.join('\n');
+ $('passTitle').textContent='合格列表（'+items.length+'）· '+(loadedBook?'仅《'+$('book').selectedOptions[0].text+'》各音色共用':'请先选择书籍');
+}
+async function savePassed(items,refreshList=true){
+ items=[...new Set(items.map(x=>x.trim()).filter(Boolean))];
+ if(!loadedBook||loadedBook!==$('book').value)throw Error('请先加载本书合格列表');
+ setApproved(await api(passURL(loadedBook),{previous:approved,items}));
+ if(refreshList&&document.querySelector('main article')&&checkedBooks().some(b=>b.book===loadedBook))await refresh();
+}
+$('savePassed').onclick=()=>run(async()=>{
+ await savePassed($('passed').value.split('\n'));show('已保存 '+approved.length+' 条合格项，仅本书生效');
+});
+$('reloadPassed').onclick=()=>run(async()=>{
+ await loadPassed();show('已重新加载本书合格列表');
+});
+$('find').onclick=()=>run(refresh);
+$('includeDone').onchange=()=>run(refresh);
+async function refresh(){
+ clearRows();const targets=checkedBooks();if(!targets.length)throw Error('请选择已有音色的书籍');
+ const rules=parse();
+ let done=0,total=0;
+ const listings=[];
+ for(const [index,b] of targets.entries()){
+ const request={book:b.book,voice:b.variant,rules};
+ show('正在查找 '+(index+1)+' / '+targets.length+' · '+b.name+' · '+b.voice);
+ const data=await api(url,request);
+ total+=data.rows.length;
+ listings.push({request,b,data});
+ }
+ const list=[];
+ for(const {request,b,data} of listings){
+ for(const r of data.rows){
+  if(r.confirmed){done++;if(!$('includeDone').checked)continue}
+  list.push({r,b,request,position:r.position,checked:false,status:r.review||'待检测',color:r.review?'#a44219':''});
+ }
+ }
+ setItems(list);
+ show('命中 '+total+' 条，已纠音 '+done+' 条'+(done&&!$('includeDone').checked?'（已隐藏）':'')+'，可检测 '+rows.length+' 条');
+}
+function keepAfterIgnore(row,removed){
+ const {r}=row;
+ if(!r.hits.some(h=>removed.has(h)))return true;
+ const remaining=r.hits.filter(h=>!removed.has(h));
+ previews.delete(row);unmount(row);
+ if(!remaining.length)return false;
+ const chars=r.target.split('');
+ for(const h of r.hits){
+  if(!removed.has(h))continue;
+  for(const m of r.raw.matchAll(new RegExp(h,'gu'))){
+   for(let i=m.index;i<m.index+m[0].length;i++)chars[i]=r.raw[i];
+  }
+ }
+ r.hits=remaining;r.target=chars.join('');r.confirmed=false;
+ statusOf(row,'目标已调整，待检测');
+ return r.target!==r.raw;
+}
+function makeCard(row){
+  const {request,r,b}=row;
+  const card=document.createElement('article');
+  card.dataset.book=b.book;
+  function line(text){const node=document.createElement('p');node.textContent=text;card.append(node);return node}
+  const heading=line('第 '+(r.ch+1)+' 章 · 第 '+(r.index+1)+' 句');
+  const badge=document.createElement('b');badge.textContent='　已纠音';
+  badge.hidden=!r.confirmed;heading.append(badge);
+  heading.className='itemHeading';
+  const ordinal=document.createElement('span');ordinal.className='ordinal';heading.append(ordinal);
+  const sourceName=document.createElement('small');sourceName.textContent=b.name+' · '+b.voice+' ×'+b.speed+' · '+b.variant;card.append(sourceName);
+  const original=line(''),target=line('');
+  function paint(){
+   highlight(original,'原文　',r.raw,r.raw,r.target);
+   highlight(target,'目标预览（仅文字）　',r.target,r.raw,r.target,true);
+  }
+  paint();
+  const ignore=document.createElement('button');ignore.textContent='忽略当前改字';
+  ignore.onclick=()=>run(async()=>{
+   if($('passed').value!==approved.join('\n'))throw Error('请先保存或重新加载合格列表');
+   if(!confirm('将本句以下改字加入《'+b.name+'》合格列表？仅对本书生效，已有录音不变。\n\n'+r.hits.join('\n')))return;
+   const top=card.getBoundingClientRect().top,old=items;
+   const removed=new Set(r.hits);
+   if(b.book===loadedBook)await savePassed([...approved,...removed],false);
+   else{
+    const previous=await api(passURL(b.book));
+    await api(passURL(b.book),{previous,items:[...new Set([...previous,...removed])]});
+   }
+   const before=old.indexOf(row);
+   const filtered=old.filter(item=>item.b.book!==b.book||keepAfterIgnore(item,removed));
+   const kept=new Set(filtered);
+   const next=old.slice(before).find(item=>kept.has(item));
+   setItems(filtered,next?Math.max(0,filtered.indexOf(next)-100):first);
+   if(next&&visible.has(next))window.scrollBy(0,visible.get(next).getBoundingClientRect().top-top);
+   show('已放行 '+removed.size+' 条规则，移除 '+(old.length-items.length)+' 条，剩余 '+items.length+' 条，可检测 '+rows.length+' 条。');
+  });
+  if(r.position){
+   const spoken=line('');
+   spoken.title='生成当前录音时使用的文字，实际读音请以试听为准';
+   const showSpoken=()=>highlight(spoken,'当前试听输出（对应文本）　',r.spoken||r.raw,r.raw,r.target);
+   showSpoken();
+   const button=document.createElement('button');
+   function track(label){
+    const box=document.createElement('div'),audio=document.createElement('audio');
+    box.className='listen';box.hidden=true;box.textContent=label;
+    audio.controls=true;audio.setAttribute('aria-label',label);
+    box.append(audio);card.append(box);return audio;
+   }
+   let source;
+   async function loadOriginal(){
+   if(!source){
+     const audio=await api(url,{...request,position:r.position,listen:true});
+     if(!card.isConnected)throw Error('该句已滚出窗口，请回到该句重试');
+     source=track('原版');
+     source.src=URL.createObjectURL(audio);
+     source.parentNode.hidden=false;
+    }
+    return source;
+   }
+   button.onclick=()=>run(async()=>{
+    const audio=await loadOriginal();
+    audio.currentTime=0;await audio.play();
+   });
+   button.textContent='试听当前录音';
+   const tools=document.createElement('div');tools.className='row';card.append(tools);
+   const redo=document.createElement('button');redo.textContent='重新合成';redo.className='primary redo';
+   let preview;
+   const adopt=document.createElement('button');adopt.textContent='替换';adopt.hidden=true;
+   adopt.className='primary adopt';
+   tools.append(button,ignore,redo);
+   const pick=document.createElement('input');pick.type='checkbox';pick.className='pick';
+   pick.setAttribute('aria-label','选择'+heading.firstChild.textContent);
+   pick.checked=row.checked;pick.onchange=()=>{row.checked=pick.checked;selection()};heading.prepend(pick);
+   card.statusLine=line(row.status);card.statusLine.style.color=row.color;
+   function showPreview(d){
+    if(!preview){preview=track('重新合成语料');preview.parentNode.after(adopt)}
+    preview.onplaying=()=>{d.played=true};
+    preview.src='data:audio/wav;base64,'+d.audio;
+    preview.parentNode.hidden=adopt.hidden=false;
+   }
+   if(previews.has(row))showPreview(previews.get(row));
+   redo.onclick=()=>run(async()=>{
+    show('正在按目标重合成，原音仍保留…');preview?.pause();
+    await loadOriginal();
+    const d=await api(url,{...request,position:r.position,redo:true});
+    previews.delete(row);previews.set(row,d);
+    while(previews.size>16)previews.delete(previews.keys().next().value);
+    showPreview(d);
+    statusOf(row,'候选音频质检通过 · '+(d.speech||'请试听')+' · 候选输入　'+d.text+' · 种子 '+d.seed);
+    show('候选已生成，请播放下方候选并对比当前录音。')
+   });
+   adopt.onclick=()=>run(async()=>{
+    const {played,candidate}=previews.get(row)||{};
+    if(!played)throw Error('请先播放候选录音');
+    if(!confirm('确认用试听过的候选替换当前句片？'))return;
+    show('正在替换…');
+    const result=await api(url,{...request,position:r.position,redo:true,candidate});
+    r.position=row.position=result.position;
+    r.spoken=result.text;
+    showSpoken();
+    releaseAudio(card);
+    source?.parentNode.remove();preview.parentNode.remove();
+    previews.delete(row);source=preview=null;adopt.hidden=true;r.confirmed=true;row.checked=false;pick.checked=false;
+    badge.hidden=false;
+    statusOf(row,'已更新，待重新检测');
+    if(!$('includeDone').checked){
+     setItems(items.filter(item=>item!==row),first);
+     show('已替换并移出清单，勾选「显示已纠音」可回查。');
+    }else show('已替换当前句片，其他录音未改动。')
+   });
+  }else{
+   line('暂无可对齐的共享池录音');
+   card.append(ignore);
+  }
+  return card;
+}
+$('batch').onclick=()=>{
+ const chosen=rows.filter(row=>row.checked);
+ if(!chosen.length||!$('attempts').reportValidity())return;
+ const max_attempts=$('attempts').valueAsNumber;
+ if(!confirm('将按目标重新合成 '+chosen.length+' 个句片，每片最多 '+max_attempts+' 次。达到上限仍未通过检测时，将用最后一次生成的录音替换原音并标为待复核。确认开始？'))return;
+ return run(async()=>{
+ const endpoint=url+'/batch';
+ const groups=new Map();
+ for(const row of chosen){
+  if(!groups.has(row.request))groups.set(row.request,{...row.request,max_attempts,items:[]});
+  groups.get(row.request).items.push([...row.position,row.r.target]);
+ }
+ const batches=[...groups.values()];
+ const {job}=await api(endpoint,batches.length===1?batches[0]:batches);
+ await watchBatch(job,chosen);
+ });
+};
+const jobKey=key+'.job';
+let activeJob='',controlBusy=false;
+async function watchBatch(job,chosen=null){
+ const endpoint=url+'/batch';
+ localStorage.setItem(jobKey,job);
+ activeJob=job;
+ $('scanProgress').hidden=true;
+ $('batchProgress').hidden=false;
+ $('batchBar').max=chosen?.length||1;$('batchBar').value=0;
+ $('batchText').textContent='正在连接批量纠音任务…';
+ $('batchTimes').textContent='';
+ show('正在批量纠音，完成后仅显示未通过的句片。');
+ let d,restored=false;
+ try{
+ do{
+  try{d=await api(endpoint+'/'+job)}
+  catch(e){
+   if(!(e instanceof TypeError)){
+    if(e.status===404 && localStorage.getItem(jobKey)===job)localStorage.removeItem(jobKey);
+    throw e;
+   }
+   $('batchText').textContent='进度连接中断，正在重连…';
+   await new Promise(resolve=>setTimeout(resolve,2000));
+   continue;
+  }
+  if(!chosen&&!restored&&d.targets){
+   const ids=new Set(d.targets.map(t=>JSON.stringify(t)));
+   $('books').querySelectorAll('input').forEach(el=>{
+    const b=books[el.value];el.checked=ids.has(JSON.stringify([b.book,b.variant]));
+   });
+   changeBooks();$('batchProgress').hidden=false;restored=true;
+  }
+  $('batchBar').max=d.total;$('batchBar').value=d.done;
+  const seconds=n=>(n||0).toFixed(1)+' 秒';
+  $('batchTimes').textContent='各阶段累计用时（可重叠）　合成 '+seconds(d.engine_seconds)+
+    (d.asr_workers?'　识别与质检（最多 '+d.asr_workers+' 路） '+seconds(d.check_seconds)+'　编码 '+seconds(d.encode_seconds):
+    '　识别、质检与编码 '+seconds(d.check_seconds))+'　写入 '+seconds(d.publish_seconds);
+  const phase=d.stopped?'已停止':d.stopping?'正在停止':d.error?'合成中断':!d.running?'合成完成':d.paused?'已暂停送入新批次':'合成中';
+  $('batchText').textContent=phase+(d.running&&d.attempt?' · 当前批第 '+d.attempt+' 次':'')+
+    ' · '+d.done+' / '+d.total+' 片 · 已替换 '+(d.replaced??d.passed)+' · 核验通过 '+d.passed+' · 待复核 '+d.failed+
+    (d.generated?' · 已生成 '+d.generated+' 次 · 已检测 '+(d.checked||0)+' 次':'')+
+    (d.window?' · 配置批大小 '+d.batch_size+' · 本次送入 '+d.window+' 片':'');
+  if(!controlBusy){
+   $('pauseBatch').textContent=d.paused?'继续':'暂停';
+   $('pauseBatch').disabled=$('stopBatch').disabled=!d.running||!!d.stopping;
+  }
+  if(d.running)await new Promise(resolve=>setTimeout(resolve,750));
+ }while(!d||d.running);
+ }finally{
+  activeJob='';
+  $('pauseBatch').disabled=$('stopBatch').disabled=true;
+ }
+ if(localStorage.getItem(jobKey)===job)localStorage.removeItem(jobKey);
+ if(d.error||d.stopped){
+  clearRows();$('batchProgress').hidden=false;
+  show((d.error||'已停止')+'，已完成的替换已保留。未完成 '+(d.total-d.done)+' 片，可重新查看替换清单。');
+  return;
+ }
+ if(!chosen){
+  chosen=[];
+  const groups=new Map();
+  for(const [index,[id,...pos]] of Object.entries(d.locations||{})){
+   if(!groups.has(id))groups.set(id,new Map());
+   groups.get(id).set(pos.join(','),Number(index));
+  }
+  const rules=parse();
+  for(const [id,locations] of groups){
+   const [book,voice]=d.targets[id],b=books.find(v=>v.book===book&&v.variant===voice);
+   if(!b)continue;
+   const request={book,voice,rules};
+   const data=await api(url,request);
+   for(const r of data.rows){
+    const i=locations.get(r.position?.slice(0,3).join(','));
+    if(i!==undefined)chosen[i]={r,b,request,position:r.position};
+   }
+  }
+ }
+ const failed=chosen.filter((row,i)=>{
+  if(!d.errors[i])return false;
+  const update=d.updates?.[i];
+  if(update&&!restored){
+   row.position=row.r.position=[...row.position.slice(0,3),update.asset];
+   row.r.spoken=update.spoken;row.r.confirmed=false;
+  }
+  row.checked=false;unmount(row);statusOf(row,d.errors[i],'#a44219');return true;
+ });
+ previews.clear();setItems(failed);
+ show((d.failed?'仅显示本次未通过的 '+rows.length+' 个句片。'+(rows.length<d.failed?'部分录音或词典已变更。':''):'所选句片全部通过并已替换。')+'点击「查看替换清单」返回完整清单。');
+}
+async function controlBatch(action){
+ if(!activeJob||controlBusy)return;
+ if(action==='stop'&&!confirm('停止本次纠音？已替换的录音会保留。'))return;
+ controlBusy=true;
+ $('pauseBatch').disabled=$('stopBatch').disabled=true;
+ try{await api(url+'/batch/'+activeJob+'/'+action,{})}
+ catch(e){show(e.message)}
+ finally{controlBusy=false}
+}
+$('pauseBatch').onclick=()=>controlBatch($('pauseBatch').textContent==='暂停'?'pause':'resume');
+$('stopBatch').onclick=()=>controlBatch('stop');
+$('stop').onclick=()=>{stop=true;$('stop').disabled=true;show('正在停止，等待当前录音检测结束…')};
+$('scan').onclick=()=>run(async()=>{
+ const groups=new Map(),total=rows.length,started=performance.now();
+ const pair=b=>JSON.stringify([b.book,b.variant]);
+ $('groupStats').replaceChildren();
+ for(const b of checkedBooks()){
+  const line=document.createElement('p');$('groupStats').append(line);
+  groups.set(pair(b),{name:b.name+' · '+b.voice+' ×'+b.speed+' · '+b.variant,line,total:0,done:0,review:0});
+ }
+ const groupOf=r=>groups.get(JSON.stringify([r.request.book,r.request.voice]));
+ for(const row of rows)groupOf(row).total++;
+ const active=[...groups.values()].filter(g=>g.total);
+ active.forEach((g,i)=>g.number=i+1);
+ function detail(g){
+  g.line.textContent=g.name+'　'+(g.total?g.done+' / '+g.total+' 条 · 待复核 '+g.review+' 条':'无可检测录音');
+ }
+ groups.forEach(detail);
+ let done=0,review=0,current=null;
+ function progress(phase){
+  $('scanBar').value=done;
+  $('scanTitle').textContent=phase+' · '+done+' / '+total+' 条 · '+Math.floor(done*100/total)+'%';
+  show('检测通过 '+(done-review)+' 条 · 建议复核 '+review+' 条 · 剩余 '+(total-done)+' 条');
+ }
+ function duration(s){return (s>=3600?Math.floor(s/3600)+'小时':'')+(s>=60?Math.floor(s/60)%60+'分':'')+s%60+'秒'}
+ function time(){
+  const elapsed=(performance.now()-started)/1000;
+  $('scanTime').textContent='已用 '+duration(Math.floor(elapsed))+
+   ($('scanProgress').classList.contains('active')&&!stop?(done?' · 预计剩余 '+duration(Math.ceil(elapsed*(total-done)/done)):' · 正在估时'):'');
+ }
+ stop=false;$('stop').disabled=false;$('batchProgress').hidden=true;
+ $('scanProgress').hidden=false;$('scanProgress').classList.add('active');
+ $('scanBar').max=total;progress('检测中');time();
+ $('scanProgress').scrollIntoView({block:'nearest'});
+ const timer=setInterval(time,1000);
+ try{
+  for(const row of rows){
+   if(stop)break;
+   const {position,request}=row,g=groupOf(row);
+   if(current!==g){current?.line.classList.remove('current');current=g;g.line.classList.add('current')}
+   $('scanCurrent').textContent='第 '+g.number+' / '+active.length+' 组 · '+g.name+
+    ' · 本组第 '+(g.done+1)+' / '+g.total+' 条 · 第 '+(position[0]+1)+' 章 第 '+(position[1]+1)+' 句';
+   const d=await api(url,{...request,position});
+   const bad=d.result!=='目标读音匹配'||!!d.qc_issue;
+   if(bad){review++;g.review++}
+   statusOf(row,d.result+' · 音频质检 · '+(d.qc_issue||'通过')+' · 识别　'+d.heard,bad?'#a44219':'#176757');
+   done++;g.done++;detail(g);progress('检测中');time();
+  }
+ }catch(e){progress('检测中断');throw e}
+ finally{clearInterval(timer);current?.line.classList.remove('current');$('scanProgress').classList.remove('active');time()}
+ const phase=done===total?'检测完成':'已停止';
+ progress(phase);
+ $('scanCurrent').textContent='已完成 '+active.filter(g=>g.done===g.total).length+' / '+active.length+' 组 · 通过 '+(done-review)+' 条 · 待复核 '+review+' 条'+
+  (groups.size>active.length?' · 另有 '+(groups.size-active.length)+' 组无可检测录音':'');
+ show(phase+' '+done+'/'+total+' · 建议复核 '+review+' 条');
+});
+run(async()=>{
+
+ defaults=await api(url);fill(JSON.parse(localStorage.getItem(key)||'null')||defaults);
+ books=await api('/api/v1/reader/sense/books');
+ const unique=new Set();
+ books.forEach((b,i)=>{
+  if(!unique.has(b.book)){$('book').add(new Option(b.name,b.book));unique.add(b.book)}
+  const label=document.createElement('label'),check=document.createElement('input');
+  check.type='checkbox';check.value=i;check.checked=i===0;
+  label.append(check,' '+b.name+' · '+b.voice+' ×'+b.speed+' · '+b.variant);$('books').append(label);
+ });
+ changeBooks();
+ await loadPassed();
+ show(books.length?'选择书籍和音色后查看替换清单':'暂无已登记音色');
+ const job=(await api(url+'/batch').catch(()=>null))?.job||localStorage.getItem(jobKey);
+ if(job)await watchBatch(job);
+});
+</script></html>

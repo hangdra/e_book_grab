@@ -195,6 +195,93 @@ class CorpusTransferTest(unittest.TestCase):
             self.assertEqual(self.dest.stats()["references"],8)
             self.assertIsNotNone(self.reader.virtual_chunk(other/"c0002-000.json"))
 
+    def test_incremental_audio_updates(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from novel_tts.api.reader import router
+        from novel_tts.services import audio_changes
+        from reader_app import audio_updates as updates
+        import threading
+        app=FastAPI();app.include_router(router)
+        client=self.enterContext(TestClient(app))
+        chunks=self.receive(self.package())
+        md5=self.lib._read_book(self.book)["md5"]
+        index=dict(book_md5=md5,book_id=self.book,variant_id=self.variant,voice_id="test",
+                   chapters=[dict(index=2,remote_index=0,md5=self.md5,chunks=list(chunks.values()))])
+        (self.folder/"index.json").write_text(json.dumps(index),encoding="utf8")
+        calls=[]
+        def post(base,url,body):
+            calls.append(body["action"])
+            response=client.post(url,json=body)
+            self.assertEqual(response.status_code,200,response.text[:300])
+            return response.json()
+        book={"id":"local"}
+        shelf=SimpleNamespace(get_book_raw=lambda key:book,resolve_audio=lambda b,**kw:self.folder,
+            _service_raw=lambda key:dict(url="http://127.0.0.1:32101"),_tts_post_json=post,
+            _iter_voice_dirs=lambda root:[],lock=threading.RLock(),_check_pool_migration_idle=lambda:None,
+            _running_sync_jobs_locked=lambda:[],book_content_identity=lambda b:dict(book_md5=md5))
+        self.enterContext(patch.object(self.reader,"_pool_backend",return_value=(self.dest,None,None)))
+        args=dict(service_id="fixture",voice_key=self.transfer.owner_for(self.folder))
+        def request(action,**extra):return updates.handle(shelf,"local",dict(args,action=action,**extra))
+        self.assertEqual(request("check")["items"],[])
+        self.assertEqual(calls,["changes"])
+        pool=self.corpus.get_pool()
+        path=self.lib.chunk_manifest_path(self.book,self.variant,0,0)
+        m=json.loads(path.read_text(encoding="utf8"))
+        local=self.folder/"c0002-000.json"
+        old=local.read_bytes()
+        original=[p["asset_id"] for p in m["pool"]["parts"]]
+        self.assertNotEqual(*original)
+        m["pool"]["parts"].reverse()
+        for i,p in enumerate(m["pool"]["parts"]):p["start"]=i*p["count"]
+        m["pool_generation"]="fixture-new"
+        m["segments"][0].update(corrected=True,n_text="纠音后的输入")
+        pool.publish(m["pool_owner"],m["pool_generation"],m["pool"])
+        path.write_text(json.dumps(m),encoding="utf8")
+        with pool._tx() as db:audio_changes.record(db,md5,self.variant,m,[0,1])
+        plan=request("check")
+        self.assertEqual(len(plan["items"]),2)
+        self.assertNotIn("fetch",calls)
+        chosen=dict(scope=plan["scope"],items=plan["items"][:1])
+        self.assertEqual(request("preview",**chosen)["format"],"opus")
+        self.assertEqual(local.read_bytes(),old)
+        with self.assertRaises(self.reader.ApiError):
+            request("apply",scope=plan["scope"],items=[dict(plan["items"][0],pack="0"*64)])
+        self.assertEqual(local.read_bytes(),old)
+        # A proven local edit changes only one sentence. Keep the downloaded
+        # source identity; never grant a changed sentence an old recording.
+        book.update(canonical_ref="local",revision="r2")
+        shelf._canonical_call=lambda *args:dict(complete=True,revision="r2")
+        shelf.book_content_identity=lambda b:dict(book_md5="f"*32)
+        with patch.object(updates.edit_audio,"current_state",return_value={}):
+            with self.assertRaises(self.reader.ApiError):
+                request("check")
+        source=dict(work_id="local",book_md5=md5,book_id=self.book)
+        with patch.object(updates.edit_audio,"current_state",return_value={"sources":[source]}), \
+             patch.object(updates.edit_audio,"chapter_texts",return_value=[self.lines[0],"改字。",*self.lines[2:]]):
+            revised=request("check")
+            self.assertEqual((len(revised["items"]),revised["skipped"]),(1,1))
+            self.assertEqual(request("apply",scope=revised["scope"],items=revised["items"])["updated"],1)
+            self.assertEqual(request("check")["items"],[])
+            self.assertEqual(request("check")["checked"],0)
+        new=json.loads(local.read_bytes())
+        self.assertEqual([p["asset_id"] for p in new["pool"]["parts"]],[original[1],original[1]])
+        self.assertTrue(self.dest.validate(new["pool"]))
+        self.assertEqual(new["segments"][0]["n_text"],"纠音后的输入")
+        book.clear();book["id"]="local"
+        shelf.book_content_identity=lambda b:dict(book_md5=md5)
+        self.assertEqual(len(request("check")["items"]),1)
+        self.assertEqual(len(request("audit")["items"]),1)
+        with pool._tx() as db:db.execute("UPDATE audio_heads SET epoch='reset'")
+        with self.assertRaises(self.reader.ApiError):request("check")
+        self.assertEqual(len(request("audit")["items"]),1)
+        self.assertEqual(len(request("check")["items"]),1)
+        self.assertEqual(request("apply",scope=plan["scope"],items=plan["items"][1:])["updated"],1)
+        self.assertFalse(request("check")["items"])
+        with pool._tx() as db:db.execute("UPDATE audio_heads SET epoch='another'")
+        with self.assertRaises(self.reader.ApiError):request("check")
+        self.assertFalse(request("audit")["items"])
+
     def test_http_bundle_route(self):
         if not find_spec("fastapi"):self.skipTest("Reader-only environment")
         from fastapi import FastAPI

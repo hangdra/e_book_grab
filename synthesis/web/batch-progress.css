@@ -33,6 +33,7 @@
 #progressCard .dash-shutdown label{display:flex;gap:7px;align-items:center;color:var(--ink);font-size:13px;font-weight:650;cursor:pointer;white-space:nowrap}
 #progressCard .dash-shutdown label:has(input:disabled){color:var(--dim);cursor:not-allowed}
 #progressCard .dash-shutdown input{margin:0;width:16px;height:16px;flex:0 0 auto;accent-color:var(--sea)}
+#progressCard .retry-options input[type=number]{width:4.2em;height:30px;padding:3px 6px;border:1px solid var(--rule);border-radius:6px;font:inherit}
 #progressCard .dash-shutdown input:focus-visible{outline:3px solid #5b91bc;outline-offset:3px}
 #progressCard .shutdown-status,#progressCard .shutdown-receipt{color:var(--dim);font-size:11px;line-height:1.55;overflow-wrap:anywhere;max-width:38ch}
 #progressCard .dash-shutdown[data-state=armed]{background:#eef6ec;border-color:#9fc7a7}

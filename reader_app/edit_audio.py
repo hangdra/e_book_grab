@@ -415,6 +415,8 @@ def previous_audio(shelf,speaker,book,header,ci,pos,text):
 
 
 def listing(shelf,narration):
+    # Never report completion with candidate rows read before the last commit.
+    job = dict(getattr(shelf,"edit_job",{}))
     items = []
     for book,header,ci,state,plan,speaker in pending(shelf,narration):
         chapters = (book.get("content") or {}).get("chapters") or []
@@ -435,7 +437,7 @@ def listing(shelf,narration):
         items.append(dict(id=plan["id"],book=book["id"],revision=header["revision"],name=book["name"],
                           chapter=ci,title=title or plan["title"],voice=speaker.voice,speed=speaker.speed,
                           sentences=sentences))
-    return dict(items=items,services=shelf.list_services(),job=getattr(shelf,"edit_job",{}))
+    return dict(items=items,services=shelf.list_services(),job=job)
 
 
 def toggle(shelf,narration,data):

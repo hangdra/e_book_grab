@@ -49,7 +49,7 @@ def exercise():
             elif phase=="running" and plan in ("idle","armed"):reason="自然完成且处理保存结束后关机；正常最终质检跳过不阻止关机，手动停止或异常不关机。"
             else:reason="仅本机运行中的批量任务可设置" if phase!="running" and plan=="idle" else None
             return dict(editable=phase=="running" or plan=="countdown",task_id=state["task"],armed=plan in ("armed","countdown"),state=plan,
-                        remaining_seconds=60 if plan=="countdown" else None,reason=reason)
+                        can_preselect=phase=="idle" and plan=="idle",remaining_seconds=60 if plan=="countdown" else None,reason=reason)
         def batch():
             if state["task"] is None or state["phase"] in ("idle","single"):return None
             b=fixtures("/jobs/active","running")["batch"]
@@ -139,8 +139,9 @@ def exercise():
                     assert c.js("(()=>{const a=document.querySelector('#shutdownOption').getBoundingClientRect(),p=document.querySelector('#startBtn').parentElement.getBoundingClientRect();return a.left>=p.left-1&&a.right<=p.right+1&&a.bottom<=p.bottom+1})()")
                 # Initial authority unknown, idle and remote/legacy cannot arm even with a synthetic change event.
                 state["read_delay"]=.8;nav();assert c.js(box+".disabled && !"+box+".checked")
-                c.until(contains(opt,"仅本机运行中"));state["read_delay"]=0
-                c.js(box+".checked=true;"+box+".dispatchEvent(new Event('change',{bubbles:true}))");assert not posts and c.js("!"+box+".checked")
+                enabled();state["read_delay"]=0
+                key_click();assert not posts and c.js(checked(True)+" && "+contains(opt,"已预选"))
+                key_click();assert not posts and c.js(checked(False))
                 state.update(phase="running",task="task-A",plan="idle",permission="remote");nav();c.until(contains(opt,"仅本机可信来源"));assert c.js(box+".disabled")
                 state["permission"]="legacy";nav();c.until(contains(opt,"当前服务版本不支持"));assert c.js(box+".disabled && !"+box+".checked")
                 # Active local batch: default unchecked; keyboard native toggle submits once; no optimistic confirmation.
@@ -195,7 +196,7 @@ def exercise():
                     c.js(opt+".scrollIntoView({block:'center'})");c.shot(Path(os.environ["BATCH_SHUTDOWN_SHOTS"])/"shutdown-countdown-mobile.png")
                 key_click();waitpost(8);confirm(False);assert c.js(box+".disabled && document.querySelector('#shutdownCountdown').hidden")
                 # Service restart clears state. A failed batch, a standalone book, and stale old-service data never allow arming.
-                state.update(task=None,phase="idle",plan="idle");nav();c.until(contains(opt,"仅本机运行中"));assert c.js(box+".disabled && !"+box+".checked")
+                state.update(task=None,phase="idle",plan="idle");nav();enabled();assert c.js("!"+box+".checked")
                 state.update(task="task-failure",phase="completed_with_failures",plan="failed");nav();c.until(opt+".dataset.state==='error'");assert c.js(box+".disabled && !"+box+".checked && "+contains(opt,"写盘异常或缺失未核实")+" && document.querySelector('#shutdownCountdown').hidden")
                 state.update(task=None,phase="single",plan="idle");nav();c.until(contains(opt,"仅本机运行中"));assert c.js(box+".disabled")
                 assert len(posts)==8 and not c.errors,(posts,c.errors)

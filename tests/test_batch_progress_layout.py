@@ -136,6 +136,7 @@ def fixtures(path,case):
             "task_sentences_total":160,"task_sentences_done":98,"rtf_audio_ms":3000000,"rtf_synth_ms":96510,"rtf":.03217,"elapsed_sec":136,
             "eta_sec":82,"failure_count":1 if case=="failed" else 0,"qc_failures":3,"retry_phase":"first_pass"}
         if case!="legacy":
+            batch.update(sense_retries=2,qc_retries=4,sense_after=True,pronounce_count=9,sense_failures=5)
             batch.update(retry_pending=1,retry_attempted=0,retry_soft_pending=7 if case!="failed" else 0,
                          retry_soft_attempted=3,retry_soft_finalized=2 if case!="failed" else 7)
         b["status"]=batch["status"];return {"batch":batch}
@@ -375,12 +376,15 @@ def exercise():
                 out=os.environ.get("BATCH_PROGRESS_SHOTS")
                 if out:cdp.shot(Path(out)/name)
             viewport(1280,960);nav("idle");cdp.until("document.querySelector('#bottleneckHints').textContent.includes('无活跃')")
+            assert cdp.js("senseRetries.valueAsNumber===1 && qcRetries.valueAsNumber===3")
             cdp.until("document.querySelector('#poolSummaryStatus').textContent.includes('后台采样中')")
             assert cdp.js("document.querySelector('#poolScope').textContent.includes('独立资产 —')")
             assert cdp.js("document.querySelector('#qcAsyncContent').hidden")
             cdp.js("document.querySelector('#tab-write').click()")
             cdp.until("!!document.querySelector('#pipelineRows .table-empty')")
             nav("running");cdp.until("document.querySelector('#percent').textContent==='62.4%' && document.querySelector('#pipelineRows').rows.length===32")
+            cdp.until("senseRetries.disabled && qcRetries.disabled && senseRetries.valueAsNumber===2 && qcRetries.valueAsNumber===4 && senseAfterBatch.checked")
+            cdp.until("document.querySelector('#log').textContent.includes('纠音替换 9 句 · SenseVoice 不通过 5 次 · 质检失败 3 次')")
             assert cdp.js("document.querySelector('#rtfValue').textContent")== "0.0322"
             assert cdp.js("!document.querySelector('#softRetryPanel').hidden && document.querySelector('#softRetryPending').textContent==='7' && document.querySelector('#softRetryAttempted').textContent==='3' && document.querySelector('#softRetryFinalized').textContent==='2'")
             assert cdp.js("document.querySelector('#retryProgress').textContent.includes('硬失败待重试 1') && document.querySelector('#retryProgress').textContent.includes('硬失败已实际重试 0') && document.querySelector('#checkpointProgress').textContent.includes('已定稿合格语料')")

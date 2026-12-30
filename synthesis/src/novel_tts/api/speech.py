@@ -19,7 +19,7 @@ from ..config import settings
 from ..platform import audio
 from ..services import synth as synth_service
 from ..services import voices as voice_service
-from ..services import quality, tts_cache, library, live_prefetch, pool_corpus
+from ..services import quality, tts_cache, library, live_prefetch, pool_corpus, corpus_activity
 from ..services.sampling import SamplingParams
 
 router = APIRouter(tags=["speech"])
@@ -609,8 +609,11 @@ def create_prefetch(req:PrefetchRequest,response:Response)->dict:
                     options["speed"],options["sample_rate"],params.canonical(),
                     req.auto_markup,profile],sort_keys=True,ensure_ascii=False,
                     separators=(",",":")).encode()).hexdigest()
-        return _live_windows.create(req.session_id,rows,(voice,options),config_key,
-                                    req.context_before.strip(),req.context_after.strip())
+        with corpus_activity.operation():
+            return _live_windows.create(req.session_id,rows,(voice,options),config_key,
+                                        req.context_before.strip(),req.context_after.strip())
+    except corpus_activity.Busy as exc:
+        raise HTTPException(409,str(exc),headers={"Retry-After":"5"}) from exc
     except live_prefetch.CapacityError as exc:
         raise HTTPException(429,str(exc),headers={"Retry-After":"5"}) from exc
     except ValueError as exc:
@@ -638,6 +641,16 @@ def cancel_prefetch(window_id:str,response:Response,session_id:str=Query(min_len
 @router.get("/api/v1/tts/prefetch/{window_id}/audio")
 def prefetch_audio(window_id:str,session_id:str=Query(min_length=16,max_length=128),
                    item_id:str=Query(min_length=1,max_length=128))->Response:
+    # Lease starts before get_result so a cancelled-but-downloadable window
+    # cannot race explicit orphan maintenance between lookup and decoding.
+    try:
+        with corpus_activity.operation():
+            return _prefetch_audio_impl(window_id,session_id,item_id)
+    except corpus_activity.Busy as exc:
+        raise HTTPException(409,str(exc),headers={"Retry-After":"5"}) from exc
+
+
+def _prefetch_audio_impl(window_id,session_id,item_id):
     try:
         result,config=_live_windows.get_result(window_id,session_id,item_id,with_config=True)
     except KeyError as exc:

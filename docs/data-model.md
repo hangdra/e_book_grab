@@ -164,6 +164,8 @@ flowchart TD
 
 ## 4. 共享语料池：逻辑片段不等于物理音频
 
+语料管理页新增只读压缩空间快照与显式无书索引清理；独立口径、缓存、原子重验、归属保护、活动门禁与使用流程详见 [语料空间与安全清理](corpus-space.md)。该功能不替代逐书历史语料或整书删除。实时预取空可发音组与单条持久异常隔离详见 [实时预取故障隔离](live-prefetch-failure-isolation.md)。
+
 ~~~mermaid
 erDiagram
     packs ||--o{ assets : pack

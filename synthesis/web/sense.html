@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>分句自检 · SenseVoice</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:#192a40;font:15px/1.6 system-ui,sans-serif}
+main{width:min(1100px,94%);margin:32px auto}h1,h2,p{margin:0}h1{font-size:26px}h2{font-size:18px}
+section,article{background:white;border:1px solid #dfe5ec;border-radius:14px;padding:20px;margin-top:14px}
+.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.spread{justify-content:space-between}
+button,select{font:inherit;background:white;border:1px solid #ccd5e0;border-radius:8px;color:inherit;padding:6px 12px;max-width:100%;cursor:pointer}
+button:hover{border-color:#146e67}button:disabled{opacity:.5;cursor:default}.primary{background:#12665e;color:white;border-color:#12665e}
+input{accent-color:#12665e;width:17px;height:17px;vertical-align:middle}a{color:#12665e;text-decoration:none}
+small,.hint{color:#57687d;font-size:14px}.warn,#error{color:#a44419}#books{max-height:200px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:8px;margin:14px 0}
+label{cursor:pointer;overflow-wrap:anywhere}#summary{margin:14px 0;font-weight:600}article p{overflow-wrap:anywhere;margin-top:6px}
+audio{max-width:100%;height:40px}#notice{color:#12665e}footer{margin-top:16px}
+#dock:has(audio:not([hidden])){position:sticky;bottom:8px;z-index:1;background:white;padding:10px 14px;border:1px solid #ccd5e0;border-radius:12px;box-shadow:0 6px 24px #192a4020}
+#playing{overflow-wrap:anywhere;flex:1;min-width:160px}
+mark{background:#d7f4e9;color:#095549;border-radius:3px}.warn mark{background:#ffdfcd;color:#8b2c04}
+progress{width:100%;height:14px;accent-color:#12665e;margin-top:12px}
+#progress{font-variant-numeric:tabular-nums}
+#attempts{font:inherit;width:4em;height:38px;border:1px solid #ccd5e0;border-radius:8px;padding:4px}
+#regenStatus{margin-top:14px;color:#12665e}
+article{padding:16px 18px}
+article:has(input:checked){border-color:#268376;background:#f6fffb}
+.location{display:flex;align-items:center;gap:8px;font-size:16px;color:#12665e;font-weight:650}
+.location input{margin:0}
+.source{overflow-wrap:anywhere;min-width:0}
+.compare{display:grid;grid-template-columns:5em minmax(0,1fr);font-size:16px;line-height:1.75}
+.compare small{line-height:28px}
+.compare mark{font-weight:650;padding:1px 0}
+.actions{margin-top:12px;gap:8px}
+.actions .primary{margin-left:auto}
+.candidate{border-top:1px solid #dfe5ec;margin-top:12px;padding-top:6px}
+.candidate small,article .note{display:block;margin-top:6px;overflow-wrap:anywhere}
+@media(max-width:560px){
+  article{padding:12px}
+  article .spread{align-items:flex-start;flex-direction:column;gap:2px}
+  .source{padding-left:25px;max-width:100%}
+  .compare{grid-template-columns:4.5em minmax(0,1fr)}
+  .actions{gap:5px}
+  .actions button{font-size:14px;padding:8px 6px}
+}
+.checks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:14px 0}
+.checks a{display:block;text-decoration:none;background:white;color:#176757;border:1px solid #d6dfda;border-radius:12px;padding:12px 16px}
+.checks strong{font-size:17px}
+.checks small{display:block;margin-top:3px}
+.checks a[aria-current]{background:#e5f4ed;border-color:#176757;box-shadow:inset 0 3px #176757}
+.checks a:hover,.checks a:focus-visible{outline:2px solid #358274;outline-offset:1px}
+@media(max-width:520px){.checks a{padding:10px}.checks small{font-size:13px}}
+</style>
+<main>
+<header class="row spread"><h1>分句自检 <small>SenseVoice</small></h1><nav class="row"><a href="batch">批量合成</a><a href="corpus">语料管理</a></nav></header>
+<nav class="checks" aria-label="自检类型">
+<a href="sense" aria-current="page"><strong>分句自检</strong><small>逐句核对录音，复核漏读、多读和错读</small></a>
+<a href="pronunciation"><strong>纠音自检</strong><small>按词典查找读音问题，试听并批量纠音</small></a>
+</nav>
+<section>
+<div class="row spread"><h2>检测已合成语料</h2><label><input id="auto" type="checkbox"> 新语料发布后自动检测</label></div>
+<p class="hint">同时核对 SenseVoice 识别文字和音频质量。读音、时长、语速、静音或噪声等任一项异常，都会列入待复核。</p>
+<p class="hint">按普通话带声调拼音核对，“他、她、它”等同音字自动放行。读音不确定、声调不同或增漏字仍需试听确认。</p>
+<div id="books"></div>
+<div class="row"><button id="allBooks">全选书籍与音色</button><button class="primary" id="scan">检测所选</button><button id="pause" hidden>暂停检测</button><small id="bookCount"></small></div>
+<progress id="bar" max="100" value="0" aria-label="检测进度"></progress>
+<p id="progress" role="status"></p>
+<p class="warn" id="warning"></p>
+</section>
+<section>
+<div class="row spread"><h2>疑似不合格</h2><span id="filter" class="hint">复核范围 · 全部书籍与音色</span></div>
+<p id="summary"></p>
+<div class="row"><button id="all">跨页全选</button><button id="eligible">仅选可重合成项</button><button id="clear">清空选择</button>
+<label>每片最多重合成 <input id="attempts" type="number" min="1" max="20" value="3" required> 次</label>
+<button id="regen" class="primary" disabled>重合成所选</button><button id="ignore" disabled>忽略所选</button><button id="refresh">刷新</button></div>
+<div id="regenStatus" hidden>
+<div class="row spread"><strong id="regenText" role="status"></strong><button id="scope" hidden>查看全部待复核</button></div>
+<progress id="regenBar" aria-label="重合成进度" value="0" max="1"></progress>
+</div>
+<p class="hint">忽略后移出待复核，保留原音，不计为合格。重合成通过音频质检和文字核对后才替换，失败保留原音。</p>
+<p id="notice" role="status"></p><p id="error" role="alert"></p>
+</section>
+<div id="items"></div>
+<footer class="row"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></footer>
+<div id="dock" class="row"><audio hidden controls id="player"></audio><small id="playing"></small><button id="close" hidden>关闭试听</button></div>
+</main>
+<script>
+const $=id=>document.getElementById(id), base='/api/v1/reader/sense', selected=new Map();
+let offset=0, books=[], serial=0, busy=false, last='', watching=false, scanId=null;
+let runId=sessionStorage.getItem('senseRun')||'',failedOnly=false,completed=false,regenerating=false;
+async function api(path='',data){
+  const res=await fetch(base+path,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'});
+  if(!res.ok){
+    const detail=(await res.json().catch(()=>({}))).detail;
+    if(path==='/progress'&&res.status===404)throw Error('本机合成服务仍为旧版，请重启合成子服务后再使用忽略和暂停。');
+    if(data?.action==='ignore'&&['未知操作','未知复核操作'].includes(detail))
+      throw Error('忽略未生效，当前服务不支持此操作。请先重启合成子服务，再重新提交。');
+    throw Error(detail||'服务暂不可用');
+  }
+  return res.json();
+}
+function el(tag,text){const node=document.createElement(tag);node.textContent=text;return node}
+function button(text,fn){const b=el('button',text);b.onclick=()=>run(fn);return b}
+function count(){
+  $('regen').textContent='重合成所选（'+selected.size+'）';
+  const blocked=[...selected.values()].includes(false);
+  $('regen').disabled=busy||!selected.size||blocked;
+  $('regen').title=blocked?'存在缺少合成配置的句片，请改用「仅选可重合成项」':'';
+  $('ignore').textContent='忽略所选（'+selected.size+'）';
+  $('ignore').disabled=busy||!selected.size;
+}
+async function run(fn){
+  if(busy)return;
+  busy=true;count();$('error').textContent='';$('notice').textContent='';
+  $('allBooks').disabled=true;$('books').querySelectorAll('input').forEach(el=>el.disabled=true);
+  try{await fn()}catch(e){$('error').textContent=e.message}
+  finally{busy=false;count();$('allBooks').disabled=false;$('books').querySelectorAll('input').forEach(el=>el.disabled=false)}
+}
+function checkedBooks(){
+  return [...$('books').querySelectorAll(':checked')].map(i=>[books[i.value].book,books[i.value].variant]);
+}
+function pageData(selection=false,include_unavailable=false){
+  const targets=checkedBooks();
+  const params={offset,run_id:runId,failed_only:failedOnly,selection,include_unavailable};
+  if(targets.length>1)return api('/page',{...params,targets});
+  const [book='',variant='']=targets[0]||[];
+  return api('?'+new URLSearchParams({...params,book,variant}));
+}
+// Align spoken characters while preserving the original punctuation for reading.
+function comparison(expected,heard,readings={},optionalEr=[],numbers=[[],[]]){
+  function same(a,b){
+    if(a===b)return true;
+    const codes=[readings[b]].flat();
+    return !!readings[a]&&[readings[a]].flat().some(c=>codes.includes(c));
+  }
+  const a=Array.from(expected),b=Array.from(heard);
+  function chars(seq,spans){
+    const normalized=seq.map(v=>v.normalize('NFKC').toLowerCase());
+    const words=new Map(spans.map(([i,end,text])=>[i,{end,text}]));
+    const out=[];
+    for(let i=0;i<seq.length;i++){
+      const span=words.get(i);
+      if(span){
+        for(const v of span.text)out.push([v,i,span.end]);
+        i=span.end-1;continue;
+      }
+      let v=normalized[i];
+      if(v==='〇')v='零';
+      if(/[两兩]/.test(v)&&/[百千万亿]/.test(normalized[i+1]))v='二';
+      if(/[\p{L}\p{N}]/u.test(v))out.push([v,i,i+1]);
+    }
+    return out;
+  }
+  const x=chars(a,numbers[0]),y=chars(b,numbers[1]),m=x.length,n=y.length;
+  const left=new Set(),right=new Set(),matchedX=new Set(),matchedY=new Set();
+  if(m*n<=100000){
+    const dp=Array.from({length:m+1},()=>new Uint16Array(n+1));
+    for(let i=m-1;i>=0;i--)for(let j=n-1;j>=0;j--)
+      dp[i][j]=same(x[i][0],y[j][0])?1+dp[i+1][j+1]:Math.max(dp[i+1][j],dp[i][j+1]);
+    let i=0,j=0;
+    while(i<m&&j<n){
+      if(same(x[i][0],y[j][0])){matchedX.add(i++);matchedY.add(j++)}
+      else if(dp[i+1][j]>=dp[i][j+1])i++;
+      else j++;
+    }
+  }
+  for(const [tokens,matched,diff] of [[x,matchedX,left],[y,matchedY,right]]){
+    tokens.forEach(([,start,end],n)=>{
+      if(!matched.has(n))for(let i=start;i<end;i++)diff.add(i);
+    });
+  }
+  optionalEr.forEach(i=>left.delete(i));
+  function line(label,seq,diff){
+    const node=el('p',''),text=el('span','');
+    node.className='compare';
+    node.append(el('small',label),text);
+    seq.forEach((v,i)=>text.append(diff.has(i)?el('mark',v):v));
+    if(!seq.length)text.append('未识别到文字');
+    return node;
+  }
+  const original=line('应读文本',a,left),actual=line('语音识别',b,right);
+  actual.classList.add('warn');
+  return [original,actual];
+}
+function render(rows){
+  $('items').replaceChildren();
+  if(!rows.length)$('items').append(el('article',failedOnly?'本次没有待复核的失败句片。':'当前范围没有待复核的句片。'));
+  for(const r of rows){
+    const card=el('article',''), head=el('div',''), label=el('label',''), check=el('input','');
+    head.className='row spread';check.type='checkbox';check.checked=selected.has(r.token);
+    const locked=['queued','running','prepared'].includes(r.state);
+    check.disabled=locked;
+    check.onchange=()=>{check.checked?selected.set(r.token,r.can_regen):selected.delete(r.token);count()};
+    const title=r.book_name+' · '+r.variant_id+' · 第'+(r.chapter+1)+'章 第'+(r.sentence_index+1)+'句 第'+(r.part+1)+'片';
+    label.className='location';
+    label.append(check,'第 '+(r.chapter+1)+' 章 · 第 '+(r.sentence_index+1)+' 句 · 第 '+(r.part+1)+' 片');
+    const source=el('small',r.book_name+' · '+r.variant_id);source.className='source';
+    head.append(label,source);
+    const checks=el('div','');checks.className='row';
+    const speech=el('small','SenseVoice · '+(r.speech_ok?'匹配':'识别不符'));
+    const qc=el('small','音频质检 · '+((r.qc_issue??'待补检') || '通过'));
+    if(!r.speech_ok)speech.className='warn';
+    if(r.qc_issue)qc.className='warn';
+    checks.append(speech,qc);
+    card.append(head,checks,...comparison(r.text,r.heard,r.readings,r.optional_er,r.numbers));
+    const actions=el('div','');actions.className='row actions';
+    card.append(actions);
+    actions.append(button('试听原音',async()=>{
+      const player=$('player');player.hidden=false;$('close').hidden=false;player.src=base+'/'+r.token+'/audio';$('playing').textContent=title;
+      await player.play();
+    }));
+    if(!locked)actions.append(button('合格，放行',async()=>{
+      await api('',{action:'approve',tokens:[r.token]});selected.delete(r.token);await reload();
+    }));
+    if(!locked&&r.can_regen){
+      const redo=button('重合成此片',()=>regenerate([r.token]));
+      redo.className='primary';actions.append(redo);
+    }
+    if(r.candidate){
+      let listened=false;
+      const candidate=el('div',''),controls=el('div','');
+      candidate.className='candidate';controls.className='row actions';
+      controls.append(button('试听候选',async()=>{
+        const player=$('player');player.hidden=false;$('close').hidden=false;
+        player.src=base+'/'+r.token+'/audio?candidate='+encodeURIComponent(r.candidate);
+        $('playing').textContent=title+' · 候选';await player.play();listened=true;
+      }),button('采用候选',async()=>{
+        if(!listened){alert('请先试听候选录音');return}
+        if(!confirm('候选未通过语音识别比对。确认听到的内容正确，并用它替换原音？'))return;
+        await api('',{action:'adopt',tokens:[r.token],candidate:r.candidate});
+        selected.delete(r.token);await reload();
+      }));
+      const line=el('p','');line.className='compare';
+      line.append(el('small','候选识别'),el('span',r.candidate_heard||'未识别到文字'));
+      candidate.append(line,el('small','重新生成、放行原音或忽略会丢弃候选。'),controls);
+      card.append(candidate);
+    }
+    const note=r.error||({queued:'已排队',running:'正在重合成',prepared:'等待发布'}[r.state])||(!r.can_regen?'缺少原始合成配置，仅供复核':'');
+    if(note){const status=el('small',note);status.className='note';head.after(status)}
+    $('items').append(card);
+  }
+}
+function duration(seconds){
+  const h=Math.floor(seconds/3600),m=Math.floor(seconds%3600/60),s=seconds%60;
+  return (h?h+'小时':'')+(m?m+'分':'')+(s||!m&&!h?s+'秒':'');
+}
+function progress(d){
+  $('pause').hidden=!d.running;
+  $('pause').textContent=d.paused?'继续检测':'暂停检测';
+  $('pause').dataset.action=d.paused?'resume':'pause';
+  $('scan').disabled=d.running||!!d.unavailable;
+  if(d.counting)$('bar').removeAttribute('value');
+  else $('bar').value=d.percent??0;
+  const phase=d.paused?'已暂停':d.counting?'正在统计':d.running?'检测中':d.errors?'检测结束，有异常':d.total?'检测完成':'暂无检测任务';
+  const tally=d.counting?'已统计 '+d.total+' 片':d.total?d.percent.toFixed(1)+'% · '+d.done+' / '+d.total+' 片':'';
+  const eta=!d.running?'':(d.eta_seconds==null?' · 正在估时':' · 预计剩余 '+duration(d.eta_seconds))+
+    (d.pending?'（另有 '+d.pending+' 项待统计）':'');
+  $('progress').textContent=phase+' '+tally+eta+' · 已缓存 '+(d.cached||0)+' 片 · 跳过 '+d.skipped+' 块 · 异常 '+d.errors+' 项';
+  $('warning').textContent=d.unavailable||d.error;
+}
+function showRegen(task){
+  $('regenBar').max=task.total;$('regenBar').value=task.done;
+  $('regenText').textContent=(regenerating?'重合成中':'重合成结束')+' · '+task.done+' / '+task.total+' 片 · 已替换 '+task.passed+' · 未成功 '+task.failed+
+    (task.superseded?' · 已另行提交 '+task.superseded:'')+
+    (task.window?' · 配置批大小 '+task.batch_size+' · 最近送入 '+task.window+' 片':'');
+}
+async function reload(){
+  const id=++serial,d=await pageData();if(id!==serial)return;
+  const task=d.regen;
+  regenerating=!!task && task.done<task.total;
+  $('regenStatus').hidden=!task?.total;
+  if(task?.total){
+    showRegen(task);
+    $('scope').hidden=regenerating;
+    if(!regenerating&&!completed){
+      completed=true;failedOnly=true;offset=0;selected.clear();last='';return reload();
+    }
+    $('scope').textContent=failedOnly?'查看全部待复核':'仅看本次失败';
+  }
+  const c=d.counts,n=c.suspect||0;
+  if(offset&&offset>=n){offset=Math.max(0,Math.ceil(n/50)-1)*50;return reload()}
+  $('summary').textContent=failedOnly?'本次失败 · 待复核 '+n+' 片':'待复核 '+n+'　自动通过 '+(c.pass||0)+'　人工放行 '+(c.approved||0)+'　已忽略 '+(c.ignored||0)+'　已替换 '+(c.replaced||0);
+  $('auto').checked=d.auto;
+  progress(d);scanId=d.scan_id;
+  $('prev').disabled=!offset;$('next').disabled=offset+50>=n;
+  $('page').textContent=(1+offset/50)+' / '+Math.max(1,Math.ceil(n/50));
+  watching=d.running||d.items.some(r=>['queued','running','prepared'].includes(r.state));
+  const key=JSON.stringify(d.items);if(key!==last){render(d.items);last=key}
+  count();
+}
+function changeBooks(){
+  const n=checkedBooks().length;
+  $('bookCount').textContent='已选 '+n+' / '+books.length+' 组';
+  $('filter').textContent=n?'复核范围 · 已勾选 '+n+' 组书籍与音色':'复核范围 · 全部书籍与音色';
+  $('allBooks').textContent=n&&n===books.length?'取消全选':'全选书籍与音色';
+  selected.clear();offset=0;last='';count();
+  $('items').replaceChildren();
+  reload().catch(e=>$('error').textContent=e.message);
+}
+$('books').onchange=changeBooks;
+$('allBooks').onclick=()=>{const inputs=[...$('books').querySelectorAll('input')],v=inputs.some(i=>!i.checked);inputs.forEach(i=>i.checked=v);changeBooks()};
+$('scan').onclick=()=>run(async()=>{
+  const targets=checkedBooks();
+  if(!targets.length)throw Error('请先勾选书籍与音色');
+  await api('',{action:'scan',targets});failedOnly=false;offset=0;last='';selected.clear();await reload();
+});
+$('auto').onchange=()=>run(async()=>{try{await api('',{action:$('auto').checked?'enable':'disable'})}finally{await reload()}});
+$('scope').onclick=()=>run(async()=>{failedOnly=!failedOnly;offset=0;selected.clear();last='';await reload()});
+$('pause').onclick=()=>run(async()=>{
+  ++serial;
+  const d=await api('',{action:$('pause').dataset.action});
+  progress(d);watching=d.running;
+});
+$('all').onclick=()=>run(async()=>{
+  const rows=await pageData(true,true);
+  // Older services return complete token strings for regenerable rows only.
+  const next=new Map();
+  for(const row of rows){
+    const [token,can]=typeof row==='string'?[row,true]:Array.isArray(row)?row:[];
+    if(typeof token!=='string'||!token||typeof can!=='boolean'||next.has(token))
+      throw Error('全选结果格式异常或编号重复，请刷新后重试');
+    next.set(token,can);
+  }
+  selected.clear();next.forEach((can,token)=>selected.set(token,can));last='';await reload();
+  $('notice').textContent='已跨页选择 '+selected.size+' 片'+(rows.some(r=>typeof r==='string')?'，当前服务只返回可重合成项':'');
+});
+$('eligible').onclick=()=>run(async()=>{
+  const ids=await pageData(true);
+  selected.clear();ids.forEach(x=>selected.set(x,true));last='';await reload();
+});
+$('clear').onclick=()=>run(async()=>{selected.clear();last='';await reload()});
+$('close').onclick=()=>{
+  const player=$('player');player.pause();player.removeAttribute('src');player.load();player.hidden=true;
+  $('close').hidden=true;$('playing').textContent='';
+};
+async function regenerate(tokens){
+  const input=$('attempts');
+  if(!input.reportValidity())return;
+  const max_attempts=input.valueAsNumber;
+  if(!confirm('将重新合成 '+tokens.length+' 个句片，每片最多 '+max_attempts+' 次，通过即停止。确认加入队列？'))return;
+  const r=await api('',{action:'regenerate',tokens,max_attempts});
+  if(r.run_id){
+    runId=r.run_id;sessionStorage.setItem('senseRun',runId);
+    completed=false;failedOnly=false;offset=0;
+  }
+  tokens.forEach(t=>selected.delete(t));last='';$('notice').textContent='已加入重合成队列 '+r.count+' 片';await reload();
+}
+$('regen').onclick=()=>run(()=>regenerate([...selected.keys()]));
+$('ignore').onclick=()=>run(async()=>{
+  const tokens=[...selected.keys()];
+  if(!confirm('忽略选中的 '+tokens.length+' 个句片？将保留原音并移出待复核，不标为合格，也不重新合成。'))return;
+  const r=await api('',{action:'ignore',tokens});
+  if(r.count!==tokens.length)throw Error('服务未确认全部忽略，请刷新核对。');
+  tokens.forEach(t=>selected.delete(t));last='';
+  $('notice').textContent='服务已确认忽略 '+r.count+' 片，正在刷新列表…';
+  await reload();
+  $('notice').textContent='已忽略 '+r.count+' 片，保留原音';
+});
+$('refresh').onclick=()=>run(reload);
+$('prev').onclick=()=>run(()=>{offset-=50;return reload()});
+$('next').onclick=()=>run(()=>{offset+=50;return reload()});
+run(async()=>{
+  books=await api('/books');
+  books.forEach((b,i)=>{
+    const label=el('label',''),check=el('input',''),name=b.name+' · '+b.voice+' ×'+b.speed+' · '+b.variant;
+    check.type='checkbox';check.value=i;label.append(check,' '+name);$('books').append(label);
+  });
+  if(!books.length)$('books').textContent='尚无已登记的书籍音色。';
+  $('bookCount').textContent='已选 0 / '+books.length+' 组';
+  await reload();
+});
+let polling=false,tick=0;
+setInterval(async()=>{
+  if(busy||polling||(!watching&&!regenerating&&++tick%5!==0))return;
+  polling=true;
+  const id=serial;
+  try{
+    const d=await api('/progress'+(regenerating?'?run_id='+encodeURIComponent(runId):''));
+    if(busy||id!==serial)return;
+    if(regenerating){
+      progress(d);
+      if(d.regen?.done<d.regen?.total)showRegen(d.regen);
+      else await reload();
+      return;
+    }
+    const changed=d.scan_id!==scanId;
+    if(!watching&&!changed&&!d.running)return;
+    progress(d);
+    if(changed||!d.running||++tick%5===0)await reload();
+  }catch(e){if(!busy&&id===serial&&!$('error').textContent)$('error').textContent=e.message}
+  finally{polling=false}
+},1000);
+</script>
+</html>

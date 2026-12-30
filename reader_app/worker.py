@@ -89,6 +89,7 @@ class LocalSpeech:
                 worker_port = self._pick_worker_port()
                 env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(ROOT/"src"),str(ROOT.parent))), NOVEL_TTS_HOME=str(ROOT),
                            EBOOK_LOCAL_REVISION_TOKEN=self.revision_token,EBOOK_LOCAL_REVISION_PORT=str(self.public_port),
+                           EBOOK_DATA_DIR=str(self.db.path.parent.resolve()),
                            NOVEL_TTS_DATA_DIR=str(self.directory),PYTHONDONTWRITEBYTECODE="1",
                            NOVEL_TTS_HOST=self.worker_host, NOVEL_TTS_PORT=str(self.public_port))
                 for key in ("CACHE_DIR","TMP","BACKUPS","EXPORTS"):

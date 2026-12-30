@@ -61,6 +61,64 @@ class ManageCorpusLoadingTests(ApiTestBase):
         with patch.object(self.service,"canonical_snapshot",side_effect=AssertionError("new cached revision reparsed")):
             self.assertEqual(self._get(route+"directory")["identity"]["book_md5"],updated["book_md5"])
 
+    def test_batch_audio_updates_tab(self):
+        from tests.test_batch_progress_layout import CDP,BROWSER
+        if not BROWSER:self.skipTest("Chromium not installed")
+        from websockets.sync.client import connect
+        from reader_app import audio_updates
+        lib,snap=self._fixture_book()
+        other=self.service.canonical_import("第1章 测试\n这是另一本测试书。","更新测试二",source="sync")
+        lib.ensure_canonical_views()
+        done=set()
+        conflict=False
+        for i in range(2):
+            lib.add_service(dict(name=f"模拟服务{i}",url=f"http://127.0.0.1:{31002+i}",is_default=i==0))
+        def fake(shelf,book,req):
+            if req["action"]=="voices":
+                return dict(voices=[dict(key="one",name="音色")])
+            if req["action"]=="apply":
+                self.assertEqual(len(req["items"]),1)
+                done.add(book)
+                return dict(updated=1)
+            self.assertEqual(req["action"],"check")
+            pack=req["service_id"] if conflict else "same"
+            return dict(scope="test",items=[] if book in done else [dict(key=[0,0,0],pack=pack)])
+        profile=Path(self.tempdir.name)/"updates-chromium"
+        op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with (patch.object(audio_updates,"handle",side_effect=fake),
+              patch.object(lib,"_tts_get_json",side_effect=ApiError(502,"fixture")),
+              patch.object(lib,"_tts_post_json",side_effect=ApiError(502,"fixture"))):
+            proc=subprocess.Popen([BROWSER,"--headless=new","--disable-gpu","--disable-background-networking",
+                "--no-first-run","--no-default-browser-check","--disable-extensions","--no-proxy-server",
+                "--mute-audio","--user-data-dir="+str(profile),"--remote-debugging-port=0","about:blank"],
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                deadline=time.monotonic()+12
+                while not (profile/"DevToolsActivePort").exists() and time.monotonic()<deadline:time.sleep(.05)
+                port=(profile/"DevToolsActivePort").read_text().splitlines()[0]
+                tab=next(v for v in json.load(op.open("http://127.0.0.1:"+port+"/json/list",timeout=5)) if v["type"]=="page")
+                with connect(tab["webSocketDebuggerUrl"],proxy=None) as ws:
+                    c=CDP(ws);c.call("Runtime.enable");c.call("Page.enable")
+                    c.call("Page.navigate",url=self.base_url+"/manage#updates")
+                    c.until("document.querySelectorAll('#bookUpdateList article').length===2 && !document.querySelector('#bookUpdateAll').disabled")
+                    c.js("window.confirm=()=>true;document.querySelector('#bookUpdateAll').click()")
+                    self.assertIn("2 本 · 2 片",c.js("document.querySelector('#bookUpdateApply').textContent"))
+                    c.js("document.querySelector('#bookUpdateList input').click();document.querySelector('#bookUpdateApply').click()")
+                    c.until("document.querySelectorAll('#bookUpdateList article').length===1 && !document.querySelector('#bookUpdateAll').disabled")
+                    self.assertEqual(len(done),1)
+                    c.js("document.querySelector('#bookUpdateAll').click();document.querySelector('#bookUpdateApply').click()")
+                    c.until("!document.querySelector('#bookUpdateList article') && !document.querySelector('#bookUpdateCheck').disabled")
+                    self.assertEqual(done,{snap["work_id"],other["work_id"]})
+                    done.clear();conflict=True
+                    c.js("document.querySelector('#bookUpdateCheck').click()")
+                    c.until("document.querySelectorAll('#bookUpdateList select').length===2 && !document.querySelector('#bookUpdateCheck').disabled")
+                    self.assertTrue(c.js("document.querySelector('#bookUpdateAll').disabled"))
+                    c.js("const source=document.querySelector('#bookUpdateList select');source.selectedIndex=1;source.dispatchEvent(new Event('change'));document.querySelector('#bookUpdateAll').click()")
+                    self.assertIn("1 本 · 1 片",c.js("document.querySelector('#bookUpdateApply').textContent"))
+                    self.assertFalse(c.errors,c.errors)
+            finally:
+                proc.terminate();proc.wait(timeout=12)
+
     def test_actual_manage_chromium_directory_before_both_slow_requests(self):
         from tests.test_batch_progress_layout import CDP,BROWSER
         if not BROWSER:self.skipTest("Chromium not installed")

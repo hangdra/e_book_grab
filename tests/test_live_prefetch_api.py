@@ -156,6 +156,70 @@ class PrefetchTests(unittest.TestCase):
             self.assertEqual(r.content,b"test-wav")
             self.assertEqual(client.delete(u,params={"session_id":self.sid}).json()["status"],"cancelled")
 
+    def test_actual_http_mixed_empty_window_and_next_window(self):
+        import io
+        import wave
+        import numpy as np
+        from dataclasses import replace
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from novel_tts.api import speech
+        from novel_tts.services import synth,pool_corpus
+        from novel_tts.services.live_prefetch import LivePrefetch
+        app=FastAPI()
+        app.include_router(speech.router)
+        voice=synth.VoiceAsset("test","test","preset")
+        calls=[]
+        def generate(jobs,**kw):
+            texts=[text for text,_ in jobs]
+            calls.append(texts)
+            return [np.full(960+ord(t[-2])%100,.1,dtype=np.float32) for t in texts]
+        engine=SimpleNamespace(name="mock",synthesize_batch=generate)
+        punctuation={0:"……",5:"！！！",11:"？！",19:"——",30:"。"}
+        with tempfile.TemporaryDirectory(prefix="prefetch-empty-window-") as tmp, \
+             patch.dict(os.environ,{"NOVEL_TTS_DATA_DIR":tmp,"NOVEL_TTS_CACHE_DIR":tmp+"/cache",
+                    "EBOOK_DATA_DIR":tmp,"NOVEL_TTS_SHARED_POOL":"1","NOVEL_TTS_SENTENCE_VARIANTS":"1"}), \
+             patch.object(speech.voice_service,"resolve",return_value=voice), \
+             patch.object(speech.library,"reader_profile",return_value={"format":"wav","bitrate":0}), \
+             patch.object(synth,"settings",replace(synth.settings,batch_size=32)), \
+             patch.object(synth,"_engine_for",return_value=engine), \
+             patch.object(synth.quality,"check_audio",return_value=synth.quality.QualityReport()), \
+             patch.object(synth.quality,"seed_retries",return_value=0), \
+             patch.object(synth,"_slow_rate",return_value=None):
+            dispatcher=LivePrefetch(speech._live_lookup,speech._live_generate,
+                self.busy.is_set,lookup_many=speech._live_lookup_many)
+            try:
+                with patch.object(speech,"_live_windows",dispatcher),TestClient(app) as client:
+                    url="/api/v1/tts/prefetch"
+                    def submit(texts):
+                        r=client.post(url,json={"session_id":self.sid,"voice_id":"test",
+                            "auto_markup":False,"items":[{"id":str(i),"text":t} for i,t in enumerate(texts)]})
+                        self.assertEqual(r.status_code,200)
+                        wid=r.json()["window_id"]
+                        self.wait(lambda:dispatcher.status(wid,self.sid)["status"]=="done")
+                        return url+"/"+wid,dispatcher.status(wid,self.sid)
+                    mixed=[punctuation.get(i,"第一窗测试"+chr(0x4e00+i)+"。") for i in range(32)]
+                    u,snap=submit(mixed)
+                    self.assertTrue(snap["complete"])
+                    for i,item in enumerate(snap["items"]):
+                        if i in punctuation:
+                            self.assertEqual((item["status"],item["error"]),("failed","empty_spoken_text"))
+                            self.assertEqual(client.get(u+"/audio",params={"session_id":self.sid,"item_id":str(i)}).status_code,409)
+                        else:
+                            self.assertEqual(item["status"],"ready")
+                    r=client.get(u+"/audio",params={"session_id":self.sid,"item_id":"1"})
+                    self.assertEqual(r.status_code,200)
+                    with wave.open(io.BytesIO(r.content)) as wav:self.assertGreater(wav.getnframes(),0)
+                    self.assertEqual(len(calls),1)
+                    self.assertEqual(set(calls[0]),{t for i,t in enumerate(mixed) if i not in punctuation})
+                    nxt=["第二窗测试"+chr(0x4e00+i)+"。" for i in range(32)]
+                    _,next_snap=submit(nxt)
+                    self.assertTrue(all(i["status"]=="ready" for i in next_snap["items"]))
+                    self.assertEqual([len(c) for c in calls],[27,32])
+                    self.assertEqual(set(calls[1]),set(nxt))
+                    self.assertEqual(pool_corpus.get_pool().stats()["pending_refs"],0)
+            finally:dispatcher.close()
+
     def test_actual_shared_pool_http_core(self):
         import io
         import wave

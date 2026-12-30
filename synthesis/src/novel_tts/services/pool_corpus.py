@@ -129,7 +129,7 @@ def release_checkpoint(identity):
     return 0
 
 
-def prepare(result, manifest_path, fmt, bitrate):
+def prepare(result, manifest_path, fmt, bitrate, *, restore=None):
     direct = getattr(result,"pool_recipe",None)
     if not enabled():
         if direct is not None:raise RuntimeError("共享断点无法在关闭共享池时发布")
@@ -149,6 +149,8 @@ def prepare(result, manifest_path, fmt, bitrate):
         recipe=checkpoint.compose(direct["parts"],direct["gain"],direct["count"])
         if recipe!=direct:
             raise ValueError("持久断点配方已变化")
+        if restore is not None:
+            recipe=restore(recipe)
     else:
         if getattr(result,"pool_pcm",None) is None or result.pool_gain is None:
             return None

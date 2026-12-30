@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -174,7 +175,7 @@ def _ordinary_retry_exhausted(row):
 
 def _tail_rescue_pending(row,engine_name):
     """One extra physical QC rescue, exclusively for the formal Qwen tail."""
-    if engine_name!="qwen3tts" or not _ordinary_retry_exhausted(row):return False
+    if "sense_failures" in row or engine_name!="qwen3tts" or not _ordinary_retry_exhausted(row):return False
     receipt=row.get("rescue") or {}
     if receipt.get("status")=="failed":return False
     if receipt.get("status")=="hard_pass_pending_commit":return True
@@ -1498,6 +1499,7 @@ def synthesize_groups(
     progress: Callable[[int, int], None] | None = None,
     context_breaks: Iterable[int] | None = None,
     on_qc_failure: Callable[[int], None] | None = None,
+    pronunciation_map: list[dict] | None = None,
 ) -> list[SynthResult]:
     """一次批量合成多个独立句组，返回与 groups 一一对应的结果。
 
@@ -1543,6 +1545,9 @@ def synthesize_groups(
     for group in groups:
         _check_engine_texts([str(t or "").strip() for t in group])
     prepared_groups = [_prepared_sentences(group) for group in groups]
+    if pronunciation_map:
+        prepared_groups=[[(i,mapping.get(t,t)) for i,t in group]
+                         for group,mapping in zip(prepared_groups,pronunciation_map,strict=True)]
     flat_meta = [
         (group_index, original_index, text)
         for group_index, prepared in enumerate(prepared_groups)
@@ -1736,6 +1741,7 @@ def synthesize_groups_streaming(
     groups: list[list[str]],
     voice: VoiceAsset,
     *,
+    pronunciation_map: list[dict] | None = None,
     speed: float = 1.0,
     engine_name: str | None = None,
     sample_rate: int = 24000,
@@ -1768,6 +1774,9 @@ def synthesize_groups_streaming(
     live_mode: bool = False,
     retry_failures=None,
     retry_phase: str = "first_pass",
+    sense_retries: int | None = None,
+    qc_retries: int | None = None,
+    on_sense_failure=None,
     _checkpoint_encoder=None,
 ) -> dict:
     """任务级按预计时长排序的流式合成：块完成一个就回调一个。
@@ -1811,6 +1820,9 @@ def synthesize_groups_streaming(
     # containing a rejected sentence: other valid parts remain resumable.
     safe_groups = [[t if len(str(t or "").strip()) <= _engine_text_limit() else "" for t in group] for group in groups]
     prepared_groups = [_prepared_sentences(group) for group in safe_groups]
+    if pronunciation_map:
+        prepared_groups=[[(i,mapping.get(t,t)) for i,t in group]
+                         for group,mapping in zip(prepared_groups,pronunciation_map,strict=True)]
     flat_meta = []
     kept_positions = []
     position = 0
@@ -1843,8 +1855,30 @@ def synthesize_groups_streaming(
                 on_failed_group(g, dict(sentence_index=i, part_index=None,
                     reason="input_too_long", attempts=0, retry_count=0, raw_text=str(groups[g][i])[:100],
                     message=f"输入超长 {n} 字，硬上限 {_engine_text_limit()}，未送入 GPU"))
+    empty_live_groups=set()
+    assembly_failed_groups=set()
+    def _report_empty_live(candidates):
+        # The real text frontend, including markup and normalization, is the
+        # authority for speechlessness. A punctuation-only live sentence is
+        # not a durable zero-sample recipe and must never reach publication.
+        if not live_mode or on_failed_group is None:
+            return
+        for g in candidates:
+            if g in rejected_groups or g in empty_live_groups:
+                continue
+            empty_live_groups.add(g)
+            rejected_groups.add(g)
+            on_failed_group(g,dict(sentence_index=0,part_index=None,
+                reason="empty_spoken_text",attempts=0,retry_count=0,
+                message="文本规范化后没有可发音片段，未合成或保存音频"))
+
     flat = [text for _, _, text in flat_meta]
     if not flat:
+        _report_empty_live(range(len(groups)))
+        if empty_live_groups:
+            _report_rejected()
+            return {"stopped":False,"parts":0,"groups":len(groups),
+                    "failed":len(selected_rejections())+len(empty_live_groups)}
         if rejected and on_failed_group is not None:
             _report_rejected()
             return {"stopped": False, "parts": 0, "groups": len(groups), "failed": len(selected_rejections())}
@@ -1897,7 +1931,12 @@ def synthesize_groups_streaming(
             continue
         group_units[group_index].append((original_index, unit))
         flat_units.append(unit)
-    if not flat_units:
+    _report_empty_live(g for g,units in enumerate(group_units) if not units or not any(u.parts for _,u in units))
+    if not flat_units or (live_mode and len(rejected_groups)==len(groups)):
+        if empty_live_groups:
+            _report_rejected()
+            return {"stopped":False,"parts":0,"groups":len(groups),
+                    "failed":len(selected_rejections())+len(empty_live_groups)}
         if rejected and on_failed_group is not None:
             _report_rejected()
             return {"stopped": False, "parts": 0, "groups": len(groups), "failed": len(selected_rejections())}
@@ -2291,13 +2330,25 @@ def synthesize_groups_streaming(
         return result
 
     def _emit_group(group_index: int) -> None:
-        if group_index in rejected_groups:
-            # Keep the valid PCM .part records, never claim the incomplete block is complete.
+        if group_index in rejected_groups or group_index in assembly_failed_groups:
+            # Keep the valid PCM/SQL checkpoint records, never claim an incomplete block is complete.
             return
-        path = chunk_paths.pop(group_index, None)
-        handle = open(path, "rb") if path is not None else chunk_files.pop(group_index, None)
-        with handle if handle is not None else nullcontext():
-            result = _assemble_group(group_index, handle)
+        try:
+            path = chunk_paths.pop(group_index, None)
+            handle = open(path, "rb") if path is not None else chunk_files.pop(group_index, None)
+            with handle if handle is not None else nullcontext():
+                result = _assemble_group(group_index, handle)
+        except (OSError,ValueError,RuntimeError,sqlite3.Error,TypeError,KeyError,IndexError):
+            if not live_mode or on_failed_group is None:
+                raise
+            # This group's assembly/validation failed, not the other 31.
+            # The durable checkpoint stays available for an exact retry.
+            assembly_failed_groups.add(group_index)
+            logger.warning("live recipe assembly failed for group %d; keep checkpoint",group_index,exc_info=True)
+            on_failed_group(group_index,dict(sentence_index=0,part_index=None,
+                reason="live_recipe_assemble_failed",attempts=0,retry_count=0,
+                message="实时语料配方组装/校验失败，已持久断点保留，请重试"))
+            return
         # 写盘线程收到回调后就可能删除 .part，Windows 要求先关闭文件。
         if on_group is not None:
             on_group(group_index, result)
@@ -2590,6 +2641,7 @@ def synthesize_groups_streaming(
                 # Never combine different remaining seed/budget schedules.
                 row = deferred_rows[i]
                 alias_key = (alias_key,tuple(row["seeds"]),row["budget"],
+                    row.get("sense_failures"),
                     bool(row.get("full_budget_recovery_pending")),int(row.get("full_budget_recovery_attempts",0)),
                     bool(row.get("full_budget_retry_text")),
                     _tail_rescue_pending(row,engine.name),
@@ -2889,7 +2941,7 @@ def synthesize_groups_streaming(
         if rejected and on_failed_group is not None:
             _report_rejected()
         return {"stopped":False,"parts":sum(part_ready),"groups":len(groups),
-                "failed":len(selected_rejections()),"cache_miss_parts":len(missing_ids)+sum(i in selected_parts for i in soft_rows),**_retry_result()}
+                "failed":len(selected_rejections())+len(empty_live_groups)+len(assembly_failed_groups),"cache_miss_parts":len(missing_ids)+sum(i in selected_parts for i in soft_rows),**_retry_result()}
 
     previous = {}
     if persistent and ledger:
@@ -3060,6 +3112,14 @@ def synthesize_groups_streaming(
                            full_budget_recovery_attempts=int(old.get("full_budget_recovery_attempts",0))+
                               int(bool(old.get("full_budget_recovery_pending"))),
                            full_budget_retry_text=bool(old.get("full_budget_retry_text")))
+            if qc_retries is not None:
+                # The ledger counts all charged attempts. Only failures at
+                # the current gate spend that gate's retries.
+                mismatch = row["failure_source"] == "sense_voice"
+                sense_count = (old or {}).get("sense_failures",0) + int(mismatch)
+                qc_count = charged_attempts(row) - sense_count
+                row["sense_failures"] = sense_count
+                row["budget"] = (qc_count + sense_retries if mismatch else sense_count + qc_retries)
             records[deferred_keys[j]] = row
             deferred_rows[j] = row
         try:retry_failures.put_many(records)
@@ -3228,6 +3288,21 @@ def synthesize_groups_streaming(
     def slow_candidate_state():
         return len(failures),sum(int(np.asarray(r["piece"]).nbytes) for r in failures if r.get("piece") is not None)
 
+    def sense_mismatches(outcomes, index):
+        if sense_retries is None:
+            return set()
+        from . import sense_check
+        clips = [(j,pcm,sample_rate) for j,pcm,error in outcomes
+                 if error is None and not manually_skipped(index(j))]
+        heard = sense_check.recognize_many(clips)
+        failed = set()
+        for j,_,_ in clips:
+            if isinstance(heard[j], Exception):
+                raise RuntimeError(f"SenseVoice 自检失败，未进入音频质检。{heard[j]}") from heard[j]
+            if not sense_check.matches(part_texts[index(j)],heard[j]):
+                failed.add(j)
+        return failed
+
     def deliver_window(slot,missing,outcomes,seed,batch_engine_ms,window_stopped):
         # This is the ONLY owner of mutable sentence/alias/manifest/ledger
         # state while the async lane is active. GPU work is never called here.
@@ -3251,6 +3326,7 @@ def synthesize_groups_streaming(
             batch_unit_events: list[tuple[int, int, int, int]] = []
             batch_part_events: list[tuple[int, int, int, int]] = []
             failed_before = len(failures)
+            mismatches = sense_mismatches(outcomes, missing.__getitem__)
             for (j, piece, error), dur_ms in zip(outcomes, weights):
                 i = missing[j]
                 # If user accepted all logical occurrences during engine work,
@@ -3262,12 +3338,20 @@ def synthesize_groups_streaming(
                 engine_share_ms = batch_engine_ms * dur_ms / total_batch_audio_ms
                 performance.count(parts=1)
                 t_qc=time.perf_counter()
-                report = (_generation_failure_report(error) if error is not None else
-                          quality.check_audio(piece, sample_rate, part_texts[i]))
+                mismatch = j in mismatches
+                if mismatch:
+                    report = quality.QualityReport(ok=False, issues=["sense_mismatch"])
+                elif error is not None:
+                    report = _generation_failure_report(error)
+                else:
+                    report = quality.check_audio(piece, sample_rate, part_texts[i])
                 slow_rate = None
                 if report.ok:
                     slow_rate = _slow_rate(piece, part_texts[i], sample_rate)
-                if error is None:
+                    if slow_rate is not None and qc_retries is not None:
+                        report = quality.QualityReport(ok=False, issues=["slow_speech"],
+                                                       metrics=_slow_assessment(slow_rate,report) or {})
+                if error is None and not mismatch:
                     quality_ms+=(time.perf_counter()-t_qc)*1000
                     quality_items+=1
                 rescue_receipt=None
@@ -3295,7 +3379,10 @@ def synthesize_groups_streaming(
                     commit_shared(i, piece, engine_share_ms, batch_part_events, batch_unit_events,seed=seed)
                 else:
                     performance.count(failed_sec=engine_share_ms / 1000)
-                    _report_qc_failure()
+                    if mismatch:
+                        on_sense_failure()
+                    else:
+                        _report_qc_failure()
                     record = {
                             "index": i,
                             "seed": seed,
@@ -3304,7 +3391,7 @@ def synthesize_groups_streaming(
                             "piece": piece,
                             "report": report,
                             "engine_error": str(error) if error is not None else None,
-                            "failure_source": ("audio_qc" if error is None else
+                            "failure_source": ("sense_voice" if mismatch else "audio_qc" if error is None else
                                 "engine_qc" if isinstance(error,quality.QualityError) else
                                 "true_no_eos" if type(error).__name__ in {"GraphIncompleteError","OfficialGenerationIncompleteError"}
                                 and hasattr(error,"indices") and not _capacity_recovery_required(error)
@@ -3839,11 +3926,15 @@ def synthesize_groups_streaming(
                                for j,piece,_ in outcomes]
                     total=max(1,sum(durations))
                     part_events=[];unit_events=[];finalized=0;replaced=0
+                    mismatches = sense_mismatches(outcomes, lambda j: chosen[j][0])
                     for (j,piece,error),dur in zip(outcomes,durations):
                         members=chosen[j];leader=members[0];meta=soft_rows[leader]
                         if meta["soft_attempts"]==0:performance.count(retried=1)
                         rate=None;fast=False;assessment=None
-                        if error is None:
+                        if j in mismatches:
+                            on_sense_failure()
+                            report=quality.QualityReport(ok=False,issues=["sense_mismatch"])
+                        elif error is None:
                             t_qc=time.perf_counter()
                             report=quality.check_audio(piece,sample_rate,part_texts[leader])
                             if report.ok:
@@ -3854,7 +3945,7 @@ def synthesize_groups_streaming(
                             qc_ms+=(time.perf_counter()-t_qc)*1000;qc_items+=1
                         else:
                             report=_generation_failure_report(error)
-                        if not report.ok or not fast:_report_qc_failure()
+                        if j not in mismatches and (not report.ok or not fast):_report_qc_failure()
                         pool=checkpoints[part_groups[leader]].pool
                         if any(checkpoints[part_groups[i]].pool is not pool for i in members):
                             raise RuntimeError("slow retry alias crosses independent asset pool")
@@ -3971,5 +4062,5 @@ def synthesize_groups_streaming(
                              {part_groups[i] for i in soft_rows if i in selected_parts})
                             if retry_failures is not None else set())
     return {"stopped": stopped, "parts": sum(part_ready), "groups": len(groups),
-            "failed": terminal_count + len(selected_rejections()),
+            "failed": terminal_count + len(selected_rejections()) + len(empty_live_groups) + len(assembly_failed_groups),
             "retry_pending_groups":pending_groups, **_retry_result()}

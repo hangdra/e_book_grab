@@ -128,6 +128,12 @@
   #retiredStatus{line-height:1.7;}
   #panel-edits details{border:1px solid var(--line);border-radius:12px;background:var(--card);margin:12px 0;padding:16px;}
   #panel-edits summary{cursor:pointer;font-weight:600;}
+  #bookUpdateList article{border:1px solid var(--line);border-radius:12px;padding:15px;margin:10px 0;background:var(--card);overflow-wrap:anywhere}
+  #bookUpdateList label{display:flex;align-items:center;gap:10px;font-weight:600;cursor:pointer}
+  #bookUpdateList p{color:var(--muted);margin:7px 0 0 25px}
+  #bookUpdateList select{max-width:100%;margin-left:8px;padding:5px}
+  #bookUpdateIssues{margin:12px 0;color:var(--muted);overflow-wrap:anywhere}
+  #bookUpdateProgress{width:100%;margin:12px 0}
   #panel-edits article{border-top:1px solid var(--line);padding:14px 0 0;margin-top:14px;overflow-wrap:anywhere;}
   #panel-edits p{color:var(--muted);line-height:1.6;}
   #panel-edits ol{line-height:1.8;margin:6px 0;padding-left:3.5em;}
@@ -490,6 +496,7 @@
   /* 多音色对话框：左右两列 + 列表内部滚动，底部按钮永远可见 */
   #voicesDialog[open]{ display:flex; flex-direction:column; width:min(980px, calc(100vw - 32px)); height:min(92vh, 880px); }
   #voicesDialog .dlg-head, #voicesDialog .dlg-foot{ flex:0 0 auto; }
+  #voicesDialog .dlg-foot, #speechUpdates .dlg-foot{ flex-wrap:wrap; }
   #voicesDialog .dlg-body{
     flex:1 1 auto; min-height:0; display:flex; flex-direction:column;
     overflow-x:hidden; overflow-y:auto;
@@ -794,10 +801,25 @@
   <nav class="tabs">
     <button class="tab active" data-tab="books">书架 <span class="count" id="tabBookCount">0</span></button>
     <button class="tab" data-tab="services">朗读服务 <span class="count" id="tabServiceCount">0</span></button>
+    <button class="tab" data-tab="updates">语料更新 <span class="count" id="bookUpdateCount">0</span></button>
     <button class="tab" data-tab="edits">待重新合成</button>
     <button class="tab" data-tab="retired">遗弃语料</button>
     <button class="tab" data-tab="reader">朗读停顿</button>
   </nav>
+
+  <section class="panel" id="panel-updates" hidden>
+    <div class="toolbar">
+      <button class="btn" id="bookUpdateCheck">检查全部服务器</button>
+      <button class="btn" id="bookUpdateAll" disabled>全选</button>
+      <button class="btn primary" id="bookUpdateApply" disabled>下载并覆盖所选</button>
+      <button class="btn" id="bookUpdateStop" hidden>停止</button>
+    </div>
+    <p class="hint">按书汇总所有已配置朗读服务的纠音和重合成记录。只更新已下载的句片，跳过本地改过的句子。全量核验请到单书的「朗读数据」中手动执行。</p>
+    <div id="bookUpdateStatus" role="status"></div>
+    <progress id="bookUpdateProgress" hidden></progress>
+    <details id="bookUpdateIssues" hidden><summary></summary><div></div></details>
+    <div id="bookUpdateList"></div>
+  </section>
 
   <section class="panel" id="panel-retired" hidden>
     <div class="toolbar">
@@ -1212,8 +1234,31 @@
     <button type="button" class="btn" id="btnVoicesPause" hidden title="暂停或继续合成、下载">暂停</button>
     <button type="button" class="btn danger" id="btnVoicesCancel" hidden>取消任务</button>
     <button type="button" class="btn danger" id="btnVoicesDelete" hidden>删除本地</button>
+    <button type="button" class="btn" id="checkSpeechUpdates">检查语料更新</button>
     <button type="button" class="btn" id="btnVoicesDownloadOnly" hidden>仅下载现有</button>
     <button type="button" class="btn primary" id="btnVoicesStart">下载所选音色</button>
+  </div>
+</dialog>
+
+<dialog id="speechUpdates" class="wide">
+  <div class="dlg-head"><h2>检查语料更新</h2><button class="icon-btn x" data-close aria-label="关闭">×</button></div>
+  <div class="dlg-body">
+    <p id="updateSource"></p>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="updateVoice" aria-label="已下载的音色" style="max-width:100%"></select>
+      <button class="btn primary" id="updateCheck">增量检查</button>
+      <details><summary>高级</summary><button class="btn" id="updateAudit">全量核验</button></details>
+    </div>
+    <p class="hint">只检查已下载的共享池录音。默认读取合成端变更记录，未下载的章节请用「仅下载现有」。</p>
+    <p role="status" id="updateStatus"></p>
+    <audio id="updatePlayer" controls hidden style="max-width:100%"></audio>
+    <div id="updateRows" style="max-height:43vh;overflow:auto"></div>
+  </div>
+  <div class="dlg-foot">
+    <button class="btn" id="updateSelect">全选</button>
+    <span class="spacer"></span>
+    <button class="btn primary" id="updateApply">下载并替换所选</button>
+    <button class="btn" data-close>关闭</button>
   </div>
 </dialog>
 
@@ -4809,6 +4854,92 @@
   });
   $('#btnVoicesStart').addEventListener('click',()=>startVoicesSync(false));
   $('#btnVoicesDownloadOnly').addEventListener('click',()=>startVoicesSync(true));
+
+  (() => {
+    const dlg=$('#speechUpdates'), voices=$('#updateVoice'), status=$('#updateStatus'), list=$('#updateRows');
+    const chosen=new Set(), player=$('#updatePlayer');
+    let url,service,scope,rows=[],busy=false;
+    const post=(action,items=[])=>jsonApi(url,'POST',{action,service_id:service,voice_key:voices.value,scope,items});
+    function controls(){
+      voices.disabled=busy;
+      for(const id of ['updateCheck','updateAudit'])$('#'+id).disabled=busy||!voices.value;
+      $('#updateApply').disabled=busy||!chosen.size;
+      $('#updateApply').textContent='下载并替换所选（'+chosen.size+'）';
+      $('#updateSelect').disabled=busy||!rows.length;
+      $('#updateSelect').textContent=chosen.size===rows.length&&rows.length?'取消全选':'全选';
+      for(const el of dlg.querySelectorAll('[data-close],#updateRows input,#updateRows button'))el.disabled=busy;
+    }
+    function clear(){
+      rows=[];chosen.clear();list.replaceChildren();player.pause();player.removeAttribute('src');player.hidden=true;
+    }
+    async function run(fn){
+      if(busy)return;
+      busy=true;controls();
+      try{await fn()}catch(e){status.textContent=e.message+' 请重新检查后继续。'}
+      finally{busy=false;controls()}
+    }
+    async function check(action='check',prefix=''){
+      clear();status.textContent=prefix+'正在核对已下载的录音…';
+      const d=await post(action);
+      scope=d.scope;rows=d.items;
+      status.textContent=prefix+(d.full?'全量核验':'增量检查')+'发现 '+rows.length+' 个可更新句片。'+
+        (d.edited?'本地正文已编辑，已跳过 '+d.skipped+' 个文字或位置不符的句片。':'');
+      for(const row of rows){
+        const div=document.createElement('div'),label=document.createElement('label');
+        div.style.cssText='display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #8883';
+        label.style.cssText='flex:1;overflow-wrap:anywhere;cursor:pointer';
+        const box=document.createElement('input');box.type='checkbox';
+        box.onchange=()=>{box.checked?chosen.add(row):chosen.delete(row);controls()};
+        label.append(box,' 第'+(row.chapter+1)+'章 · 第'+(row.index+1)+'句 · 第'+(row.part+1)+'片　'+row.text);
+        const play=document.createElement('button');play.className='btn';play.textContent='试听新版';
+        play.onclick=()=>run(async()=>{
+          const a=await post('preview',[row]);
+          player.src='data:audio/'+(a.format==='opus'?'ogg':a.format)+';base64,'+a.data;
+          player.hidden=false;await player.play();
+        });
+        div.append(label,play);list.append(div);
+      }
+    }
+    $('#checkSpeechUpdates').onclick=()=>run(async()=>{
+      const s=S.voices;
+      if(!s?.serviceId||s.running){toast('请先选择朗读服务，并等待当前任务完成',true);return}
+      clear();voices.replaceChildren();service=s.serviceId;
+      url='/api/library/books/'+encodeURIComponent(s.book.id)+'/readaloud/audio-changes';
+      $('#updateSource').textContent=s.book.name+' · '+((S.data.services||[]).find(x=>x.id===service)?.name||service);
+      dlg.showModal();status.textContent='正在读取本地音色…';
+      const data=await post('voices');
+      for(const v of data.voices)voices.add(new Option(v.name+' · '+v.variant,v.key));
+      if(!voices.value){status.textContent='本书没有可核验的已下载音色。';return}
+      await check();
+    });
+    voices.onchange=$('#updateCheck').onclick=()=>run(()=>check());
+    $('#updateAudit').onclick=()=>run(async()=>{
+      if(confirm('全量核验将逐块比较该音色所有已下载句片，可能耗时较长。仅在变更记录缺失或首次核对旧语料时使用。继续吗？'))await check('audit');
+    });
+    $('#updateSelect').onclick=()=>{
+      const all=chosen.size!==rows.length;chosen.clear();
+      list.querySelectorAll('input').forEach((el,i)=>{el.checked=all;if(all)chosen.add(rows[i])});controls();
+    };
+    $('#updateApply').onclick=()=>run(async()=>{
+      const items=[...chosen];
+      if(!confirm('将替换选中的 '+items.length+' 个句片。已成功的块会保留，失败的块可重新检查。继续吗？'))return;
+      let done=0;
+      try{
+        while(done<items.length){
+          status.textContent='正在更新 '+done+' / '+items.length+' 片';
+          const batch=items.slice(done,done+32);
+          const r=await post('apply',batch);
+          if(r.updated!==batch.length)throw Error('提交数量不符');
+          done+=r.updated;
+        }
+        await check('check','已更新 '+done+' 片。');
+      }catch(e){clear();throw e}
+      finally{if(S.voices)loadVoicesCorpora(true)}
+    });
+    dlg.addEventListener('cancel',e=>{if(busy)e.preventDefault()});
+    dlg.addEventListener('click',e=>{if(e.target===dlg&&busy)e.stopImmediatePropagation()});
+    dlg.addEventListener('close',clear);
+  })();
   $('#btnVoicesDelete').addEventListener('click', deleteSelectedVoices);
   $('#voicesHistoryList').addEventListener('click',e=>{const b=e.target.closest('[data-history-scope]');if(b&&!b.disabled)void deleteHistoryScope(b.dataset.historyScope);});
   $('#btnVoicesPause').addEventListener('click', toggleVoicesPause);
@@ -6484,6 +6615,157 @@
     }catch(e){editBusy=false;editSelection();$('#editStatus').textContent=e.message;}
   };
 
+  const bookUpdates=(()=>{
+    const list=$('#bookUpdateList'),status=$('#bookUpdateStatus'),bar=$('#bookUpdateProgress');
+    const all=$('#bookUpdateAll'),apply=$('#bookUpdateApply'),check=$('#bookUpdateCheck'),stop=$('#bookUpdateStop');
+    const issues=$('#bookUpdateIssues'),plans=new Map();
+    let busy=false,stopped=false,services=[],errors=0;
+    const post=(book,action,params={})=>jsonApi('/api/library/books/'+encodeURIComponent(book.id)+'/readaloud/audio-changes','POST',{action,...params});
+    function warn(message){
+      const p=document.createElement('p');p.textContent=message;
+      issues.lastElementChild.append(p);issues.hidden=false;
+      issues.firstElementChild.textContent='待处理提示（'+(++errors)+'）';
+    }
+    function controls(){
+      const ready=[...plans.values()].filter(p=>!p.pending);
+      const selected=ready.filter(p=>p.box.checked);
+      $('#bookUpdateCount').textContent=plans.size;
+      all.disabled=busy||!ready.length;check.disabled=busy;stop.hidden=!busy;
+      all.textContent=selected.length&&ready.length===selected.length?'取消全选':'全选';
+      apply.disabled=busy||!selected.length;
+      apply.textContent='下载并覆盖所选（'+selected.length+' 本 · '+selected.reduce((n,p)=>n+p.count,0)+' 片）';
+    }
+    function progress(msg,n,total){
+      bar.hidden=false;bar.max=total||1;bar.value=n;
+      status.textContent=msg+' · '+n+' / '+total+'（'+Math.floor(100*n/(total||1))+'%）';
+    }
+    function render(book,groups){
+      const previous=plans.get(book.id);
+      if(!groups.length){previous?.card.remove();plans.delete(book.id);controls();return}
+      const card=document.createElement('article'),label=document.createElement('label'),box=document.createElement('input');
+      box.type='checkbox';box.onchange=controls;
+      label.append(box,book.name||book.id);card.append(label);
+      const plan={book,card,box,groups};
+      function update(){
+        plan.pending=groups.some(g=>!g.choice);
+        plan.count=groups.reduce((n,g)=>n+(g.choice?.length||0),0);
+        box.disabled=plan.pending;
+        if(plan.pending)box.checked=false;
+        controls();
+      }
+      for(const group of groups){
+        const line=document.createElement('p');card.append(line);
+        const unique=new Map();let conflict=false;
+        for(const source of group.sources){
+          for(const item of source.data.items){
+            const key=item.key.join('/');
+            if(unique.has(key)){
+              if(unique.get(key).item.pack!==item.pack)conflict=true;
+            }else unique.set(key,{source,item});
+          }
+        }
+        line.textContent=group.voice.name+' · '+group.sources.map(s=>s.name+' '+s.data.items.length+' 片').join(' / ');
+        if(conflict){
+          const select=document.createElement('select');
+          select.add(new Option('录音冲突，选择此音色的来源',''));
+          group.sources.forEach((s,i)=>select.add(new Option(s.name+' · '+s.data.items.length+' 片',String(i))));
+          select.onchange=()=>{
+            const source=group.sources[select.value];
+            group.choice=source?source.data.items.map(item=>({source,item})):null;update()
+          };
+          line.append(select);
+        }else group.choice=[...unique.values()];
+      }
+      if(previous)previous.card.replaceWith(card);else list.append(card);
+      plans.set(book.id,plan);update();
+    }
+    async function inspect(book){
+      const groups=[];
+      try{
+        const {voices}=await post(book,'voices');
+        for(const voice of voices){
+          const sources=[];
+          for(const service of services){
+            if(stopped)return;
+            const params={service_id:service.id,voice_key:voice.key};
+            try{
+              const data=await post(book,'check',params);
+              if(data.items.length)sources.push({params,data,name:service.name||service.url||service.id});
+              if(data.skipped)warn(book.name+' · '+service.name+' · 本地正文有改动，跳过 '+data.skipped+' 片');
+            }catch(e){warn(book.name+' · '+voice.name+' · '+service.name+' · '+e.message)}
+          }
+          if(sources.length)groups.push({voice,sources});
+        }
+      }catch(e){warn(book.name+' · '+e.message)}
+      if(!stopped)render(book,groups);
+    }
+    async function run(fn){
+      if(busy)return;
+      busy=true;stopped=false;stop.disabled=false;list.inert=true;controls();
+      try{await fn()}catch(e){status.textContent='操作中断，请重新检查。'+e.message}
+      finally{busy=false;list.inert=false;controls()}
+    }
+    function scan(){return run(async()=>{
+      plans.clear();list.replaceChildren();controls();errors=0;issues.hidden=true;issues.lastElementChild.replaceChildren();
+      status.textContent='正在读取书架和服务列表…';bar.hidden=true;
+      const data=await api('/api/library/state?directory=1');
+      services=data.services||[];
+      if(!services.length){status.textContent='请先在朗读服务中添加服务器。';return}
+      const books=data.books||[];let next=0,done=0;
+      async function worker(){
+        while(!stopped&&next<books.length){
+          const book=books[next++];await inspect(book);
+          progress('增量检查 '+services.length+' 台服务器，发现 '+plans.size+' 本',++done,books.length)
+        }
+      }
+      await Promise.all([worker(),worker(),worker()]);
+      status.textContent=(stopped?'检查已停止':'检查完成')+' · '+services.length+' 台服务器 · '+plans.size+' 本可更新'+(errors?'，请查看待处理提示':'');
+    })}
+    check.onclick=scan;
+    stop.onclick=()=>{stopped=true;stop.disabled=true;status.textContent='当前请求结束后停止，已提交的更新保留。'};
+    all.onclick=()=>{
+      const select=[...plans.values()].some(p=>!p.pending&&!p.box.checked);
+      plans.forEach(p=>p.box.checked=select&&!p.pending);controls()
+    };
+    apply.onclick=()=>{
+      const picked=[...plans.values()].filter(p=>!p.pending&&p.box.checked);
+      const total=picked.reduce((n,p)=>n+p.count,0);
+      if(!picked.length||!confirm('确认下载并覆盖 '+picked.length+' 本书的 '+total+' 个本地句片？已成功的更新会保留。'))return;
+      run(async()=>{
+        let done=0,failed=0;
+        for(const p of picked){
+          if(stopped)break;
+          const jobs=new Map();
+          for(const g of p.groups)for(const {source,item} of g.choice){
+            if(!jobs.has(source))jobs.set(source,[]);
+            jobs.get(source).push(item)
+          }
+          for(const [source,items] of jobs){
+            if(stopped)break;
+            try{
+              for(let i=0;i<items.length&&!stopped;i+=32){
+                progress('正在更新《'+p.book.name+'》 · '+source.name,done,total);
+                const batch=items.slice(i,i+32).map(({key,old,generation,pack})=>({key,old,generation,pack}));
+                const r=await post(p.book,'apply',{...source.params,scope:source.data.scope,items:batch});
+                if(r.updated!==batch.length)throw Error('提交数量不符');
+                done+=r.updated;
+              }
+            }catch(e){failed++;warn(p.book.name+' · '+source.name+' · '+e.message)}
+          }
+          if(stopped){
+            p.box.checked=false;p.box.disabled=true;p.pending=true;
+            const note=document.createElement('p');note.textContent='任务已停止，请重新检查本书的剩余更新。';
+            p.card.append(note);
+          }else await inspect(p.book);
+          controls();
+        }
+        progress(stopped?'已停止，请重新检查剩余更新':'下载结束，失败 '+failed+' 组，已确认更新',done,total);
+        if(done)void load(true,{ids:picked.map(p=>p.book.id),resumeWaiting:true});
+      })
+    };
+    return {scan};
+  })();
+
   $$('.tab').forEach(tab => {
     tab.addEventListener('click', () => {
       const name = tab.dataset.tab;
@@ -6492,6 +6774,8 @@
       $$('.tab').forEach(t => t.classList.toggle('active', t === tab));
       $('#panel-books').hidden = name !== 'books';
       $('#panel-edits').hidden = name !== 'edits';
+      $('#panel-updates').hidden = name !== 'updates';
+      if(name==='updates')void bookUpdates.scan();
       $('#panel-retired').hidden = name !== 'retired';
       if(name==='retired')loadRetired();
       if(name==='edits')loadEdits();
@@ -6503,6 +6787,7 @@
 
   if (location.hash === '#retired') switchTab('retired');
   if (location.hash === '#edits') switchTab('edits');
+  if (location.hash === '#updates') switchTab('updates');
   if (location.hash === '#services') switchTab('services');
   if (location.hash === '#local-speech') $('#localControl').click();
 

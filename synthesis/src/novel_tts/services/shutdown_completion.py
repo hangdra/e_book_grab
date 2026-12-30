@@ -24,7 +24,7 @@ def _ro(path):
     return db
 
 
-def _valid_exhaustion(row, detail, engine_name=None):
+def _valid_exhaustion(row, detail, engine_name=None, batch=None):
     proof=detail.get("terminal_retry_proof") or {}
     budget=proof.get("budget")
     recoveries=proof.get("full_budget_recovery_attempts")
@@ -32,11 +32,18 @@ def _valid_exhaustion(row, detail, engine_name=None):
     rescue_required=proof.get("rescue_required",False)
     rescue=proof.get("rescue")
     actual_engine=proof.get("engine_name")
+    capped = batch is not None and "qc_retries" in batch
+    if capped:
+        sense = proof.get("sense_failures")
+        # Only a final audio QC failure can prove natural completion.
+        if (type(sense) is not int or not 0 <= sense <= (batch["sense_retries"] if batch["sense_after"] else 0)
+                or budget != sense + batch["qc_retries"] or rescue_required is not False):
+            return False
     if (not isinstance(actual_engine,str) or not actual_engine
             or (engine_name and actual_engine!=engine_name)
-            or (actual_engine=="qwen3tts" and rescue_required is not True)):
+            or (not capped and actual_engine=="qwen3tts" and rescue_required is not True)):
         return False
-    if (type(budget) is not int or not 0<=budget<=10
+    if (type(budget) is not int or not 0<=budget<=(40 if capped else 10)
             or type(recoveries) is not int or recoveries not in {0,1}
             or proof.get("full_budget_recovery_pending") is not False
             or type(rescue_required) is not bool
@@ -176,7 +183,7 @@ def verify_qc_skips(batch,contexts,failure_path,pool_path):
                     or group not in ctx.get("failed_chunks",())):
                 return _DENIED
             detail=json.loads(row["detail"])
-            if not _valid_exhaustion(row,detail,ctx["job"].get("engine")):return _DENIED
+            if not _valid_exhaustion(row,detail,ctx["job"].get("engine"),batch):return _DENIED
             bound=_failed_chunk_plan(ctx,row,detail)
             if bound is None:return _DENIED
             cp,plan,part=bound

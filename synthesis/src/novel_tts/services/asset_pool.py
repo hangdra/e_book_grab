@@ -137,6 +137,21 @@ class AssetPool:
                   PRIMARY KEY(issue_id,token));
                 CREATE INDEX IF NOT EXISTS quality_approval_occurrence ON quality_approvals(owner,generation,sentence,part,asset);
                 CREATE INDEX IF NOT EXISTS quality_approval_token ON quality_approvals(token);
+                CREATE TABLE IF NOT EXISTS audio_changes(
+                  seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, previous INTEGER NOT NULL,
+                  chapter INTEGER NOT NULL, chunk INTEGER NOT NULL, position INTEGER NOT NULL,
+                  generation TEXT NOT NULL, created TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS audio_changes_scope ON audio_changes(scope,seq);
+                CREATE TABLE IF NOT EXISTS audio_heads(scope TEXT PRIMARY KEY,epoch TEXT NOT NULL,seq INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS sense_checks(
+                  token TEXT PRIMARY KEY, book TEXT, variant TEXT, chapter INTEGER, chunk INTEGER,
+                  sentence INTEGER, part INTEGER, asset TEXT, owner TEXT, generation TEXT,
+                  published_owner TEXT, position INTEGER, status TEXT, heard TEXT, detail TEXT);
+                CREATE INDEX IF NOT EXISTS sense_book ON sense_checks(book,variant,chapter,chunk);
+                CREATE TABLE IF NOT EXISTS sense_candidates(
+                    token TEXT PRIMARY KEY, nonce TEXT NOT NULL, rate INTEGER NOT NULL,
+                    seed INTEGER, heard TEXT NOT NULL, pcm BLOB NOT NULL);
+                CREATE INDEX IF NOT EXISTS sense_status ON sense_checks(status,book);
                 CREATE TABLE IF NOT EXISTS quality_regenerations(
                   token TEXT PRIMARY KEY, nonce TEXT NOT NULL, state TEXT NOT NULL, expected_asset TEXT NOT NULL,
                   requested_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT,
@@ -706,6 +721,11 @@ class AssetPool:
         error, fall back to individually verified streams. Unrelated valid
         pieces remain recoverable, not silently discarded.
         """
+        prepared,results=self._prepare_checkpoint_batch(requests,batch_codec=batch_codec)
+        return self._commit_checkpoint_batch(requests,prepared,results)
+
+    def _prepare_checkpoint_batch(self,requests,*,batch_codec=True):
+        """Encode and verify bounded groups without publishing any references."""
         if not 1<=len(requests)<=8:
             raise ValueError("pending checkpoint transaction batch must contain 1–8 occurrences")
         results=[None]*len(requests)
@@ -770,6 +790,9 @@ class AssetPool:
             else:
                 prepared[i]["snap"]=prepared[leader]["snap"]
                 prepared[i]["reused_asset"]=True
+        return prepared,results
+
+    def _commit_checkpoint_batch(self,requests,prepared,results):
         valid=[i for i in prepared if results[i] is None]
         if valid:
             tick=time.perf_counter()

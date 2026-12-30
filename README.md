@@ -68,6 +68,9 @@ flowchart TD
 | Windows GPU 服务 | `.\start.bat --detach` | TTS/fast 开启，默认所有网卡监听但局域网仅合成 API |
 | Windows 只书屋 | `.\start.bat --no-tts` | 不自动启合成 |
 | Windows 允许远端开全部页面 | `.\start.bat --lan --detach` | 可信局域网才允许 |
+| Windows 一键重启 | `.\restart.bat` | 无需参数，默认在新窗口启动并向局域网开放全部页面 |
+
+双击 [restart.bat](restart.bat) 前请等待运行中的任务完成。脚本不接受命令行参数，传参时会在停服前退出。无参数运行时先调用 [stop.bat](stop.bat)，停止失败则中止，停止成功或未发现服务时调用 `start.bat --lan --detach`。**页面没有登录鉴权，仅在可信局域网使用。** 如需其他启动配置，请单独运行 `stop.bat`，再用 `start.bat` 指定参数。
 
 两端需要 Python 3.10+，从项目根目录执行。停止 Windows 用 Ctrl+C 或 `.\stop.bat`，Mac/Linux 用 `./stop.sh`。**Mac 重跑 start.sh 会先停止本项目旧实例**，先等待运行任务完成；代理不得为测试执行真实重启。强制关闭并禁止本机合成的管理页开关优先于启动参数，解除后仍需手动启动。旧默认端口 8787 在启动时自动迁为 8111，旧 `services.json` 备份为 `services.json.bak`；也可手动维护服务地址。
 

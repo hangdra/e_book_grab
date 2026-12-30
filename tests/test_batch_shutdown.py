@@ -93,13 +93,22 @@ class ShutdownTests(unittest.TestCase):
     @contextmanager
     def real_batch(self, *, hard_failure=False, hard_count=0, cap_failure=False, engine_failure=False,
                    writer_failure=False, drop_final_batch=False, drop_final_job=False, mutate_terminal=None,
-                   engine_label="mock"):
+                   engine_label="mock",correction=None,append_sentence=False,two_matches=False,sense_after=False,second_book=False,
+                   limits=None, qc_hook=None, pronunciation_rows=0):
         import numpy as np
         from novel_tts.assets import store
         from novel_tts.assets.model import VoiceAsset
         from novel_tts.platform import audio
         book="shutdownbook"
         rows=["First original mock sentence.", "Second original mock sentence."]
+        if correction is not None:
+            rows[0]="实为沐猴冠。"
+        if two_matches:
+            rows[1]="又见沐猴冠。"
+        if pronunciation_rows:
+            rows=[f"第{i}句实为沐猴冠。" for i in range(pronunciation_rows)]
+        if append_sentence:
+            rows.append("New sentence for incremental generation.")
         if hard_count:
             rows=[text for i in range(hard_count) for text in
                   (f"Bad marker number {i}.",f"Good marker number {i}.")]
@@ -107,6 +116,9 @@ class ShutdownTests(unittest.TestCase):
         voice=VoiceAsset("shutdowntestvoice","Fixture","preset",engine_hint=engine_label)
         store.save(voice);self.lib.register(book,"Fixture",[dict(index=0,title="Sample",sentences=rows)],total=1)
         books=[dict(book_id=book,chapters=[0])]
+        if second_book:
+            self.lib.register("second-book","Second",[dict(index=0,title="Other",sentences=["再看沐猴冠。"])],total=1)
+            books.append(dict(book_id="second-book",chapters=[0]))
         if hard_count:
             self.lib.register("shutdown-other","Other",[dict(index=0,title="Other chapter",sentences=["A different book stays complete."])],total=1)
             books.append(dict(book_id="shutdown-other",chapters=[0]))
@@ -117,6 +129,8 @@ class ShutdownTests(unittest.TestCase):
                 self.indices=indices;self.limit=1024
                 super().__init__(f"Official TTS ended without EOS at 1024 frames; input indices {indices}")
         def generate(jobs,**kw):
+            if correction is not None:
+                correction.extend(t for t,_ in jobs)
             ready.set()
             if not allow_engine.wait(8):raise RuntimeError("test engine gate timeout")
             if engine_failure:raise RuntimeError("injected unclassified engine failure")
@@ -136,6 +150,7 @@ class ShutdownTests(unittest.TestCase):
             if drop_final_job and job.get("status") in {"done","completed_with_failures"}:return
             return save_job(book_id,variant,job)
         def qc(pcm,rate,text):
+            if qc_hook: return qc_hook(text)
             bad=hard_failure or (hard_count and text.lower().startswith("bad marker"))
             return self.synth.quality.QualityReport(ok=not bad,issues=["duration_too_long"] if bad else [])
         real_run=self.lib._run_batch
@@ -156,7 +171,9 @@ class ShutdownTests(unittest.TestCase):
               patch.object(self.lib.estimate_service,"ensure_calibration",return_value=None),
               patch.object(self.lib.estimate_service,"record_manifest",return_value=None)):
             try:
-                r=self.client.post(BASE+"/job",json=dict(books=books,
+                r=self.client.post(BASE+"/job",headers=ORIGIN,json=dict(books=books,
+                    sense_after=sense_after, **(limits or {}),
+                    pronounce_rules={"沐猴冠":"沐猴罐"} if correction is not None else None,
                     voice_id=voice.voice_id,engine=engine_label,profile=profile["id"]))
                 self.assertEqual(r.status_code,200,r.text)
                 self.assertTrue(ready.wait(5),self.lib.batch_state())
@@ -167,6 +184,334 @@ class ShutdownTests(unittest.TestCase):
                 self.wait_for(lambda:not self.lib.generation_slot_reserved() and not self.lc.info()["active_scopes"])
                 # The post-scope terminal observer may still be checking disk.
                 self.wait_for(lambda:self.get()["state"]!="armed")
+
+    def test_pronunciation_pipeline_and_sense_windows(self):
+        from novel_tts.services import quality_regen as regen,sense_check
+        import numpy as np
+        voice=SimpleNamespace(voice_id="v",design={"speaker":"fixture"})
+        engine=SimpleNamespace(name="qwen3tts")
+        group=[dict(engine=engine,voice=voice,speed=1.,rate=24000,seed=i,
+                    t=dict(cp=dict(config_key="config"),row=dict(sense=True),plan=dict(text=str(i))))
+               for i in range(8119)]
+        width=replace(self.synth.settings,batch_size=32)
+        with (patch.object(self.synth,"settings",width),
+              patch.object(self.synth.performance,"enabled",return_value=True),
+              patch.object(self.synth.refill_windows,"configured_packs",return_value=4)):
+            windows=list(regen._queued_windows(group))
+            self.assertEqual([len(jobs) for jobs,_ in windows],[128]*63+[55])
+            self.assertTrue(all(len({j["seed"] for j in jobs})==1 for jobs,_ in windows))
+            self.assertEqual([text for _,inputs in windows for text,_ in inputs],[str(i) for i in range(8119)])
+            packets=[]
+            def stream(inputs,*,batch_size,before_decode,on_results,**kwargs):
+                for start in range(0,len(inputs),batch_size):
+                    ids=list(reversed(range(start,min(start+batch_size,len(inputs)))))
+                    packets.append(len(ids))
+                    before_decode(ids)
+                    on_results([(i,np.array([i]),None) for i in ids],1)
+                return self.synth.refill_windows.StreamResult(len(inputs),len(inputs),False)
+            engine.synthesize_batch_stream=stream
+            with (patch.object(self.synth.quality_pipeline,"adaptive_tail_ram_ok",return_value=True),
+                  patch.object(self.synth.refill_windows,"cross_window_enabled",return_value=True)):
+                output,stopped=regen._generate_window(engine,windows[0][1],speed=1.,sample_rate=24000,
+                    sampling=SimpleNamespace(seed=42),batch_size=32)
+            self.assertFalse(stopped)
+            self.assertEqual(packets,[32]*4)
+            self.assertEqual([pcm.item() for _,pcm,_ in output],list(range(128)))
+            with patch.object(self.synth.performance,"enabled",return_value=False):
+                self.assertEqual([len(batch) for batch,_ in regen._queued_windows(group[:70])],[32,32,6])
+        first_review=threading.Event()
+        second_generation=threading.Event()
+        def generate(i):
+            if i==1:
+                self.assertTrue(first_review.wait(3))
+                second_generation.set()
+            return (i,)
+        def publish(i):
+            if i==0:
+                first_review.set()
+                self.assertTrue(second_generation.wait(3))
+            return [i]
+        self.assertEqual(regen._pipeline(range(4),generate,publish),[0,1,2,3])
+        sizes=[]
+        def decode(streams):
+            sizes.append(len(streams))
+            for stream in streams:stream.result=SimpleNamespace(text="通过")
+        recognizer=SimpleNamespace(create_stream=lambda:SimpleNamespace(accept_waveform=lambda *args:None),
+                                   decode_streams=decode)
+        with patch.object(sense_check,"_model",return_value=recognizer):
+            heard=sense_check.recognize_many([(i,np.zeros(128),24000) for i in range(18)])
+        self.assertEqual(sizes,[8,8,2])
+        self.assertEqual(list(heard.values()),["通过"]*18)
+
+    def test_pronunciation_sense_retries_keep_spoken_text(self):
+        from novel_tts.services import sense_check,pool_corpus
+        from types import SimpleNamespace
+        import numpy as np
+        api="/api/v1/reader/sense"
+        initial=[]
+        with (patch.object(sense_check,"enabled",return_value=False),
+              patch.object(sense_check,"unavailable",return_value=""),
+              patch.object(sense_check,"recognize",return_value="错误")):
+            with self.real_batch(correction=initial) as (_,book,engine,_,writer):
+                engine.set();writer.set()
+            state=self.lib.batch_state()
+            self.assertEqual(state["status"],"done",state)
+            sense_check.after_batch(state["items"],threading.Event(),lambda progress:None)
+            items=self.client.get(api).json()["items"]
+            row=next(r for r in items if r["sentence_index"]==0)
+            self.assertIn("沐猴罐",row["text"])
+            self.assertIn(row["text"],initial)
+            generated=[]
+            def generate(jobs,**kwargs):
+                generated.extend(text for text,_ in jobs)
+                return [np.linspace(-.08,.08,48000,dtype=np.float32) for _ in jobs]
+            mock=SimpleNamespace(name="mock",version="shutdown-test",synthesize_batch=generate)
+            with (patch.object(self.synth,"_engine_for",return_value=mock),
+                  patch.object(self.synth.quality,"check_audio",return_value=SimpleNamespace(ok=True)),
+                  patch.object(self.synth,"_slow_rate",return_value=None),
+                  patch.object(sense_check,"recognize",side_effect=["错误",row["text"]])):
+                response=self.client.post(api,json=dict(action="regenerate",tokens=[row["token"]],max_attempts=2))
+                self.assertEqual(response.status_code,200,response.text)
+                self.wait_for(lambda:not self.lib.generation_slot_reserved())
+            self.assertEqual(generated,[row["text"]]*2)
+            result=self.client.get(api,params={"run_id":response.json()["run_id"]}).json()
+            self.assertEqual(result["regen"]["passed"],1,result)
+            self.assertEqual(self.client.get(api+"/progress",params={"run_id":response.json()["run_id"]}).json()["regen"]["window"],1)
+            path=self.lib.chunk_manifest_path(book,state["variant_id"],0,0)
+            segment=pool_corpus.read_manifest(path)["segments"][0]
+            self.assertIn("沐猴冠",segment["raw_text"])
+            self.assertEqual(segment["n_text"],row["text"])
+
+    def test_retry_does_not_wait_for_unrelated_publication(self):
+        from novel_tts.services import quality_regen as regen
+        retry_started=threading.Event()
+        generated=[];written=[];failed=[]
+        def generate(i):
+            generated.append(i)
+            if i==2:retry_started.set()
+            return (i,)
+        def check(i):
+            if i==0:failed.append(2)
+            return (i,)
+        def next_round():
+            result=failed[:];failed.clear()
+            return result
+        def publish(i):
+            if i==1:self.assertTrue(retry_started.wait(3))
+            written.append(i)
+            return []
+        with patch.object(self.synth.quality_pipeline,"adaptive_tail_ram_ok",return_value=True):
+            regen._pipeline([0,1],generate,publish,check=check,reservation=lambda _:1024,next_round=next_round)
+        self.assertEqual(generated,[0,1,2])
+        self.assertEqual(written,[0,1,2])
+
+    def test_pause_and_stop_pronunciation(self):
+        from novel_tts.services import sense_check
+        import numpy as np
+        with self.real_batch(correction=[]) as (_,book,engine,_,writer):
+            engine.set();writer.set()
+        api="/api/v1/reader/pronunciation"
+        query=dict(book=book,voice=self.lib.batch_state()["variant_id"],rules={"沐猴冠":"沐猴贯"})
+        r=self.client.post(api,json=query).json()["rows"][0]
+        entered=threading.Event();release=threading.Event()
+        def generate(jobs,**kwargs):
+            entered.set();release.wait(4)
+            return [np.linspace(-.08,.08,48000,dtype=np.float32) for _ in jobs]
+        mock=SimpleNamespace(name="mock",version="shutdown-test",synthesize_batch=generate)
+        with patch.object(self.synth,"_engine_for",return_value=mock),patch.object(sense_check,"unavailable",return_value="no model"):
+            payload=dict(query,items=[[*r["position"],r["target"]]],max_attempts=2)
+            status=api+"/batch/"+self.client.post(api+"/batch",json=payload).json()["job"]
+            try:
+                self.assertTrue(entered.wait(4))
+                self.assertTrue(self.client.post(status+"/pause").json()["paused"])
+                self.assertEqual(self.client.get(api+"/batch").json()["job"],status.split("/")[-1])
+                release.set()
+                self.assertTrue(self.client.get(status).json()["paused"])
+            finally:
+                release.set()
+                self.client.post(status+"/stop")
+            self.wait_for(lambda:not self.client.get(status).json()["running"])
+            result=self.client.get(status).json()
+            self.assertTrue(result["stopped"])
+            self.assertEqual(result["replaced"],0)
+            self.assertEqual(self.client.post(api,json=query).json()["rows"][0]["position"],r["position"])
+
+    def test_all_books_pronunciation_timing(self):
+        from novel_tts.services import sense_check,quality_regen as regen
+        import numpy as np
+        with self.real_batch(pronunciation_rows=95,second_book=True) as (_,book,engine,_,writer):
+            engine.set();writer.set()
+        api="/api/v1/reader/pronunciation"
+        queries=[]
+        for b in (book,"second-book"):
+            query=dict(book=b,voice=self.lib.batch_state()["variant_id"],rules={"沐猴冠":"沐猴贯"})
+            rows=self.client.post(api,json=query).json()["rows"]
+            queries.append(dict(query,items=[[*r["position"],r["target"]] for r in rows],max_attempts=2))
+        sizes=[];starts=[];durations={}
+        def generate(jobs,**kwargs):
+            starts.append(time.perf_counter());sizes.append(len(jobs))
+            time.sleep(.025)
+            return [np.linspace(-.08,.08,12000+i+len(sizes)*100,dtype=np.float32) for i in range(len(jobs))]
+        def timed(fn):
+            def measure(*args,**kwargs):
+                tick=time.perf_counter()
+                try:return fn(*args,**kwargs)
+                finally:durations[fn.__name__]=durations.get(fn.__name__,0)+time.perf_counter()-tick
+            return measure
+        mock=SimpleNamespace(name="mock",version="shutdown-test",synthesize_batch=generate)
+        with (patch.object(self.synth,"_engine_for",return_value=mock),
+              patch.object(self.synth,"settings",replace(self.synth.settings,batch_size=32)),
+              patch.object(self.synth.quality,"check_audio",return_value=SimpleNamespace(ok=True)),
+              patch.object(self.synth,"_slow_rate",return_value=None),
+              patch.object(sense_check,"unavailable",return_value=""),
+              patch.object(sense_check,"recognize_many",side_effect=lambda clips:{i:"通过" for i,_,_ in clips}),
+              patch.object(sense_check,"matches",return_value=True),
+              patch("novel_tts.services.pronunciation.verdict",return_value="目标读音匹配"),
+              patch.object(regen,"_replace",timed(regen._replace)),
+              patch.object(regen,"_check_window",timed(regen._check_window)),
+              patch.object(regen,"_load_model",timed(regen._load_model))):
+            tick=time.perf_counter()
+            status=api+"/batch/"+self.client.post(api+"/batch",json=queries).json()["job"]
+            self.wait_for(lambda:not self.client.get(status).json()["running"],seconds=60)
+            result=self.client.get(status).json()
+            print("ALL_BOOKS",sizes,"starts",[round(t-tick,3) for t in starts],"elapsed",round(time.perf_counter()-tick,3),durations)
+            self.assertEqual(result["passed"],96,result)
+            self.assertEqual(sizes,[32,32,32])
+
+    def test_pronunciation_selected_batch(self):
+        from novel_tts.services import sense_check
+        from types import SimpleNamespace
+        import numpy as np
+        with self.real_batch(correction=[],two_matches=True,second_book=True) as (_,book,engine,_,writer):
+            engine.set();writer.set()
+        api="/api/v1/reader/pronunciation"
+        query=dict(book=book,voice=self.lib.batch_state()["variant_id"],rules={"沐猴冠":"沐猴贯"})
+        rows=self.client.post(api,json=query).json()["rows"]
+        self.assertEqual(len(rows),2)
+        payload=dict(query,items=[[*r["position"],r["target"]] for r in rows],max_attempts=2)
+        other=dict(query,book="second-book")
+        extra=self.client.post(api,json=other).json()["rows"][0]
+        second=dict(other,items=[[*extra["position"],extra["target"]]],max_attempts=1)
+        self.assertEqual(self.client.post(api+"/batch",json=[payload,payload]).status_code,409)
+        self.assertEqual(self.client.post(api+"/batch",json=dict(payload,max_attempts=0)).status_code,422)
+        batches=[]
+        def generate(jobs,**kwargs):
+            batches.append(len(jobs))
+            return [np.linspace(-.08,.08,48000+len(batches)*1000,dtype=np.float32) for job in jobs]
+        mock=SimpleNamespace(name="mock",version="shutdown-test",synthesize_batch=generate)
+        with (patch.object(self.synth,"_engine_for",return_value=mock),
+              patch.object(self.synth,"settings",replace(self.synth.settings,batch_size=2)),
+              patch.object(self.synth.quality,"check_audio",return_value=SimpleNamespace(ok=True)),
+              patch.object(self.synth,"_slow_rate",return_value=None),
+              patch.object(sense_check,"unavailable",return_value=""),
+              patch.object(sense_check,"recognize",side_effect=["实为沐猴贯","错误","错误","错误"])):
+            submission=self.client.post(api+"/batch",json=[payload,second])
+            self.assertEqual(submission.status_code,200,submission.text)
+            status=api+"/batch/"+submission.json()["job"]
+            self.wait_for(lambda:not self.client.get(status).json()["running"])
+            result=self.client.get(status).json()
+        self.assertEqual(batches,[2,1,1],result)
+        self.assertEqual((result["done"],result["passed"],result["failed"]),(3,1,2),result)
+        other_after=self.client.post(api,json=other).json()["rows"][0]
+        self.assertEqual(other_after["position"][3],result["updates"]["2"]["asset"])
+        self.assertIn("已尝试 1 次",other_after["review"])
+        self.assertIn("已尝试 2 次",result["errors"]["1"])
+        after=self.client.post(api,json=query).json()["rows"]
+        self.assertTrue(after[0]["confirmed"])
+        self.assertEqual(result["replaced"],3)
+        self.assertNotEqual(after[1]["position"],rows[1]["position"])
+        self.assertEqual(after[1]["position"][3],result["updates"]["1"]["asset"])
+        self.assertIn("沐猴贯",after[1]["spoken"])
+        self.assertIn("已替换，待复核",after[1]["review"])
+        self.assertFalse(after[1]["confirmed"])
+        import wave,io
+        audio=self.client.post(api,json=dict(query,position=after[1]["position"],listen=True)).content
+        with wave.open(io.BytesIO(audio)) as wav:
+            # Both books finish their first pass before the first book retries.
+            self.assertEqual(wav.getnframes(),51000)
+
+    def test_pronunciation_before_batch(self):
+        from novel_tts.services import sense_check
+        url="/api/v1/reader/pronunciation"
+        from novel_tts.services import pronunciation as pron
+        lib=self.client.get(url+"/library").json()
+        self.assertEqual((len(lib["DEFAULT_RULES"]),len(lib["EXPERIMENTAL_RULES"])),(196,5))
+        rewrite=pron.compile_rules(pron.DEFAULTS).rewrite
+        self.assertEqual(rewrite("一行代码"),"一航代码")
+        self.assertEqual(rewrite("第2行"),"第2航")
+        self.assertEqual(rewrite("单行道"),"单行道")
+        rules=self.client.get(url).json()
+        self.assertEqual(self.client.post(url+"/validate",json=dict(rules=rules)).status_code,200)
+        self.assertEqual(self.client.post(url+"/validate",json=dict(rules={"沐猴冠":"沐猴马"})).status_code,400)
+        calls=[]
+        with self.real_batch(correction=calls) as (ident,book,engine,writing,writer):
+            self.assertTrue(any("沐猴罐" in t for t in calls),calls)
+            self.assertEqual(self.lib.batch_state()["pronounce_count"],1)
+            engine.set();writer.set()
+        state=self.lib.batch_state()
+        self.assertEqual(state["status"],"done",state)
+        body=dict(book=book,voice=state["variant_id"],rules=rules)
+        data=self.client.post(url,json=body).json()
+        row=data["rows"][0]
+        self.assertIn("沐猴冠",row["raw"])
+        self.assertIn("沐猴罐",row["spoken"])
+        body["position"]=row["position"]
+        for heard,want in [("实为幕侯官","读音不符"),("实为沐猴冠","多音字待试听"),("实为沐猴罐","目标读音匹配")]:
+            with patch.object(sense_check,"recognize",return_value=heard):
+                self.assertEqual(self.client.post(url,json=body).json()["result"],want)
+        self.assertTrue(self.client.post(url,json=dict(body,listen=True)).content.startswith(b"RIFF"))
+        from types import SimpleNamespace
+        import numpy as np
+        def generate(jobs,**kw):
+            self.assertIn("沐猴贯",jobs[0][0])
+            return [np.linspace(-.08,.08,48000,dtype=np.float32)]
+        mock=SimpleNamespace(name="mock",version="shutdown-test",synthesize_batch=generate)
+        body.update(redo=True,rules={"沐猴冠":"沐猴贯"})
+        with patch.object(self.synth,"_engine_for",return_value=mock), \
+             patch.object(self.synth.quality,"check_audio",return_value=SimpleNamespace(ok=True)), \
+             patch.object(self.synth,"_slow_rate",return_value=None):
+            new=self.client.post(url,json=body)
+            self.assertEqual(new.status_code,200,new.text[:200])
+            body["candidate"]=new.json()["candidate"]
+            result=self.client.post(url,json=body)
+            self.assertEqual(result.status_code,200,result.text[:200])
+            self.assertEqual(self.client.post(url,json=body).status_code,409)
+        updated=self.client.post(url,json=dict(book=book,voice=body["voice"],rules=body["rules"])).json()["rows"][0]
+        self.assertIn("沐猴贯",updated["spoken"])
+        self.assertTrue(updated["confirmed"])
+        self.assertFalse(self.client.post(url,json=dict(book=book,voice=body["voice"],rules=rules)).json()["rows"][0]["confirmed"])
+        self.assertEqual(row["raw"],updated["raw"])
+        approved=url+"/approved?book="+book
+        self.assertEqual(self.client.get(approved).json(),[])
+        self.assertEqual(updated["hits"],["沐猴冠"])
+        terms=set()
+        pron.compile_rules(rules).rewrite("宰相沐猴冠，一行代码",terms)
+        self.assertTrue({"宰相","沐猴冠"}<=terms)
+        payload=dict(previous=[],items=sorted(terms))
+        self.assertEqual(self.client.post(approved,json=payload).json(),sorted(terms))
+        self.assertEqual(self.client.post(approved,json=payload).status_code,409)
+        self.assertEqual(pron.compile_rules(rules,book).rewrite("宰相沐猴冠，一行代码"),"宰相沐猴冠，一行代码")
+        self.lib.register("other-book","Other",[dict(index=0,title="Other",sentences=["沐猴冠。"])],total=1)
+        self.assertEqual(self.client.get(url+"/approved?book=other-book").json(),[])
+        contexts=[dict(book_id=b,chunk_sentences=1,tasks=[(0,0)],meta=self.lib._read_book(b)) for b in (book,"other-book")]
+        contexts[0]["meta"]=contexts[1]["meta"]
+        maps,count=pron.prepare(contexts,rules,threading.Event())
+        self.assertEqual(count,1)
+        self.assertFalse(maps[book])
+        self.assertIn("沐猴罐",next(iter(maps["other-book"].values())))
+        query=dict(book=book,voice=body["voice"],rules=body["rules"])
+        self.assertEqual(self.client.post(url,json=query).json()["rows"],[])
+        self.assertEqual(self.client.post(approved,json=dict(previous=sorted(terms),items=[])).json(),[])
+        self.assertEqual(self.client.post(url,json=query).json()["rows"][0]["position"],updated["position"])
+        self.lib._SUMMARY_CACHE.clear()
+        self.lib._BOOK_CACHE.clear()
+        with self.real_batch(correction=[],append_sentence=True) as (_,_,engine,_,writer):
+            engine.set();writer.set()
+        self.assertEqual(self.lib.batch_state()["status"],"done",self.lib.batch_state())
+        restored=self.client.post(url,json=query).json()["rows"][0]
+        self.assertTrue(restored["confirmed"],restored)
+        self.assertEqual(restored["position"],updated["position"])
+        self.assertTrue(self.client.post(url,json=dict(query,position=restored["position"],listen=True)).content.startswith(b"RIFF"))
 
     def test_batch_id_public_format_monotonic_with_clock_rollback(self):
         self.lib._BATCH={"id":"batch-10000"}
@@ -206,6 +551,16 @@ class ShutdownTests(unittest.TestCase):
             self.assertTrue(self.post(b["id"],True)["armed"])
             self.post(b["id"],False)
         finally:self.lib.release_generation_slot()
+
+    def test_shutdown_preselected_on_creation(self):
+        self.assertTrue(self.get()["can_preselect"])
+        self.assertEqual(self.remote.post(BASE+"/job",headers=ORIGIN,json=dict(books=[],shutdown_after=True)).status_code,403)
+        with self.real_batch(limits=dict(shutdown_after=True)) as (ident,book,engine,_,writer):
+            self.assertTrue(self.get()["armed"])
+            self.assertEqual(self.get()["task_id"],ident)
+            self.post(ident,False)
+            engine.set();writer.set()
+        self.assertFalse(self.timers)
 
     def test_real_batch_done_after_writer_and_scope_only(self):
         with self.real_batch() as (ident,book,engine,writing,writer):
@@ -264,6 +619,78 @@ class ShutdownTests(unittest.TestCase):
                 self.wait_for(lambda:self.get()["state"]=="countdown")
             self.post(ident,False)
         self.assertFalse(self.shutdowns)
+
+    def test_sense_before_qc_and_countdown(self):
+        from novel_tts.services import sense_check
+        entered,finish=threading.Event(),threading.Event()
+        def scan(clips):
+            entered.set()
+            if not finish.wait(6):raise ValueError("检测超时")
+            return {i:"ok" for i,_,_ in clips}
+        with patch.object(sense_check,"recognize_many",side_effect=scan), patch.object(sense_check,"matches",return_value=True):
+            with self.real_batch(sense_after=True) as (ident,book,engine,writing,writer):
+                self.post(ident,True)
+                try:
+                    engine.set()
+                    self.assertTrue(entered.wait(5))
+                    self.assertFalse(writing.is_set() or self.timers or self.synth.quality.check_audio.called)
+                finally:
+                    finish.set()
+                    writer.set()
+            self.assertEqual(self.get()["state"],"countdown")
+            self.post(ident,False)
+
+    def test_sense_error_stops_before_qc(self):
+        from novel_tts.services import sense_check
+        with patch.object(sense_check,"recognize_many",side_effect=lambda clips:{i:ValueError("模拟识别失败") for i,_,_ in clips}):
+            with self.real_batch(sense_after=True) as (ident,book,engine,writing,writer):
+                self.post(ident,True)
+                engine.set();writer.set()
+        state=self.lib.batch_state()
+        self.assertEqual(state["status"],"error",state)
+        self.assertIn("模拟识别失败",state["message"])
+        self.assertFalse(self.timers or self.shutdowns or writing.is_set())
+
+    def test_independent_gate_retries(self):
+        from novel_tts.services import sense_check
+        events=[];spoken=[]
+        def match(text,heard):
+            events.append(("sense",text))
+            return events.count(("sense",text))>1
+        def qc(text):
+            events.append(("qc",text))
+            ok=events.count(("qc",text))>1
+            return self.synth.quality.QualityReport(ok=ok,issues=[] if ok else ["duration_too_long"])
+        with patch.object(sense_check,"recognize_many",side_effect=lambda clips:{i:"heard" for i,_,_ in clips}), \
+             patch.object(sense_check,"matches",side_effect=match):
+            with self.real_batch(sense_after=True,correction=spoken,qc_hook=qc,limits=dict(qc_retries=1)) as (_,_,engine,_,writer):
+                engine.set();writer.set()
+        state=self.lib.batch_state()
+        self.assertEqual(state["status"],"done",state)
+        self.assertEqual((state["pronounce_count"],state["sense_failures"],state["qc_failures"]),(1,2,2))
+        self.assertEqual(sum("沐猴罐" in t for t in spoken),3)
+        for t in set(text for _,text in events):
+            self.assertEqual([gate for gate,text in events if text==t],["sense","sense","qc","sense","qc"])
+
+    def test_zero_qc_retries(self):
+        with self.real_batch(hard_failure=True,limits=dict(qc_retries=0)) as (_,_,engine,_,writer):
+            engine.set();writer.set()
+        state=self.lib.batch_state()
+        self.assertEqual(state["status"],"completed_with_failures",state)
+        self.assertEqual(state["qc_failures"],2)
+
+    def test_sense_exhaustion_skips_qc(self):
+        from novel_tts.services import sense_check
+        with patch.object(sense_check,"recognize_many",side_effect=lambda clips:{i:"bad" for i,_,_ in clips}), \
+             patch.object(sense_check,"matches",return_value=False):
+            with self.real_batch(sense_after=True) as (_,_,engine,writing,writer):
+                engine.set();writer.set()
+        state=self.lib.batch_state()
+        self.assertEqual(state["status"],"completed_with_failures",state)
+        self.assertEqual((state["sense_retries"],state["qc_retries"]),(1,3))
+        self.assertEqual((state["sense_failures"],state["qc_failures"]),(4,0))
+        self.assertFalse(writing.is_set())
+
 
     def _tail_record(self,state):
         from novel_tts.services import quality_regen,pool_corpus
@@ -396,7 +823,7 @@ class ShutdownTests(unittest.TestCase):
                 self.assertEqual(fixed[0]["status"],"resolved",self.lib.batch_state())
                 self.assertEqual(self.lib.list_failures(status="unresolved")["total"],9)
 
-    def test_qwen_mock_real_terminal_rescue_proof_allows_countdown(self):
+    def test_qwen_capped_terminal_proof_allows_countdown(self):
         with self.real_batch(hard_failure=True,engine_label="qwen3tts") as (ident,book,engine,writing,writer):
             self.post(ident,True);engine.set();writer.set()
         self.assertEqual(self.lib.batch_state()["status"],"completed_with_failures")
@@ -405,11 +832,9 @@ class ShutdownTests(unittest.TestCase):
         self.assertEqual(len(failures),2)
         for failure in failures:
             proof=failure["detail"]["terminal_retry_proof"]
-            self.assertTrue(proof["rescue_required"])
+            self.assertFalse(proof["rescue_required"])
             self.assertEqual(proof["engine_name"],"qwen3tts")
-            self.assertEqual(proof["rescue"]["status"],"failed")
-            self.assertTrue(proof["rescue"]["full_budget"])
-            self.assertEqual(failure["attempts"],proof["budget"]+2)
+            self.assertEqual(failure["attempts"],4)
         self.post(ident,False)
 
     def test_real_true_no_eos_exhausted_counts_as_terminal_skip(self):

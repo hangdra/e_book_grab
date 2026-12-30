@@ -95,6 +95,7 @@ async def _no_cache_web_assets(request, call_next):
         "/tts",
         "/tts/",
         "/tts/index.html",
+        "/sense", "/tts/sense", "/pronunciation", "/tts/pronunciation",
         "/tts/batch",
         "/tts/batch.html",
         "/tts/corpus",
@@ -119,6 +120,18 @@ if _web.exists():
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(_web / "index.html")
+
+
+@app.get("/pronunciation", include_in_schema=False)
+@app.get("/tts/pronunciation", include_in_schema=False)
+def pronunciation_page() -> FileResponse:
+    return FileResponse(_web / "pronunciation.html")
+
+
+@app.get("/sense", include_in_schema=False)
+@app.get("/tts/sense", include_in_schema=False)
+def sense_page() -> FileResponse:
+    return FileResponse(_web / "sense.html")
 
 
 @app.get("/batch", include_in_schema=False)

@@ -73,14 +73,31 @@ def soft_offer(item,row):
                 approve_reason="保留本句当前已通过基础质检的候选，不再自动择优")
 
 
+_revision_cache=threading.local()
+
+def _revision(meta):
+    # Compare immutable sentence snapshots, including edits to cached lists.
+    # Keep one book per worker, never trust the stored digest alone.
+    chapters=meta["chapters"]
+    snapshot=tuple((key,tuple(ch.get("sentences") or ())) for key,ch in chapters.items())
+    cached=getattr(_revision_cache,"last",None)
+    if cached and cached[0]==snapshot:return cached[1]
+    digest=identity.book_md5(chapters)
+    _revision_cache.last=(snapshot,digest)
+    return digest
+
+
 def _position(lib,scope,chapter,chunk,local,part,group_hash,preferred=""):
-    pos=issues._location(lib,scope,chapter,chunk,local,part,group_hash,issues._directory_map(lib),{},preferred)
+    directory=lib.locate(preferred) if preferred else None
+    dirs={issues._canonical_path(directory):[preferred]} if directory else issues._directory_map(lib)
+    pos=issues._location(lib,scope,chapter,chunk,local,part,group_hash,dirs,{},preferred)
     if pos["stale"] or not pos["book_id"]:raise ValueError("书籍版本或句子位置已变化")
     book=pos["book_id"];variant=pos["variant_id"]
     lib.validate_id(book);lib.validate_variant(variant)
     meta=lib._read_book(book)
     if not meta:raise FileNotFoundError("书籍不存在")
-    if meta.get("canonical_ref") and (identity.book_md5(meta["chapters"])!=meta.get("md5") or
+    revision=_revision(meta)
+    if meta.get("canonical_ref") and (revision!=meta.get("md5") or
                                        lib._md5_book_id(meta)!=lib._canonical_book_id(book)):
         raise ValueError("书籍正文版本已变化")
     entry=lib.variant_entry(book,variant)
@@ -90,13 +107,13 @@ def _position(lib,scope,chapter,chunk,local,part,group_hash,preferred=""):
     lines=meta["chapters"][str(chapter)]["sentences"];start=chunk*size;current=lines[start:start+size]
     if not current or lib._hash_sentences(current)!=group_hash or not 0<=local<len(current):
         raise ValueError("当前章节身份不符")
-    pos.update(scope=expected,group_hash=group_hash,book_revision=identity.book_md5(meta["chapters"]),
+    pos.update(scope=expected,group_hash=group_hash,book_revision=revision,
                chapter_revision=identity.chapter_md5(lines),voice_id=entry.get("voice_id"),speed=entry.get("speed") or 1.,
                engine=entry.get("engine") or "",size=size,local=local)
     return pos,meta,entry
 
 
-def _part_plan(lib,pos,meta,entry,config,key,part,slot=None,reuse_key=None):
+def _part_plan(lib,pos,meta,entry,config,key,part,slot=None,reuse_key=None,spoken_text=None):
     line=pos["raw_text"];index=pos["sentence_index"]
     lines=meta["chapters"][str(pos["chapter"])]["sentences"]
     prepared=synth._prepared_sentences([line])
@@ -113,13 +130,17 @@ def _part_plan(lib,pos,meta,entry,config,key,part,slot=None,reuse_key=None):
             unit=synth._unit_from_marked_sentence(marked,split_markup=inline,split_dialogue=dialogue,legacy=legacy)
             if unit is None or not 0<=part<len(unit.parts):continue
             p=unit.parts[part]
+            # Only the exact stored input can reproduce both checkpoint hashes below.
+            if spoken_text and len(spoken_text)==len(p.text) and spoken_text!=p.text:
+                from dataclasses import replace
+                p=replace(p,text=spoken_text)
             if len(p.text)>synth._engine_text_limit():continue
             base,spoken=synth.streaming_part_hashes(config,line,p,part)
             for n in range(8) if slot is None else (slot,):
                 if not isinstance(n,int) or not 0<=n<8:continue
                 k=synth.streaming_variant_key(base,n);r=synth.streaming_reuse_key(spoken,n)
                 if k==key and (reuse_key is None or reuse_key==r):
-                    matches[(n,r,p.text,len(unit.parts),p.emotion)]=dict(slot=n,reuse_key=r,text=p.text,parts=len(unit.parts),emotion=p.emotion)
+                    matches[(n,r,p.text,len(unit.parts),p.emotion)]=dict(slot=n,reuse_key=r,text=p.text,parts=len(unit.parts),emotion=p.emotion,kind=p.kind)
     if len(matches)!=1:raise ValueError("分句、变体或朗读内容无法唯一核对")
     return next(iter(matches.values()))
 
@@ -203,7 +224,7 @@ def _hard_plan(lib,pool,info):
     _verify_cp(lib,cp,pos,info["config"])
     if cp["rate"]!=info["source"]["rate"]:raise ValueError("原始音频采样率不一致")
     plan=_part_plan(lib,pos,info["meta"],info["entry"],info["config"],info["key"],info["ident"][1],
-                    context.get("slot"),context.get("reuse_key"))
+                    context.get("slot"),context.get("reuse_key"),context.get("text"))
     if context and context.get("text")!=plan["text"]:raise ValueError("实际朗读文本不一致")
     return cp,plan
 

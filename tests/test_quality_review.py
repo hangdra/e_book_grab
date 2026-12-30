@@ -468,6 +468,227 @@ class ManualQualityTests(QualityIssueTests):
                 review_coord.clear_active(ledger);self.lib.release_generation_slot()
 
 
+    def test_sense_ignore_all_pages(self):
+        api="/api/v1/reader/sense"
+        asset=self.good["asset_id"]
+        ids=[format(i,"064x")[::-1] for i in range(1563)]
+        with self.cp.pool._tx() as db:
+            db.execute("INSERT INTO refs VALUES('fixture','g',0,?)",(asset,))
+            db.executemany("""INSERT INTO sense_checks VALUES(?,?,?,?,0,0,0,?,'cp','g','fixture',0,
+                               'suspect','wrong','{"text":"correct"}')""",
+                           [(token,self.book,self.variant,i,asset) for i,token in enumerate(ids)])
+        rows=self.client.get(api+"?selection=true&include_unavailable=true").json()
+        self.assertEqual(set(dict(rows)),set(ids))
+        scope=dict(targets=[[self.book,"other"],["other",self.variant]],selection=True)
+        self.assertEqual(self.client.post(api+"/page",json=scope).json(),[])
+        scope["targets"].append([self.book,self.variant])
+        self.assertEqual(set(self.client.post(api+"/page",json=scope).json()),set(ids))
+        page=self.client.post(api+"/page",json=dict(scope,selection=False,offset=1550)).json()
+        self.assertEqual(len(page["items"]),13)
+        result=self.client.post(api,json={"action":"ignore","tokens":list(dict(rows))})
+        self.assertEqual(result.json(),{"count":1563})
+        page=self.client.get(api).json()
+        self.assertEqual(page["counts"],{"ignored":1563})
+        self.assertEqual(page["items"],[])
+        self.assertEqual(self.client.get(api+"?selection=true").json(),[])
+
+    def test_sense_single_reading_homophones(self):
+        from novel_tts.services.sense_check import matches
+        for i,c in enumerate("零一二三四五六七八九"):
+            self.assertTrue(matches(c,str(i)))
+            self.assertTrue(matches(str(i),c))
+        self.assertFalse(matches("六个","7个"))
+        self.assertFalse(matches("一二","12"))
+        self.assertTrue(matches("“大宋朝啊，三百年典章文物便要葬送在这帮软骨头文人手里了……”",
+                                "大宋朝啊300年典章文物便要葬送在这帮软骨头文人手里了。"))
+        for a,b in [("十","10"),("十二","12"),("两百","200"),("一百零五","１０５"),
+                    ("三千一百一十","3110"),("三万零六","30006"),("二〇二六年","2026年"),
+                    ("三点一四","3.14"),("一亿零三万零四","100030004")]:
+            self.assertTrue(matches(a,b) and matches(b,a),(a,b))
+        self.assertTrue(matches("梁萧心道：","良霄心道。"))
+        self.assertTrue(matches("六个壮汉在二人身边站成一个半圆，将人群隔开。",
+                                "6个壮汉在二人身边站成一个半圆，将人群隔开。"))
+        for expected,heard in [("在，十！","再时"),("行在","行再"),("故","顾"),
+                               ("她说他来了。","他说她来了"),("它们","他们"),("颜","言"),("是","事")]:
+            self.assertTrue(matches(expected,heard))
+        for expected,heard in [("型","行"),("行","型"),("和","河"),("她行","他型"),
+                               ("良霄","梁萧"),("一会儿去那儿。","一会去那"),("这儿行吗","这型吗"),
+                               ("花儿开了","花开了"),("玩兒","玩"),("行","衡")]:
+            self.assertTrue(matches(expected,heard),(expected,heard))
+        for expected,heard in [("妈","马"),("儿童","童"),("我儿子","我子"),("女儿","女"),
+                               ("一会儿来","一会去"),("她","塔"),("她说","他"),
+                               ("在妈","再马"),("在","再再"),("三百年","30年"),("三百年","301年"),
+                               ("三百","3.00"),("甲A","甲B"),("!","")]:
+            self.assertFalse(matches(expected,heard))
+
+    def test_sense_candidate_adoption(self):
+        self.test_sense_published_review_and_replace(manual=True)
+
+    def test_sense_published_review_and_replace(self,manual=False):
+        from types import SimpleNamespace
+        from novel_tts.assets import store
+        from novel_tts.assets.model import VoiceAsset
+        from novel_tts.platform import audio
+        from novel_tts.services import sense_check as sc, quality_regen, review_coord
+        import time
+        schedule=sc.schedule
+        self.cp.release()
+        self.hard_store.remove(self.hard_key)
+        store.save(VoiceAsset("testvoice","Test","preset",engine_hint="mock"))
+        voice=store.load("testvoice")
+        out=[]
+        def generate(jobs,**kw):
+            return [self.tone(.25*self.quality.spoken_units(t))*(1 if not out else .6) for t,_ in jobs]
+        engine=SimpleNamespace(name="mock",version="sense-test",synthesize_batch=generate)
+        api="/api/v1/reader/sense"
+        ledger=self.fs.RetryFailures(self.lib._failure_file())
+        with (patch.object(self.synth,"_engine_for",return_value=engine),
+              patch.object(self.synth.quality,"check_audio",return_value=SimpleNamespace(ok=True)),
+              patch.object(self.lib,"_load_job_file",return_value=dict(voice_id=voice.voice_id,sampling={"seed":42},auto_markup=False,engine="mock")),
+              patch.object(sc,"unavailable",return_value=""),
+              patch.object(sc,"schedule") as scheduled,
+              patch.dict("os.environ",NOVEL_TTS_SENTENCE_VARIANTS="1")):
+            self.synth.synthesize_groups_streaming(groups=[self.lines[:3]],voice=voice,partial_dir=self.scope,
+                group_keys=[(0,0)],checkpoint_factory=lambda *args:self.pc.pending_chunk(*args,fmt="wav",bitrate=0),
+                sampling={"seed":42},auto_markup=False,on_group=lambda i,r:out.append(r))
+            profile=next(p for p in audio.reader_profiles() if p["format"]=="wav")
+            old=self.lib._save_chunk(self.book,self.variant,self.meta,0,0,0,self.lines[:3],out[0],voice,1.,3,profile)
+            scheduled.assert_called_once_with([(self.book,self.variant,0,0)])
+            self.assertTrue(old["sense_config"])
+            # Existing books predate the optional config hint.
+            old.pop("sense_config")
+            self.lib._atomic_write_json(self.lib.chunk_manifest_path(self.book,self.variant,0,0),old)
+            self.assertTrue(self.client.get(api+"/books").json())
+            self.assertFalse(self.client.post(api,json=dict(action="disable")).json()["auto"])
+            sc.on_publish(self.book,self.variant,0,0)
+            scheduled.assert_called_once()
+            self.assertTrue(self.client.post(api,json=dict(action="enable")).json()["auto"])
+            scheduled.side_effect=schedule
+            import threading
+            entered,finish=threading.Event(),threading.Event()
+            responses=iter([self.lines[0],"wrong",self.lines[2].upper()])
+            def recognize(*args):
+                entered.set()
+                if not finish.wait(5):
+                    raise AssertionError("recognizer fixture timed out")
+                return next(responses)
+            def wait_done():
+                deadline=time.monotonic()+10
+                while sc.status()["running"] and time.monotonic()<deadline:
+                    time.sleep(.02)
+                self.assertFalse(sc.status()["running"])
+                self.assertEqual(sc.status()["errors"],0,sc.status()["error"])
+            with (patch.object(sc,"_ASR_BATCH",1),patch.object(sc,"recognize",side_effect=recognize) as asr,
+                  patch.object(self.synth.quality,"check_audio",side_effect=[
+                      SimpleNamespace(ok=False,issues=["broadband_noise"]),
+                      SimpleNamespace(ok=True),SimpleNamespace(ok=True)])):
+                response=self.client.post(api,json=dict(action="scan",targets=[[self.book,self.variant]]))
+                self.assertEqual(response.status_code,200,response.text)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    self.assertTrue(self.client.post(api,json=dict(action="pause")).json()["paused"])
+                    finish.set()
+                    deadline=time.monotonic()+3
+                    while not sc.status()["done"] and time.monotonic()<deadline:
+                        time.sleep(.01)
+                    progress=self.client.get(api+"/progress").json()
+                    self.assertEqual((progress["done"],progress["total"],progress["percent"]),(1,3,33.3))
+                    self.assertGreater(progress["eta_seconds"],0)
+                    time.sleep(.05)
+                    self.assertEqual(asr.call_count,1)
+                    self.assertEqual(progress["seconds"],sc.status()["seconds"])
+                finally:
+                    finish.set()
+                    self.client.post(api,json=dict(action="resume"))
+                wait_done()
+                self.assertEqual(asr.call_count,3)
+                self.assertEqual(sc.status()["percent"],100)
+                self.assertEqual(sc.status()["eta_seconds"],0)
+            page=self.client.get(api).json()
+            self.assertEqual(page["counts"],{"pass":1,"suspect":2})
+            self.assertTrue(page["items"][0]["speech_ok"])
+            self.assertEqual(page["items"][0]["qc_issue"],"噪声过大")
+            a,b=[r["token"] for r in page["items"]]
+            # A pre-upgrade flag should disappear even before another ASR scan.
+            with self.pc.get_pool()._tx() as db:
+                cached=db.execute("SELECT token FROM sense_checks WHERE status='pass'").fetchone()[0]
+                db.execute("UPDATE sense_checks SET status='suspect',detail=?,heard=? WHERE token=?",
+                           (json.dumps({"text":"她说"}),"他说",cached))
+            self.assertEqual(self.client.get(api).json()["counts"],{"pass":1,"suspect":2})
+            self.assertNotIn(cached,self.client.get(api+"?selection=true").json())
+            self.assertEqual(self.client.post(api,json=dict(action="regenerate",tokens=[cached])).status_code,409)
+            self.assertEqual(self.client.get(api+"/"+b+"/audio").content[:4],b"RIFF")
+            def act(action,tokens):
+                return self.client.post(api,json=dict(action=action,tokens=tokens))
+            self.assertEqual(act("ignore",[a,cached]).status_code,409)
+            self.assertEqual(act("approve",[a]).status_code,200)
+            with self.pc.get_pool()._tx() as db:
+                db.execute("UPDATE sense_checks SET owner=NULL,heard='错' WHERE token=?",(cached,))
+            all_rows=self.client.get(api+"?selection=true&include_unavailable=true").json()
+            self.assertEqual(dict(all_rows),{b:True,cached:False})
+            with patch.object(sc,"unavailable",return_value="无模型"),patch.object(self.lib,"try_acquire_generation_slot",side_effect=AssertionError):
+                self.assertEqual(act("ignore",[cached,cached]).json(),{"count":1})
+            self.assertEqual(act("regenerate",[cached]).status_code,409)
+            self.assertEqual(old,self.pc.read_manifest(self.lib.chunk_manifest_path(self.book,self.variant,0,0)))
+            self.assertEqual(self.client.get(api+"?selection=true").json(),[b])
+            self.assertEqual(act("regenerate",[a,b]).status_code,409)
+            self.assertTrue(self.lib.try_acquire_generation_slot())
+            review_coord.set_active(ledger)
+            try:
+                for heard,want in [("wrong","failed"),(self.lines[1],"succeeded")]:
+                    request=dict(action="regenerate",tokens=[b],max_attempts=2)
+                    self.assertEqual(self.client.post(api,json=dict(request,max_attempts=0)).status_code,422)
+                    submission=self.client.post(api,json=request)
+                    self.assertEqual(submission.status_code,200,submission.text)
+                    url_run=api+"?failed_only=true&run_id="+submission.json()["run_id"]
+                    self.assertEqual(self.client.get(url_run).json()["regen"]["done"],0)
+                    with patch.object(sc,"recognize",return_value=heard) as detector:
+                        quality_regen.run_pending(self.lib)
+                    self.assertEqual(detector.call_count,2 if want=="failed" else 1)
+                    finished=self.client.get(url_run).json()
+                    self.assertEqual(finished["regen"]["done"],1)
+                    self.assertEqual(len(finished["items"]),int(want=="failed"))
+                    with closing(self.pc.get_pool()._checkpoint_connection()) as db:
+                        reg=quality_regen._regen(db,b)
+                        self.assertEqual(reg["state"],want,reg["error"])
+                        events=list(map(tuple,db.execute("SELECT chapter,chunk,position,generation FROM audio_changes")))
+                    now=self.pc.read_manifest(self.lib.chunk_manifest_path(self.book,self.variant,0,0))
+                    self.assertEqual(events,[] if want=="failed" else [(0,0,1,now["pool_generation"])])
+                    if want=="failed":
+                        candidate=self.client.get(api).json()["items"][0]
+                        self.assertEqual(candidate["candidate_heard"],"wrong")
+                        url=api+"/"+b+"/audio?candidate="+candidate["candidate"]
+                        self.assertTrue(self.client.get(url).content.startswith(b"RIFF"))
+                        if manual:
+                            self.lib.release_generation_slot()
+                            try:
+                                body=dict(action="adopt",tokens=[b],candidate=candidate["candidate"])
+                                adopted=self.client.post(api,json=body)
+                                self.assertEqual(adopted.status_code,200,adopted.text)
+                                self.assertNotEqual(self.client.post(api,json=body).status_code,200)
+                                with closing(self.pc.get_pool()._checkpoint_connection()) as db:
+                                    self.assertEqual(db.execute("SELECT position FROM audio_changes").fetchall()[0][0],1)
+                            finally:
+                                self.assertTrue(self.lib.try_acquire_generation_slot())
+                            break
+                    else:
+                        self.assertEqual(self.client.get(url).status_code,404)
+                    self.assertEqual([i for i,(p,q) in enumerate(zip(old["pool"]["parts"],now["pool"]["parts"]))
+                                      if p["asset_id"]!=q["asset_id"]],[] if want=="failed" else [1])
+            finally:
+                review_coord.clear_active(ledger)
+                self.lib.release_generation_slot()
+            with patch.object(sc,"recognize",side_effect=AssertionError("unchanged assets must be cached")):
+                sc.after_batch([dict(book_id=self.book,variant_id=self.variant,chapters=[0])],
+                               threading.Event(),lambda progress:None)
+                wait_done()
+                self.assertEqual(sc.status()["cached"],3)
+                self.assertEqual(sc.status()["percent"],100)
+            self.assertEqual(self.client.get(api).json()["counts"],{"ignored":1,"approved":1,"replaced":1})
+            self.assertEqual(self.client.get(api).json()["items"],[])
+            self.assertTrue(sc.matches("你，好！Ａ", "你好a"))
+            self.assertFalse(sc.matches("你好","你"))
+
     def test_real_batch_approves_and_regenerates_only_at_task_tail(self):
         import threading
         from dataclasses import replace
@@ -603,6 +824,8 @@ class ManualQualityTests(QualityIssueTests):
 
 def load_tests(loader,tests,pattern):
     return unittest.TestSuite(ManualQualityTests(name) for name in (
+        "test_sense_ignore_all_pages","test_sense_single_reading_homophones","test_sense_published_review_and_replace",
+        "test_sense_candidate_adoption",
         "test_soft_stop_guard_atomic_approval_and_idempotent","test_soft_alias_does_not_affect_other_book",
         "test_hard_exact_pcm_private_and_replay_after_retire_failure","test_hard_no_eos_old_diagnostic_and_silence_denied",
         "test_terminal_with_provenance_and_legacy_denial","test_reference_existing_exact_and_no_write_without_click",

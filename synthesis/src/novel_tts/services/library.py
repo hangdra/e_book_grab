@@ -833,7 +833,7 @@ def _migrate_legacy(book_id: str, directory: Path) -> dict:
     return data
 
 
-def _load_voices(book_id: str) -> dict:
+def _load_voices(book_id: str, *, migrate: bool = True) -> dict:
     with _VOICES_LOCK:
         directory = locate(book_id)
         if directory is None:
@@ -856,6 +856,8 @@ def _load_voices(book_id: str) -> dict:
             except (OSError, ValueError):
                 data = None
         if data is None:
+            if not migrate:
+                return _empty_voices()
             data = _migrate_legacy(book_id, directory)
             try:
                 stat = fp.stat()
@@ -2170,6 +2172,8 @@ _BATCH_STOP: threading.Event | None = None
 _LAST_BATCH_ID_MS = 0
 _BATCH_FILE = "batch_job.json"
 _BATCH_SAVED_KEYS = (
+    "pronounce_rules","pronounce_count",
+    "sense_after","sense_retries","qc_retries","sense_failures","sense_stage",
     "id",
     "status",
     "voice_id",
@@ -2666,6 +2670,13 @@ def _public_batch(batch: dict, already_running: bool = False) -> dict:
             "bitrate": int(batch.get("bitrate") or 0),
             "format_label": str(batch.get("format_label") or ""),
             "variant_id": str(batch.get("variant_id") or ""),
+            "pronounce_rules": batch.get("pronounce_rules"),
+            "pronounce_count": batch.get("pronounce_count"),
+            "sense_after": bool(batch.get("sense_after")),
+            "sense_retries": batch.get("sense_retries",1),
+            "qc_retries": batch.get("qc_retries",3),
+            "sense_failures": int(batch.get("sense_failures") or 0),
+            "sense_stage": batch.get("sense_stage",""),
             "total_books": len(items_out),
             "done_books": sum(1 for item in items_out if item["status"] == "done"),
             "completed_books": sum(item["status"] in {"done", "completed_with_failures"} for item in items_out),
@@ -2812,6 +2823,13 @@ def _run_batch(
             _save_batch(batch)
 
     try:
+        if batch.get("pronounce_rules"):
+            from . import pronunciation
+            batch["message"]="正在完成合成前纠音替换"
+            changes,count=pronunciation.prepare(contexts,batch["pronounce_rules"],stop_event)
+            batch["pronounce_count"]=count
+            for ctx in contexts:
+                ctx["pronounce_changes"]=changes.get(ctx["book_id"],{})
         with _BATCH_LOCK:
             for ctx in contexts:
                 item = item_by_book.get(str(ctx["book_id"]))
@@ -2954,6 +2972,10 @@ def _run_batch(
         else:
             status = "stopped"
             message = str(batch.get("message") or "已停止")
+        with _BATCH_LOCK:
+            batch["sense_closed"]=True
+        if batch.get("sense_after"):
+            batch["sense_stage"]=f"SenseVoice 不通过 {batch['sense_failures']} 次"
     except Exception as exc:  # noqa: BLE001  后台线程必须把失败写回批量任务
         status = "error"
         message = f"{type(exc).__name__}: {exc}"[:500]
@@ -3039,7 +3061,11 @@ def batch_shutdown_state() -> dict:
     with _BATCH_LOCK, _JOBS_LOCK:
         batch = _BATCH
         allowed, reason = _shutdown_batch_eligibility(batch)
-        return batch_shutdown.plan.view(batch,allowed,reason)
+        view=batch_shutdown.plan.view(batch,allowed,reason)
+        view["can_preselect"]=bool(batch_shutdown.supported() and not generation_slot_reserved()
+            and not view["armed"] and not (batch and batch.get("status")=="running")
+            and view["state"] in ("idle","cancelled","failed"))
+        return view
 
 
 def configure_batch_shutdown(task_id: str, armed: bool) -> dict:
@@ -3128,6 +3154,9 @@ def _run_batch_worker(batch, stop_event, contexts, voice, speed, engine_name, ou
     except BaseException:
         batch_shutdown.plan.cancel_batch(batch,"批量任务异常退出，已取消关机计划。")
         raise
+    if batch.get("sense_failed"):
+        batch_shutdown.plan.cancel_batch(batch,batch["sense_stage"])
+        return
     if not batch_shutdown.plan.is_armed(batch):
         return
     try:
@@ -3151,6 +3180,16 @@ def _run_batch_worker(batch, stop_event, contexts, voice, speed, engine_name, ou
         batch_shutdown.plan.cancel_batch(batch,"无法确认终态或写入是否完成，已取消关机计划。")
 
 
+def configure_batch_sense(task_id,enabled):
+    with _BATCH_LOCK:
+        batch=_BATCH
+        if not batch or batch["id"]!=task_id or batch["status"]!="running" or batch.get("sense_closed"):
+            raise ValueError("当前批次已结束或进入自检阶段")
+        if batch["sense_after"] != enabled:
+            raise ValueError("分句自检在音频质检前执行，请在开始批量合成前设置")
+        return {"sense_after":enabled}
+
+
 def start_batch_job(
     books: list[dict],
     voice_id: str | None = None,
@@ -3161,6 +3200,11 @@ def start_batch_job(
     fmt: str | None = None,
     bitrate: int | None = None,
     retry_ids: list[str] | None = None,
+    sense_after: bool = False,
+    pronounce_rules: dict | None = None,
+    sense_retries: int = 1,
+    qc_retries: int = 3,
+    shutdown_after: bool = False,
 ) -> dict:
     """开始一个多本电子书批量任务。
 
@@ -3287,6 +3331,12 @@ def start_batch_job(
                 "bitrate": int(output_profile.get("bitrate") or 0),
                 "format_label": output_profile["label"],
                 "variant_id": variant,
+                "sense_after": sense_after,
+                "sense_retries": sense_retries,
+                "qc_retries": qc_retries,
+                "sense_failures": 0,
+                "sense_stage": "先核对读音，再做音频质检" if sense_after else "",
+                "pronounce_rules": pronounce_rules,
                 "items": items,
                 "synth_batches_done": 0,
                 "synth_batches_total": 0,
@@ -3314,6 +3364,8 @@ def start_batch_job(
             _BATCH_STOP = event
             from . import batch_shutdown
             batch_shutdown.plan.begin_batch(batch)
+            if shutdown_after:
+                configure_batch_shutdown(batch["id"],True)
             thread = threading.Thread(
                 target=_run_batch_worker,
                 args=(
@@ -3972,6 +4024,12 @@ def _run_contexts(
     group_target = _reader_group_sentences()
     window_chars = _reader_window_chars()
 
+    def _record_sense_failure():
+        with _BATCH_LOCK:
+            batch["sense_failures"] += 1
+            batch["sense_stage"] = f"SenseVoice 不通过 {batch['sense_failures']} 次"
+            batch["updated_at"] = now_iso()
+
     def _record_qc_failure(delta: int) -> None:
         count = int(delta or 0)
         if count <= 0:
@@ -4108,6 +4166,7 @@ def _run_contexts(
                         speed,
                         ctx["chunk_sentences"],
                         output_profile=output_profile,
+                        sense_verified=bool(batch and batch.get("sense_after")),
                     )
                     performance.record_pipeline("save_chunk", (time.perf_counter()-save_tick)*1000,
                                                 items=len(sentences), bytes=int(manifest.get("bytes") or 0))
@@ -4638,6 +4697,8 @@ def _run_contexts(
                 outcome = synth_service.synthesize_groups_streaming(
                     [entry[4] for entry in window],
                     voice,
+                    pronunciation_map=[entry[0].get("pronounce_changes",{}) for entry in window]
+                        if batch and batch.get("pronounce_rules") else None,
                     speed=speed,
                     engine_name=engine_name,
                     sample_rate=job_sample_rate,
@@ -4652,7 +4713,10 @@ def _run_contexts(
                     on_qc_failure=_record_qc_failure,
                     on_failed_group=_on_failed_group,
                     **(dict(retry_targets=targets,on_retry_resolved=_on_retry_resolved) if targeted else {}),
-                    **(dict(retry_failures=deferred,retry_phase=retry_phase) if deferred is not None else {}),
+                    **(dict(retry_failures=deferred,retry_phase=retry_phase,
+                            qc_retries=batch.get("qc_retries"),
+                            sense_retries=batch.get("sense_retries",1) if batch.get("sense_after") else None,
+                            on_sense_failure=_record_sense_failure) if deferred is not None else {}),
                     **(dict(group_contexts=group_contexts) if group_contexts is not None else {}),
                     should_stop=_stop_requested,
                     partial_dir=None,
@@ -4758,6 +4822,8 @@ def _run_contexts(
             results = synth_service.synthesize_groups(
                 [entry[4] for entry in batch_entries],
                 voice,
+                pronunciation_map=[entry[0].get("pronounce_changes",{}) for entry in batch_entries]
+                    if batch and batch.get("pronounce_rules") else None,
                 speed=speed,
                 engine_name=engine_name,
                 sample_rate=job_sample_rate,
@@ -4900,6 +4966,7 @@ def _save_chunk(
     speed: float,
     chunk_sentences: int,
     output_profile: dict | None = None,
+    sense_verified: bool = False,
 ) -> dict:
     if locate(book_id) is None:
         raise FileNotFoundError("读音数据目录已删除")
@@ -4914,7 +4981,7 @@ def _save_chunk(
     shared = None
     encode_started = time.perf_counter()
     direct = getattr(result,"pool_recipe",None)
-    # A durable checkpoint must publish the exact same compressed assets.
+    # Validate the checkpoint before overlaying confirmed pronunciation choices.
     # Historical physical data is preserved but the new manifest wins.
     if direct is not None:
         # Metadata-only results are valid only for a pinned durable recipe.
@@ -4930,12 +4997,6 @@ def _save_chunk(
                 or gain is None or not math.isfinite(gain) or gain < 0
                 or direct.get("gain") != gain):
             raise ValueError("持久断点最终采样数与时间轴不一致")
-        tick=time.perf_counter()
-        shared=pool_corpus.prepare(result,manifest_path,fmt,bitrate)
-        if shared is None:
-            raise RuntimeError("持久断点未能发布，保留原引用以便续跑")
-        performance.record_pipeline("pool_prepare",(time.perf_counter()-tick)*1000,
-                                    items=len(getattr(result,"reusable_parts",())))
     elif result.audio is None:
         raise ValueError("A non-durable chunk requires actual PCM")
     elif not any((path.parent / f"{path.stem}.{ext}").is_file() for ext in _AUDIO_EXT_ORDER):
@@ -4949,7 +5010,7 @@ def _save_chunk(
         if shared:
             performance.record_pipeline("pool_prepare", (time.perf_counter()-tick)*1000,
                                         items=len(getattr(result, "reusable_parts", ())))
-    if shared is None:
+    if shared is None and direct is None:
         tick = time.perf_counter()
         performance.set_pipeline_phase("writer","legacy_encode")
         audio.save_encoded(path, result.audio, result.sample_rate, fmt, bitrate)
@@ -5023,6 +5084,23 @@ def _save_chunk(
                     "kind": part["kind"],
                 }
             )
+    if direct is not None:
+        from . import pronunciation
+        prior=prior_manifest or pool_corpus.read_manifest(pronunciation.saved_path(manifest_path))
+        options={}
+        if (prior and (pool_corpus.is_virtual(prior) or prior.get("choices"))
+                and prior.get("pool_owner")==pool_corpus.owner(manifest_path)
+                and prior.get("variant_id")==variant and any(s.get("corrected") for s in prior["segments"])):
+            options["restore"]=lambda recipe: pronunciation.restore_choices(
+                recipe,segments,prior,result.pending_checkpoint.info["config_key"])
+        tick=time.perf_counter()
+        shared=pool_corpus.prepare(result,manifest_path,fmt,bitrate,**options)
+        if shared is None:
+            raise RuntimeError("持久断点未能发布，保留原引用以便续跑")
+        count=shared["pool"]["count"]
+        performance.record_pipeline("pool_prepare",(time.perf_counter()-tick)*1000,
+                                    items=len(getattr(result,"reusable_parts",())))
+        encode_ms+=int(round((time.perf_counter()-tick)*1000))
     sample_count = count if direct is not None else len(result.audio)
     duration_ms = int(round(sample_count / result.sample_rate * 1000)) if result.sample_rate else 0
     synth_ms = max(0, int(getattr(result, "elapsed_ms", 0) or 0))
@@ -5056,17 +5134,23 @@ def _save_chunk(
         "pause_in_audio": False,
         "segment_version": 2,
         "segment_count": len(segments),
-        "reusable_parts": getattr(result, "reusable_parts", []),
+        "reusable_parts": shared["pool"]["parts"] if direct is not None else getattr(result, "reusable_parts", []),
         "reused_parts": getattr(result, "reused_parts", 0),
         "segments": segments,
     }
     if shared:
         manifest.update(shared)
+        if shared.get("pending_checkpoint"):
+            manifest["sense_config"] = result.pending_checkpoint.info["config_key"]
     # A newly published generation is pinned before the manifest becomes visible.
     # A crash may leave references for audit, but can never leave a missing asset.
     publish_started = time.perf_counter()
     performance.set_pipeline_phase("writer","manifest_publish")
-    _atomic_write_json(manifest_path, manifest)
+    if shared and pool_corpus.is_virtual(prior_manifest):
+        from . import audio_changes
+        audio_changes.republish(meta, variant, prior_manifest, manifest, lambda: _atomic_write_json(manifest_path, manifest))
+    else:
+        _atomic_write_json(manifest_path, manifest)
     if pool_corpus.is_virtual(prior_manifest) and (not shared or prior_manifest.get("pool_generation")!=shared.get("pool_generation")):
         try:
             pool_corpus.release(prior_manifest, manifest_path)
@@ -5105,6 +5189,12 @@ def _save_chunk(
             pool_corpus.release_checkpoint(shared["pending_checkpoint"])
         except (OSError,ValueError,RuntimeError,reuse_index.sqlite3.Error):
             logger.warning("已发布分块的持久断点引用暂留",exc_info=True)
+    if shared and not sense_verified:
+        try:
+            from . import sense_check
+            sense_check.on_publish(book_id, variant, chapter, chunk)
+        except Exception:
+            logger.exception("SenseVoice 自检未调度，已发布语料不受影响")
     performance.record_pipeline("manifest_publish", (time.perf_counter()-publish_started)*1000,
                                 items=1)
     return manifest
@@ -5125,6 +5215,10 @@ def _purge_chapter_files(book_id: str, chapter: int) -> None:
             base = directory / "voices" / variant
             copies += [(variant, base / "chapters", False), (variant, base / "partial", True)]
         reuse_index.preserve_chapter(paths.data_dir(), copies, chapter)
+        from . import pronunciation
+        for variant,folder,partial in copies:
+            if not partial and variant!="legacy":
+                pronunciation.preserve_chapter(folder,chapter)
     chapters_dirs: list[Path] = []
     if directory is not None:
         chapters_dirs.append(directory / "chapters")  # 迁移前的旧目录

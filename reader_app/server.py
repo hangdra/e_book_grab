@@ -10108,6 +10108,11 @@ class Handler(BaseHTTPRequestHandler):
                         payload["book_id"] = unquote(book_id)
                     self._send_json(self.library.merge_bookmarks(payload))
                     return
+                if tail.endswith("/readaloud/audio-changes"):
+                    from . import audio_updates
+                    book_id = unquote(tail[:-len("/readaloud/audio-changes")].strip("/"))
+                    self._send_json(audio_updates.handle(self.library, book_id, self._read_json()))
+                    return
                 if tail.endswith("/readaloud/voices/sync"):
                     book_id = tail[:-len("/readaloud/voices/sync")].strip("/")
                     payload = self._read_json()

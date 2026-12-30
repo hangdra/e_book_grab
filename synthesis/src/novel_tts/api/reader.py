@@ -34,6 +34,217 @@ from ..services import (
 
 router = APIRouter(tags=["reader"], prefix="/api/v1/reader")
 
+
+class AudioChangeRequest(BaseModel):
+    md5: str
+    voice: str
+    action: str
+    cursor: dict = Field(default_factory=dict)
+    keys: list[tuple[int,int,int]] = Field(default_factory=list, max_length=64)
+
+
+@router.post("/books/{book_id}/audio-changes")
+def audio_change_feed(book_id: str, req: AudioChangeRequest):
+    from ..services import audio_changes
+    try:
+        return audio_changes.request(library, book_id, req.md5, req.voice, req.action, req.cursor, req.keys)
+    except (ValueError, KeyError, TypeError, IndexError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+class PronunciationRequest(BaseModel):
+    book: str
+    voice: str
+    rules: dict[str,str]
+    position: tuple[int,int,int,str] | None = None
+    listen: bool = False
+    redo: bool = False
+    candidate: str = ""
+
+
+class PronunciationRules(BaseModel):
+    rules: dict[str,str]
+
+
+@router.post("/pronunciation/validate")
+def pronunciation_validate(req:PronunciationRules):
+    from ..services.pronunciation import compile_rules
+    try:
+        compile_rules(req.rules)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from exc
+    return {"count":len(req.rules)}
+
+
+class ApprovedWords(BaseModel):
+    previous: list[str]
+    items: list[str]
+
+
+@router.get("/pronunciation/approved")
+def pronunciation_approved(book:str):
+    from ..services.pronunciation import approved
+    try:
+        return approved(book)
+    except (ValueError,OSError) as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
+@router.post("/pronunciation/approved")
+def update_pronunciation_approved(req:ApprovedWords,book:str):
+    from ..services.pronunciation import save_approved
+    try:
+        return save_approved(library,book,req.previous,req.items)
+    except (ValueError,OSError) as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
+@router.get("/pronunciation/library")
+def pronunciation_library():
+    from ..services.pronunciation import external
+    return external()
+
+
+@router.get("/pronunciation")
+def pronunciation_defaults():
+    from ..services.pronunciation import DEFAULTS
+    return DEFAULTS
+
+
+@router.post("/pronunciation")
+def pronunciation_check(req:PronunciationRequest):
+    from ..services import pronunciation
+    try:
+        if req.redo and (req.listen or not req.position):
+            raise ValueError("请选择要纠音的单条录音")
+        if req.listen and not req.position:
+            raise ValueError("请选择录音")
+        data=pronunciation.inspect(library,req.book,req.voice,req.rules,
+                                   list(req.position) if req.position else None,req.listen,req.redo,req.candidate)
+        return Response(data,media_type="audio/wav") if req.listen else data
+    except (ValueError,OSError,RuntimeError,KeyError,IndexError) as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
+class PronunciationBatch(BaseModel):
+    book: str
+    voice: str
+    rules: dict[str,str]
+    items: list[tuple[int,int,int,str,str]] = Field(min_length=1,max_length=100000)
+    max_attempts: int = Field(ge=1,le=20,strict=True)
+
+
+@router.post("/pronunciation/batch")
+def pronunciation_batch(req:PronunciationBatch | list[PronunciationBatch]):
+    from ..services import pronunciation
+    try:
+        return pronunciation.start_batch(library,req)
+    except (ValueError,RuntimeError,OSError) as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
+@router.get("/pronunciation/batch")
+def active_pronunciation_batch():
+    from ..services import pronunciation
+    return pronunciation.active_batch()
+
+
+@router.post("/pronunciation/batch/{job}/{action}")
+def pronunciation_control(job:str,action:str):
+    from ..services import pronunciation
+    try:
+        return pronunciation.control_batch(job,action)
+    except KeyError:
+        raise HTTPException(404,"本次纠音进度已失效")
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
+@router.get("/pronunciation/batch/{job}")
+def pronunciation_progress(job:str):
+    from ..services import pronunciation
+    try:
+        return pronunciation.batch_status(job)
+    except KeyError:
+        raise HTTPException(404,"本次纠音进度已失效，请重新查看替换清单")
+
+
+class SenseRequest(BaseModel):
+    max_attempts: int | None = Field(default=None,ge=1,le=20,strict=True)
+    candidate: str = ""
+    action: str
+    targets: list[tuple[str,str]] = Field(default_factory=list, max_length=1000)
+    tokens: list[str] = Field(default_factory=list, max_length=100000)
+
+
+@router.get("/sense/books")
+def sense_books():
+    from ..services import sense_check
+    return sense_check.catalog(library)
+
+
+@router.get("/sense")
+def sense_results(book:str="", variant:str="", offset:int=Query(0,ge=0), selection:bool=False,
+                  include_unavailable:bool=False, run_id:str="",failed_only:bool=False):
+    from ..services import sense_check
+    return sense_check.page(book, variant, offset, selection, include_unavailable,run_id,failed_only)
+
+
+@router.get("/sense/progress")
+def sense_progress(run_id:str=""):
+    from ..services import sense_check
+    result=sense_check.status()
+    if run_id:result["regen"]=sense_check.run_summary(run_id)
+    return result
+
+
+class SensePage(BaseModel):
+    targets: list[tuple[str,str]] = Field(min_length=1,max_length=1000)
+    offset: int = Field(default=0,ge=0)
+    selection: bool = False
+    include_unavailable: bool = False
+    run_id: str = ""
+    failed_only: bool = False
+
+
+@router.post("/sense/page")
+def sense_page_results(req:SensePage):
+    from ..services import sense_check
+    return sense_check.page("","",req.offset,req.selection,req.include_unavailable,
+                            req.run_id,req.failed_only,targets=req.targets)
+
+
+@router.get("/sense/{token}/audio")
+def sense_audio(token:str,candidate:str=""):
+    from ..services import sense_check
+    try:
+        return Response(sense_check.preview(token,candidate), media_type="audio/wav", headers={"Cache-Control":"no-store"})
+    except (OSError,ValueError,RuntimeError) as exc:
+        raise HTTPException(404,str(exc)) from exc
+
+
+@router.post("/sense")
+def sense_action(req:SenseRequest):
+    from ..services import sense_check
+    try:
+        if req.action=="adopt" and len(req.tokens)==1 and req.candidate:
+            return sense_check.adopt(library,req.tokens[0],req.candidate)
+        if req.action == "scan":
+            allowed={(x["book"],x["variant"]) for x in sense_check.catalog(library)}
+            if not req.targets or not set(req.targets)<=allowed:
+                raise ValueError("请选择已登记的书籍和音色")
+            return sense_check.schedule(list(dict.fromkeys(req.targets)))
+        if req.action in ("approve","ignore","regenerate"):
+            return sense_check.act(library,req.tokens,req.action,req.max_attempts)
+        if req.action in ("pause","resume"):
+            return sense_check.pause(req.action=="pause")
+        if req.action in ("enable","disable"):
+            library._atomic_write_json(sense_check.setting_path(),req.action=="enable")
+            return sense_check.status()
+        raise ValueError("未知操作")
+    except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
+        raise HTTPException(409,str(exc)) from exc
+
 _NO_STORE = {"cache-control": "no-store"}
 
 
@@ -209,6 +420,11 @@ class BatchBookItem(BaseModel):
 
 
 class BatchJobRequest(BaseModel):
+    shutdown_after: bool = Field(default=False,strict=True)
+    pronounce_rules: dict[str,str] | None = None
+    sense_after: bool = False
+    sense_retries: int = Field(default=1, ge=0, le=20, strict=True)
+    qc_retries: int = Field(default=3, ge=0, le=20, strict=True)
     books: list[BatchBookItem] = Field(
         description="要按顺序合成的电子书列表（每本可单独选章）"
     )
@@ -295,11 +511,25 @@ def predict_sentences(req: PredictionRequest) -> dict:
 
 
 @router.post("/batch/job")
-def start_batch_job(req: BatchJobRequest) -> dict:
+def start_batch_job(req: BatchJobRequest, request: Request) -> dict:
     """开始多本电子书的批量合成（按 books 顺序逐本执行）。"""
     try:
+        if req.shutdown_after:
+            from ..services import batch_shutdown
+            if not _shutdown_local(request,mutation=True):
+                raise HTTPException(403,batch_shutdown.LOCAL_REASON)
+            if not batch_shutdown.supported():
+                raise HTTPException(409,batch_shutdown.UNSUPPORTED_REASON)
+        if req.pronounce_rules is not None:
+            from ..services.pronunciation import compile_rules
+            compile_rules(req.pronounce_rules)
         return library.start_batch_job(
             [item.model_dump() for item in req.books],
+            pronounce_rules=req.pronounce_rules,
+            shutdown_after=req.shutdown_after,
+            sense_after=req.sense_after,
+            sense_retries=req.sense_retries,
+            qc_retries=req.qc_retries,
             voice_id=req.voice_id,
             speed=req.speed,
             overwrite=req.overwrite,
@@ -375,6 +605,14 @@ def _shutdown_local(request: Request, *, mutation=False) -> bool:
         return True
     except (ValueError,TypeError):
         return False
+
+
+@router.post("/batch/sense")
+def set_batch_sense(req: BatchShutdownRequest):
+    try:
+        return library.configure_batch_sense(req.task_id,req.armed)
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
 
 
 @router.get("/batch/shutdown")
@@ -557,6 +795,58 @@ def corpus_overview(directory_only: bool=False) -> dict:
         "bytes": sum(int(item["bytes"]) for item in items),
         "duration_ms": sum(int(item["duration_ms"]) for item in items),
     }
+
+
+@router.get("/corpus/space")
+def corpus_space_summary(response: Response, request: Request) -> dict:
+    from ..services import corpus_space
+    from .speech import _live_windows
+    response.headers["Cache-Control"]="no-store"
+    defer=request.headers.get("X-Corpus-Auto-Refresh-Defer")=="1"
+    allowed=lambda:corpus_space.automatic_refresh_allowed(library,_live_windows)
+    idle=not defer and allowed()
+    return corpus_space.snapshot.get(pool_corpus.root(),auto_refresh=idle,
+        read_options={"parallel":True,"allowed":allowed} if idle else None)
+
+
+@router.post("/corpus/space/refresh")
+def corpus_space_refresh(response: Response, request: Request) -> dict:
+    _purge_authority(request)
+    from ..services import corpus_space
+    from .speech import _live_windows
+    response.headers["Cache-Control"]="no-store"
+    allowed=lambda:corpus_space.automatic_refresh_allowed(library,_live_windows)
+    idle=request.headers.get("X-Corpus-Auto-Refresh-Defer")!="1" and allowed()
+    return corpus_space.snapshot.get(pool_corpus.root(),force=True,
+        read_options={"parallel":True,"allowed":allowed} if idle else None)
+
+
+class OrphanCleanupRequest(BaseModel):
+    token: str = Field(min_length=32,max_length=128)
+
+
+@router.post("/corpus/orphans/preview")
+def corpus_orphan_preview(response: Response, request: Request) -> dict:
+    _purge_authority(request)
+    from ..services import corpus_space
+    from .speech import _live_windows
+    response.headers["Cache-Control"]="no-store"
+    try:
+        return corpus_space.preview(pool_corpus.root(),library,_live_windows)
+    except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
+@router.post("/corpus/orphans/cleanup")
+def corpus_orphan_cleanup(req: OrphanCleanupRequest,response: Response,request: Request) -> dict:
+    _purge_authority(request)
+    from ..services import corpus_space
+    from .speech import _live_windows
+    response.headers["Cache-Control"]="no-store"
+    try:
+        return corpus_space.cleanup(pool_corpus.root(),library,_live_windows,req.token)
+    except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
+        raise HTTPException(409,str(exc)) from exc
 
 
 @router.get("/synth-stats")

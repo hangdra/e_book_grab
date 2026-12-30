@@ -99,6 +99,7 @@ def record(path: Path, row: dict, *, retry_identity: str | None = None) -> str:
                     and actual.get("metrics")==json.loads(json.dumps(detail.get("metrics"),default=str))):
                 detail["terminal_retry_proof"]={
                     "budget":actual.get("budget"),
+                    "sense_failures":actual.get("sense_failures"),
                     "full_budget_recovery_attempts":actual.get("full_budget_recovery_attempts",0),
                     "full_budget_recovery_pending":actual.get("full_budget_recovery_pending",False),
                     "failure_source":actual.get("failure_source"),"engine_name":actual.get("engine_name"),

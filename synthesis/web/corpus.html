@@ -117,9 +117,63 @@
     .data-preview-list{margin:8px 0;padding-left:21px;font-size:13px;overflow-wrap:anywhere}
     .data-preview-list li{padding:3px 0}
     .data-ok{color:var(--ok)} .data-bad{color:var(--danger)}
+    /* Independent server-wide corpus storage inventory (cached, not book-list totals). */
+    .space-card .card-head{margin-bottom:14px}
+    .space-title-help{font-size:12px;color:var(--muted);font-weight:400}
+    .space-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+    .space-metric{min-width:0;padding:13px 15px;border:1px solid var(--line);border-radius:12px;
+      background:#faf6ee;display:flex;flex-direction:column;gap:4px;min-height:108px}
+    .space-metric.practical{background:#f0f7ef;border-color:#ccdfcb}
+    .space-metric .metric-label{font-size:13px;font-weight:600;color:#6d6252}
+    .space-metric .metric-value{font-size:25px;font-weight:700;line-height:1.3;
+      font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+    .space-metric.practical .metric-value{color:#286b44}
+    .space-metric .metric-meta{font-size:12px;color:var(--muted);line-height:1.6}
+    .space-summary{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;
+      column-gap:16px;row-gap:4px;margin-top:12px}
+    .space-summary .space-status{display:inline-flex;align-items:center;gap:7px;min-width:200px;
+      font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+    .space-status .space-dot{height:8px;width:8px;border-radius:50%;background:#c9b99f;flex:none}
+    .space-status[data-state=ready] .space-dot{background:#3a8053}
+    .space-status[data-state=refreshing] .space-dot,.space-status[data-state=deferred] .space-dot{background:#c9853d;box-shadow:0 0 0 3px #f4e3c9}
+    .space-status[data-state=error] .space-dot{background:#b03a2e}
+    .space-cache-time{font-size:12px;color:var(--muted)}
+    .space-context{display:flex;flex-wrap:wrap;gap:4px 16px;padding:8px 0 0;font-size:12px;color:var(--muted)}
+    .space-context b{font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
+    .space-desc{margin:8px 0 0;font-size:12px;color:var(--muted)}
+    .space-error{margin:8px 0 0;font-size:12px;color:var(--danger);white-space:pre-line;overflow-wrap:anywhere}
+    .orphan-dialog{width:min(690px,calc(100vw - 28px))}
+    .orphan-dialog .data-dlg-body{padding:18px}
+    .orphan-dialog .data-dlg-foot{justify-content:flex-end}
+    .orphan-dialog .orphan-intro{margin:0 0 12px;color:var(--muted);font-size:13px}
+    .orphan-preview-box{border:1px solid #e0c297;background:#fff8e9;border-radius:12px;padding:15px;margin-top:10px}
+    .orphan-preview-box[data-kind=result]{background:#edf6ed;border-color:#c5ddca}
+    .orphan-preview-box h3{margin:0 0 8px;font-size:16px}
+    .orphan-big{font-size:25px;line-height:1.4;font-weight:700;font-variant-numeric:tabular-nums;color:#8e4725}
+    .orphan-preview-box[data-kind=result] .orphan-big{color:var(--ok)}
+    .orphan-detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;
+      margin:12px 0 0;padding-top:10px;border-top:1px solid var(--line)}
+    .orphan-detail-grid>div{display:flex;gap:10px;justify-content:space-between;align-items:baseline;font-size:13px}
+    .orphan-detail-grid>div span:first-child{color:var(--muted)}
+    .orphan-detail-grid b{font-variant-numeric:tabular-nums;white-space:nowrap}
+    .orphan-warning{margin:12px 0 0;font-size:13px;color:#7a4b13;line-height:1.65}
+    .orphan-wait{margin:0;padding:14px 0;font-size:14px;color:var(--muted)}
+    .orphan-dialog [hidden],.space-card [hidden]{display:none!important}
+    .space-card button:focus-visible,.orphan-dialog button:focus-visible{outline:2px solid #ac723f;outline-offset:3px}
+    @media(max-width:680px){
+      .space-metrics{grid-template-columns:1fr}
+      .space-metric{min-height:0;padding:10px 12px}
+      .space-metric .metric-value{font-size:21px}
+      .orphan-detail-grid{grid-template-columns:1fr}
+      .space-summary{flex-direction:column}
+    }
     @media(max-width:800px){
       .top{flex-direction:column}
-      .cols{grid-template-columns:1fr}
+      /* The old one-fr track retained the unbroken preview-tag min-content
+         width, making the viewport wider than a phone and displacing dialogs. */
+      .cols{grid-template-columns:minmax(0,1fr)}
+      .col{min-width:0}
+      .preview-tag{white-space:normal;overflow-wrap:anywhere;max-width:100%}
       .list{max-height:420px}
       .dir{max-width:100%}
     }
@@ -134,9 +188,51 @@
     </div>
     <div class="top-actions">
       <a class="btn" href="batch">⚡ 批量合成</a>
+      <a class="btn" href="sense">分句自检</a>
+      <a class="btn" href="pronunciation">纠音自检</a>
       <a class="btn" href="./">← 返回朗读台</a>
     </div>
   </div>
+
+  <section class="card space-card" aria-labelledby="spaceTitle">
+    <div class="card-head">
+      <h2 id="spaceTitle">服务器语料空间</h2>
+      <span class="space-title-help">缓存统计 · 全局去重</span>
+      <span class="spacer"></span>
+      <button type="button" class="small" id="spaceRefreshBtn" disabled>刷新语料空间</button>
+      <button type="button" class="small danger" id="orphanCleanupBtn" disabled>清理无关联语料</button>
+    </div>
+    <div class="space-metrics">
+      <div class="space-metric">
+        <span class="metric-label">全部压缩语料</span>
+        <strong class="metric-value" id="spaceTotalBytes">—</strong>
+        <span class="metric-meta" id="spaceTotalMeta">等待统计</span>
+      </div>
+      <div class="space-metric">
+        <span class="metric-label">无电子书索引的语料</span>
+        <strong class="metric-value" id="spaceUnindexedBytes">—</strong>
+        <span class="metric-meta" id="spaceUnindexedMeta">等待统计</span>
+      </div>
+      <div class="space-metric practical">
+        <span class="metric-label">可安全清理的语料</span>
+        <strong class="metric-value" id="spaceDeletableBytes">—</strong>
+        <span class="metric-meta" id="spaceDeletableMeta">等待统计</span>
+      </div>
+    </div>
+    <div class="space-summary">
+      <span id="spaceStatus" class="space-status" data-state="empty" role="status" aria-live="polite">
+        <span class="space-dot" aria-hidden="true"></span><span id="spaceStatusText">正在读取缓存…</span>
+      </span>
+      <span class="space-cache-time" id="spaceCachedAt">缓存时间：—</span>
+    </div>
+    <div class="space-context">
+      <span>无索引且仍受保护：<b id="spaceProtected">—</b></span>
+      <span>数据库物理文件：<b id="spaceDatabase">—</b></span>
+      <span>WAL 日志：<b id="spaceWal">—</b></span>
+    </div>
+    <p class="space-desc">容量为去重后的实际压缩音频包字节，不按句子引用重复累加。无索引项仅统计已确认的无关联语料，归属未知的不计入且始终保留；共享、正在使用或待发布的语料不会清理。数据库文件大小为独立口径，删除后未必立即缩小。</p>
+    <p class="space-error" id="spaceError" role="alert" hidden></p>
+  </section>
 
   <section class="card">
     <div class="card-head">
@@ -247,6 +343,40 @@
   </div>
 </dialog>
 
+<dialog id="orphanCleanupDialog" class="corpus-data-dialog orphan-dialog" aria-labelledby="orphanCleanupTitle">
+  <div class="data-dlg-head">
+    <h2 id="orphanCleanupTitle">清理无关联语料</h2>
+    <span class="spacer"></span>
+    <button type="button" class="small" id="orphanCloseBtn" aria-label="关闭清理窗口">关闭</button>
+  </div>
+  <div class="data-dlg-body">
+    <p class="orphan-intro">仅回收服务端实时核实没有电子书索引、没有活动或待发布引用，且所在压缩包不含其他受保护资产的语料。此操作不删除电子书、已关联的语料或正在使用的数据。</p>
+    <div class="orphan-wait" id="orphanLoading" role="status">正在核实可删除的语料…</div>
+    <section class="orphan-preview-box" id="orphanPreview" aria-live="polite" hidden>
+      <h3 id="orphanPreviewHeading">删除预览 · 尚未执行</h3>
+      <div class="orphan-big" id="orphanPreviewBytes">—</div>
+      <div class="hint" id="orphanPreviewByteNote">预计回收的唯一压缩语料容量</div>
+      <div class="orphan-detail-grid">
+        <div><span>语料资产</span><b id="orphanPreviewAssets">—</b></div>
+        <div><span>独立音频包</span><b id="orphanPreviewPacks">—</b></div>
+        <div><span>关联生成记录</span><b id="orphanPreviewRecipes">—</b></div>
+        <div><span>复用索引键</span><b id="orphanPreviewKeys">—</b></div>
+        <div><span>关联引用发生次数</span><b id="orphanPreviewRefs">—</b></div>
+        <div><span>仍保留的共享资产</span><b id="orphanPreviewKept">—</b></div>
+      </div>
+      <p class="orphan-warning" id="orphanWarning">删除后所选音频与关联记录不能直接恢复；实际执行前服务端会再次核对引用关系。</p>
+      <div class="hint" id="orphanExpiry"></div>
+    </section>
+    <p class="data-error" id="orphanCleanupError" role="alert" hidden></p>
+    <div id="orphanResultNotice" class="notice" role="status" hidden></div>
+  </div>
+  <div class="data-dlg-foot">
+    <button type="button" id="orphanCancelBtn">取消</button>
+    <button type="button" id="orphanRetryBtn" class="small" hidden>重新预览</button>
+    <button type="button" id="orphanConfirmBtn" class="danger" disabled>确认清理</button>
+  </div>
+</dialog>
+
 <script>
 (function () {
   'use strict';
@@ -329,6 +459,243 @@
       const error=new Error(detail);error.status=res.status;error.data=data;throw error;
     }
     return data;
+  }
+
+
+  /* ---------------- 全局语料空间：缓存查询与实时删除预览 ---------------- */
+  const SPACE_URL='/api/v1/reader/corpus/space';
+  const ORPHAN_URL='/api/v1/reader/corpus/orphans';
+  const Space={snapshot:null,request:null,poll:null};
+  const EMPTY_JSON_POST={method:'POST',headers:{'Content-Type':'application/json'},body:'{}'};
+  const Orphan={opened:false,busy:false,phase:'idle',preview:null,epoch:0,expiry:null,unknownRefreshRequested:false};
+  const integer=(n)=>Number.isSafeInteger(n)&&n>=0;
+  function spaceBytes(n){
+    if(!integer(n))return '—';
+    const units=['B','KiB','MiB','GiB','TiB','PiB'];
+    let v=n,i=0;
+    while(v>=1024&&i<units.length-1){v/=1024;i++;}
+    return (i===0?fmtInt(v):v.toFixed(v>=100?1:2))+' '+units[i];
+  }
+  function spaceCount(n,unit){return integer(n)?fmtInt(n)+' '+unit:'—';}
+  function spaceExact(el,n){
+    el.textContent=spaceBytes(n);
+    el.title=integer(n)?fmtInt(n)+' 字节':'未确认';
+  }
+  function spaceGroup(value){
+    return value&&integer(value.assets)&&integer(value.packs)&&integer(value.bytes);
+  }
+  function spaceSnapshot(data){
+    if(!data||!['empty','refreshing','ready','error'].includes(data.state)||typeof data.stale!=='boolean'||(data.deferred!==undefined&&typeof data.deferred!=='boolean'))throw new Error('服务端返回的空间统计状态不完整');
+    const stats=data.stats;
+    if(stats!==null&&(!stats||!spaceGroup(stats.total)||!spaceGroup(stats.unindexed)||
+       !spaceGroup(stats.deletable)||!spaceGroup(stats.protected)))throw new Error('服务端返回的空间统计不完整');
+    if(data.state==='ready'&&(!stats||!data.cached_at||!Number.isFinite(new Date(data.cached_at).getTime())))throw new Error('服务端未返回已完成的空间统计或缓存时间');
+    if(stats&&(stats.unindexed.assets>stats.total.assets||stats.unindexed.packs>stats.total.packs||stats.unindexed.bytes>stats.total.bytes||
+       stats.deletable.assets>stats.unindexed.assets||stats.deletable.packs>stats.unindexed.packs||stats.deletable.bytes>stats.unindexed.bytes)){
+      throw new Error('服务端返回的空间统计出现矛盾');
+    }
+    return data;
+  }
+  function spaceDateLabel(v){
+    if(!v)return '—';
+    const dt=new Date(v);return Number.isNaN(dt.getTime())?'—':dt.toLocaleString('zh-CN',{hour12:false});
+  }
+  function cleanableGroup(g){return spaceGroup(g)&&g.bytes>0&&g.packs>0;}
+  function spaceSetMetric(id,g){
+    spaceExact($('#space'+id+'Bytes'),g?.bytes);
+    $('#space'+id+'Meta').textContent=spaceGroup(g)
+      ?spaceCount(g.assets,'条资产')+' · '+spaceCount(g.packs,'个音频包'):'等待统计';
+  }
+  function renderSpace(){
+    const snap=Space.snapshot;
+    const stats=snap?.stats;
+    spaceSetMetric('Total',stats?.total);spaceSetMetric('Unindexed',stats?.unindexed);spaceSetMetric('Deletable',stats?.deletable);
+    const protectedEl=$('#spaceProtected');
+    protectedEl.textContent=spaceGroup(stats?.protected)
+      ?spaceBytes(stats.protected.bytes)+' · '+spaceCount(stats.protected.assets,'条资产'):'—';
+    protectedEl.title=integer(stats?.protected?.bytes)?fmtInt(stats.protected.bytes)+' 字节':'未确认';
+    spaceExact($('#spaceDatabase'),stats?.db_file_bytes);
+    spaceExact($('#spaceWal'),stats?.wal_file_bytes);
+    $('#spaceCachedAt').textContent='缓存时间：'+spaceDateLabel(snap?.cached_at);
+    let status=snap?.state||'empty';
+    let msg='正在读取缓存…';
+    if(Space.request||status==='refreshing'){status='refreshing';msg=stats?'正在刷新，暂显示上次缓存':'正在统计语料空间…';}
+    else if(snap?.deferred&&status!=='error'){status='deferred';msg=stats?'合成、下载或维护进行中，自动更新暂缓（保留上次缓存）':'合成、下载或维护进行中，首次统计暂缓';}
+    else if(status==='ready')msg=snap.stale?'缓存已过期（可手动刷新）':'已缓存 · 不会重复扫描';
+    else if(status==='error')msg=stats?'刷新失败，保留上次缓存':'未能读取空间统计';
+    else if(snap)msg='尚无缓存，点击刷新';
+    $('#spaceStatus').dataset.state=status;
+    $('#spaceStatusText').textContent=msg;
+    const err=$('#spaceError');
+    err.hidden=!snap?.error;err.textContent=snap?.error||'';
+    const busy=!!Space.request||snap?.state==='refreshing';
+    $('#spaceRefreshBtn').disabled=busy||Orphan.phase==='executing';
+    $('#spaceRefreshBtn').textContent=busy?'刷新中…':'刷新语料空间';
+    $('#orphanCleanupBtn').disabled=busy||Orphan.busy||!cleanableGroup(stats?.deletable);
+    $('#orphanCleanupBtn').title=cleanableGroup(stats?.deletable)?'先实时预览，再确认删除':'当前没有已确认的可清理空间';
+    if(Orphan.phase==='unknown'&&Orphan.unknownRefreshRequested){
+      $('#orphanRetryBtn').disabled=Orphan.busy||busy;
+      $('#orphanRetryBtn').textContent=busy?'刷新中…':snap?.state==='ready'?'重新预览':'重新刷新';
+      if(!busy&&snap?.state==='error')Orphan.unknownRefreshRequested=false;
+    }
+  }
+  function requestSpace(refresh=false){
+    if(Space.request)return Space.request;
+    clearTimeout(Space.poll);Space.poll=null;
+    const work=(async()=>{
+      try{
+        Space.snapshot=spaceSnapshot(await api(SPACE_URL+(refresh?'/refresh':''),refresh?EMPTY_JSON_POST:undefined));
+      }catch(error){
+        Space.snapshot={state:'error',cached_at:Space.snapshot?.cached_at||null,stale:true,
+          stats:Space.snapshot?.stats||null,error:'读取语料空间失败：'+error.message};
+      }finally{
+        Space.request=null;
+        renderSpace();
+        if(Space.snapshot.state==='refreshing'){
+          Space.poll=setTimeout(()=>requestSpace(false),1200);
+        }else if(Space.snapshot.deferred){
+          // The server starts an idle cold refresh itself. Busy GPU/reader work
+          // only permits lightweight cached GETs; never force a background scan.
+          Space.poll=setTimeout(()=>requestSpace(false),5000);
+        }
+      }
+    })();
+    Space.request=work;renderSpace();
+    return work;
+  }
+  function expiryEpoch(v){
+    if(typeof v==='number'&&Number.isFinite(v))return v<1e12?v*1000:v;
+    return typeof v==='string'?new Date(v).getTime():NaN;
+  }
+  function orphanValidCounts(data){
+    return data&&integer(data.assets)&&integer(data.packs)&&integer(data.bytes)&&
+      integer(data.live_recipes)&&integer(data.live_refs)&&integer(data.keys)&&integer(data.retained_shared_assets);
+  }
+  function orphanClearExpiry(){clearTimeout(Orphan.expiry);Orphan.expiry=null;}
+  function orphanError(msg){
+    const err=$('#orphanCleanupError');err.textContent=msg||'';err.hidden=!msg;
+  }
+  function orphanNotice(msg){
+    const el=$('#orphanResultNotice');el.textContent=msg||'';el.hidden=!msg;
+  }
+  function orphanButtons(){
+    const p=Orphan.preview;
+    const executing=Orphan.phase==='executing';
+    $('#orphanCloseBtn').disabled=executing;
+    $('#orphanCancelBtn').disabled=executing;
+    $('#orphanCancelBtn').textContent=Orphan.phase==='result'?'关闭':'取消';
+    $('#orphanRetryBtn').hidden=!(Orphan.phase==='blocked'||Orphan.phase==='expired'||Orphan.phase==='error'||Orphan.phase==='unknown');
+    $('#orphanRetryBtn').disabled=Orphan.busy;
+    $('#orphanRetryBtn').textContent=Orphan.phase==='unknown'?'刷新后重新预览':'重新预览';
+    $('#orphanConfirmBtn').hidden=Orphan.phase==='result';
+    $('#orphanConfirmBtn').disabled=Orphan.busy||Orphan.phase!=='preview'||!p||!p.token||p.expires<=Date.now();
+    $('#orphanConfirmBtn').textContent=executing?'正在清理…':'确认清理';
+    renderSpace();
+  }
+  function renderOrphanCounts(data,result=false){
+    const box=$('#orphanPreview');box.hidden=false;box.dataset.kind=result?'result':'preview';
+    $('#orphanPreviewHeading').textContent=result?'清理结果 · 已确认完成':'删除预览 · 尚未执行';
+    spaceExact($('#orphanPreviewBytes'),data.bytes);
+    $('#orphanPreviewByteNote').textContent=(result?'已删除的唯一压缩语料容量（数据库文件未必缩小）':'预计回收的唯一压缩语料容量')+' · '+fmtInt(data.bytes)+' 字节';
+    $('#orphanPreviewAssets').textContent=spaceCount(data.assets,'条');
+    $('#orphanPreviewPacks').textContent=spaceCount(data.packs,'个');
+    $('#orphanPreviewRecipes').textContent=spaceCount(data.live_recipes,'条');
+    $('#orphanPreviewKeys').textContent=spaceCount(data.keys,'条');
+    $('#orphanPreviewRefs').textContent=spaceCount(data.live_refs,'条');
+    $('#orphanPreviewKept').textContent=spaceCount(data.retained_shared_assets,'条');
+    $('#orphanWarning').textContent=result
+      ?'已按确认范围完成清理；共享、受保护音频及其有效引用保持不变。'
+      :'删除后此范围的音频及关联记录不能直接恢复，最终执行前服务端会再次核对引用关系。';
+    $('#orphanExpiry').textContent='';
+    if(result&&integer(data.reclaimed_file_bytes)){
+      $('#orphanWarning').textContent+=' 实际数据库文件释放：'+spaceBytes(data.reclaimed_file_bytes)+'。';
+    }
+  }
+  function expireOrphan(){
+    if(!Orphan.opened||Orphan.phase!=='preview')return;
+    orphanClearExpiry();Orphan.preview=null;Orphan.phase='expired';
+    $('#orphanExpiry').textContent='此预览已过期。';
+    orphanError('预览已过期，请重新预览，核对最新数量后再确认。');
+    orphanButtons();
+  }
+  async function previewOrphanCleanup(changed=false){
+    if(!Orphan.opened||Orphan.busy)return;
+    const epoch=++Orphan.epoch;
+    orphanClearExpiry();Orphan.preview=null;Orphan.busy=true;Orphan.phase='loading';
+    $('#orphanPreview').hidden=true;$('#orphanLoading').hidden=false;
+    $('#orphanLoading').textContent=changed?'旧确认已失效，正在重新核实引用…':'正在核实可删除的语料…';
+    orphanError('');orphanNotice(changed?'引用关系、任务状态或预览已变化；必须核对新的实时预览，再次明确点击确认。':'');
+    orphanButtons();
+    try{
+      const data=await api(ORPHAN_URL+'/preview',EMPTY_JSON_POST);
+      if(!Orphan.opened||epoch!==Orphan.epoch)return;
+      if(!orphanValidCounts(data)||!integer(data.retained_shared_assets))throw new Error('服务端未返回完整的实时删除预览');
+      renderOrphanCounts(data);
+      const expires=expiryEpoch(data.expires_at);
+      if(data.blocked_reason||!cleanableGroup(data)){
+        Orphan.phase='blocked';
+        orphanError(data.blocked_reason||'没有经实时核实可删除的压缩语料。');
+      }else if(typeof data.token!=='string'||!data.token.trim()||!Number.isFinite(expires)||expires<=Date.now()){
+        Orphan.phase='expired';orphanError('服务端未返回有效确认凭据，或该预览已过期。请重新预览。');
+      }else{
+        Orphan.phase='preview';Orphan.preview={token:data.token,expires};
+        $('#orphanExpiry').textContent='预览有效至：'+spaceDateLabel(expires);
+        Orphan.expiry=setTimeout(expireOrphan,Math.min(2147483647,Math.max(1,expires-Date.now())));
+      }
+    }catch(error){
+      if(!Orphan.opened||epoch!==Orphan.epoch)return;
+      Orphan.phase='error';orphanError('删除预览未通过：'+error.message);
+    }finally{
+      if(Orphan.opened&&epoch===Orphan.epoch){
+        Orphan.busy=false;$('#orphanLoading').hidden=true;orphanButtons();
+      }
+    }
+  }
+  function openOrphanCleanup(){
+    if(Orphan.opened||S.deleting||D.executing||$('#corpusDataDialog').open||$('#orphanCleanupBtn').disabled)return;
+    Orphan.opened=true;Orphan.unknownRefreshRequested=false;Orphan.phase='idle';Orphan.preview=null;
+    $('#orphanCleanupDialog').showModal();void previewOrphanCleanup();
+  }
+  function closeOrphanCleanup(){
+    if(Orphan.phase==='executing')return;
+    Orphan.opened=false;Orphan.epoch++;Orphan.busy=false;Orphan.preview=null;Orphan.phase='idle';orphanClearExpiry();
+    if($('#orphanCleanupDialog').open)$('#orphanCleanupDialog').close();
+    renderSpace();
+  }
+  async function executeOrphanCleanup(){
+    if(!Orphan.opened||Orphan.busy||Orphan.phase!=='preview'||!Orphan.preview)return;
+    if(Orphan.preview.expires<=Date.now()){expireOrphan();return;}
+    const token=Orphan.preview.token,epoch=++Orphan.epoch;
+    orphanClearExpiry();Orphan.preview=null;Orphan.busy=true;Orphan.phase='executing';
+    orphanError('');orphanNotice('正在执行已确认的清理，请勿关闭窗口或重复提交。');
+    $('#orphanLoading').hidden=false;$('#orphanLoading').textContent='正在核对并清理已确认的语料…';
+    orphanButtons();
+    let repreview=false,refresh=false;
+    try{
+      const data=await api(ORPHAN_URL+'/cleanup',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})
+      });
+      if(!Orphan.opened||epoch!==Orphan.epoch)return;
+      if(!orphanValidCounts(data)||data.completed===false||data.ok===false||data.error||data.blocked_reason)throw new Error('服务端未返回完整的成功删除结果');
+      Orphan.phase='result';renderOrphanCounts(data,true);
+      orphanNotice('清理完成。正在更新服务器语料空间缓存。');refresh=true;
+    }catch(error){
+      if(!Orphan.opened||epoch!==Orphan.epoch)return;
+      $('#orphanPreview').hidden=true;
+      if(error.status===409){
+        Orphan.phase='expired';orphanNotice('服务端拒绝旧确认：'+error.message);
+        repreview=true; // new confirmation must be explicit, never retry the DELETE automatically
+      }else{
+        Orphan.phase='unknown';Orphan.unknownRefreshRequested=false;orphanNotice('');
+        orphanError('清理结果未确认：'+error.message+'。旧确认已作废，先刷新空间再重新预览；不会自动重试。');
+      }
+    }finally{
+      if(Orphan.opened&&epoch===Orphan.epoch){
+        Orphan.busy=false;$('#orphanLoading').hidden=true;orphanButtons();
+        if(repreview)void previewOrphanCleanup(true);
+        if(refresh)void requestSpace(false); // cleanup already invalidated and scheduled the server snapshot
+      }
+    }
   }
 
   /* ---------------- 数据库孤立书籍查看/精确确认 ---------------- */
@@ -1489,6 +1856,32 @@
 
   /* ---------------- 事件 ---------------- */
 
+  $('#spaceRefreshBtn').addEventListener('click',()=>{if(!Orphan.busy)void requestSpace(true);});
+  $('#orphanCleanupBtn').addEventListener('click',openOrphanCleanup);
+  $('#orphanCloseBtn').addEventListener('click',closeOrphanCleanup);
+  $('#orphanCancelBtn').addEventListener('click',closeOrphanCleanup);
+  $('#orphanCleanupDialog').addEventListener('cancel',e=>{e.preventDefault();closeOrphanCleanup();});
+  $('#orphanCleanupDialog').addEventListener('close',()=>{if(Orphan.opened&&!$('#orphanCleanupDialog').open)closeOrphanCleanup();});
+  $('#orphanRetryBtn').addEventListener('click',async()=>{
+    if(Orphan.busy)return;
+    if(Orphan.phase==='unknown'&&!Orphan.unknownRefreshRequested){
+      Orphan.unknownRefreshRequested=true;Orphan.busy=true;orphanButtons();
+      await requestSpace(true);
+      if(!Orphan.opened)return;
+      Orphan.busy=false;
+      if(Space.snapshot?.state==='error'){
+        Orphan.unknownRefreshRequested=false;
+        orphanError('刷新空间失败，无法确认当前状态。请先重新刷新。');orphanButtons();return;
+      }
+      if(Space.snapshot?.state==='refreshing'){
+        orphanError('正在刷新统计，完成后可以重新预览。');orphanButtons();return;
+      }
+    }
+    if(Orphan.phase==='unknown'&&Space.snapshot?.state==='refreshing')return;
+    void previewOrphanCleanup();
+  });
+  $('#orphanConfirmBtn').addEventListener('click',executeOrphanCleanup);
+
   $('#allBooks').addEventListener('change', e => {
     const checked = e.target.checked;
     if (checked) {
@@ -1650,6 +2043,7 @@
   });
 
   loadOverview();
+  void requestSpace(false);
   if(initialCleanupTarget!==null)openCorpusData();
 })();
 </script>

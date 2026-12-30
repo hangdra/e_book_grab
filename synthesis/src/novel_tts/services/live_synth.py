@@ -14,7 +14,7 @@ from contextlib import closing
 
 from ..platform import paths
 from ..engines import performance
-from . import synth, pool_corpus
+from . import synth, pool_corpus, corpus_activity
 from .sampling import SamplingParams
 
 logger=logging.getLogger(__name__)
@@ -139,9 +139,11 @@ def _lookup_live(key):
 
 
 def _publish_live(key,result):
-    if result.pool_recipe is None or result.pending_checkpoint is None:
+    if not result.pool_recipe or not result.pool_recipe.get("parts") or result.pending_checkpoint is None:
         raise ValueError("live result has no durable verified recipe")
     pool=pool_corpus.get_pool()
+    if pool is None:
+        raise FileNotFoundError("live asset pool unavailable")
     recipe=result.pool_recipe
     owner="live-"+key
     generation=_digest(recipe)
@@ -166,6 +168,7 @@ def _publish_live(key,result):
     result.pending_checkpoint=None
 
 
+@corpus_activity.guarded
 def prune_live(max_entries=50000,ttl_days=30,grace_sec=3600):
     """Release only expired LIVE owners; never touch formal/partial refs."""
     pool=pool_corpus.get_pool()
@@ -210,6 +213,7 @@ def _prune_periodic():
             logger.debug("live reference cleanup deferred",exc_info=True)
 
 
+@corpus_activity.guarded
 def live_audio(result):
     """Actual decoded PCM only when playback asks for it."""
     if result.audio is not None:
@@ -223,6 +227,7 @@ def live_audio(result):
     return pcm
 
 
+@corpus_activity.guarded
 @_gpu_lifecycle.scoped
 def live_synthesize(texts,voice,*,speed=1.,engine_name=None,sample_rate=24000,
                     sampling=None,auto_markup=True,use_cache=True,should_stop=None,
@@ -258,12 +263,14 @@ def live_synthesize(texts,voice,*,speed=1.,engine_name=None,sample_rate=24000,
         # Never use untrusted client book IDs or scope strings as paths.
         scopes.append(paths.data_dir()/"readaloud"/"live-pending"/key/str(ordinal))
     def report(i,result):
-        if i in ready:
+        if i in ready or i in failed:
             return
         ready.add(i)
         if on_result:
             on_result(i,result)
     def fail(i,detail):
+        if i in ready or i in failed:
+            return
         failed.add(i)
         if on_failed:
             on_failed(i,detail)
@@ -309,7 +316,20 @@ def live_synthesize(texts,voice,*,speed=1.,engine_name=None,sample_rate=24000,
     lookup.alternate=alternate
     def completed(g,result):
         i=active[g]
-        _publish_live(keys[i],result)
+        if i in ready or i in failed:
+            return
+        try:
+            _publish_live(keys[i],result)
+        except (OSError,ValueError,RuntimeError,sqlite3.Error,TypeError,KeyError,IndexError):
+            # One invalid recipe or a row-specific publication failure must
+            # not turn unrelated valid ready/running tasks into failures.
+            # Never fake an audio result: a pending checkpoint remains
+            # durable until pool refs AND live metadata have committed.
+            logger.warning("live recipe publication failed for group %d; keep checkpoint",g,exc_info=True)
+            fail(i,dict(sentence_index=0,part_index=None,reason="live_publish_failed",
+                        attempts=0,retry_count=0,
+                        message="实时语料发布失败，已持久断点保留，请重试"))
+            return
         report(i,result)
     # Coordinator owns priority/stop semantics; this core must not set the
     # interactive event because its own should_stop may inspect that event.

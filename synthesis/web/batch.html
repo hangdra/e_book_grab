@@ -231,6 +231,8 @@
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <a class="btn" href="corpus">📚 语料管理</a>
+      <a class="btn" href="sense">分句自检</a>
+      <a class="btn" href="pronunciation">纠音自检</a>
       <a class="btn" href="./">← 返回朗读台</a>
     </div>
   </div>
@@ -348,6 +350,19 @@
         <label for="shutdownAfterBatch"><input type="checkbox" id="shutdownAfterBatch" autocomplete="off" disabled aria-describedby="shutdownState shutdownReceipt"> 合成任务完成后关机</label>
         <div class="shutdown-status"><span id="shutdownState" role="status">正在确认本机权限及当前任务…</span><b id="shutdownCountdown" hidden aria-live="off"></b></div>
         <div class="shutdown-receipt" id="shutdownReceipt" role="status" hidden></div>
+      </div>
+      <div class="dash-shutdown">
+        <label title="仅影响本批待合成内容，已发布录音不覆盖"><input type="checkbox" id="pronounceBefore" autocomplete="off"> 纠音替换（合成前）</label>
+        <span class="shutdown-status" id="pronounceState">仅待合成内容 · 词典见纠音自检</span>
+      </div>
+      <div class="dash-shutdown retry-options">
+        <label><input type="checkbox" id="senseAfterBatch" autocomplete="off"> 合成后分句自检</label>
+        <label>最多重试 <input type="number" id="senseRetries" aria-label="分句自检最多重试次数" min="0" max="20" value="1" required> 次</label>
+        <span class="shutdown-status" id="senseStage" role="status">先核对读音，再做音频质检</span>
+      </div>
+      <div class="dash-shutdown retry-options">
+        <label>质检最多重试 <input type="number" id="qcRetries" min="0" max="20" value="3" required> 次</label>
+        <span class="shutdown-status">重试次数不含首次合成，填 0 不重试</span>
       </div>
       <span id="startState" class="status"></span>
     </div>
@@ -3017,11 +3032,21 @@
     S.poll = setTimeout(pollJob, 1500);
   }
 
+  let lastCheckSummary='', lastCheckTime=0;
+  function logChecks(batch, final=false) {
+    const summary='纠音替换 '+fmtInt(batch.pronounce_count||0)+' 句 · SenseVoice 不通过 '+fmtInt(batch.sense_failures||0)+' 次 · 质检失败 '+fmtInt(batch.qc_failures||0)+' 次';
+    const key=batch.id+summary, now=Date.now();
+    if (!final && (key===lastCheckSummary || now-lastCheckTime<10000)) return;
+    lastCheckSummary=key;
+    lastCheckTime=now;
+    addLog(summary);
+  }
   function announceBatchFinished(batch) {
     if (!batch) return;
     const key = String(batch.id || '') + ':' + String(batch.status || '');
     if (S.announced === key) return;
     S.announced = key;
+    logChecks(batch,true);
     if (batch.status === 'done' || batch.status === 'completed_with_failures') {
       stableText($('#startState'), completionLabel(batch.status));
       addLog((batch.status==='completed_with_failures'?'任务结束（有失败）：':'全部完成：') + (batch.message || '合成结束'));
@@ -3211,17 +3236,28 @@
     if (!S.voiceId) { addLog('请先选择音色'); return; }
     const items = selectedBooksForJob();
     if (!items.length) { addLog('请至少选择一章'); return; }
+    if (!$('#senseRetries').reportValidity() || !$('#qcRetries').reportValidity()) return;
+    const shutdownAfter=shutdown.preselect && canPreselectShutdown();
+    shutdown.preselect=false;
     beginFlagStart();beginShutdownTransition();
     S.running = true;
     updateStartButton();
     stableText($('#startState'), '正在检查已有语料…');
     stableText($('#phaseLine'), '正在核验所选章节的已发布语料…');
     try {
+      const correct=$('#pronounceBefore');
+      correct.disabled=true;
+      const rules=correct.checked?(JSON.parse(localStorage.getItem('tts.pronunciation.v1')||'null')||await api('/api/v1/reader/pronunciation')):null;
       const batch = await api('/api/v1/reader/batch/job', {
         method: 'POST',
         headers: {'content-type': 'application/json'},
         body: JSON.stringify({
           books: items,
+          ...(shutdownAfter?{shutdown_after:true}:{}),
+          ...(rules?{pronounce_rules:rules}:{}),
+          sense_after: $('#senseAfterBatch').checked,
+          sense_retries: $('#senseRetries').valueAsNumber,
+          qc_retries: $('#qcRetries').valueAsNumber,
           voice_id: S.voiceId,
           speed: 1.0,
           overwrite: false,
@@ -3542,9 +3578,13 @@
        !(data.task_id===null||(typeof data.task_id==='string'&&data.task_id.length)))return null;
     if(data.armed!==['armed','countdown'].includes(data.state))return null;
     if(data.armed&&!data.task_id)return null;
-    return {editable:data.editable,task_id:data.task_id,armed:data.armed,state:data.state,
+    return {editable:data.editable,canPreselect:data.can_preselect===true,task_id:data.task_id,armed:data.armed,state:data.state,
       remaining_seconds:typeof data.remaining_seconds==='number'&&Number.isFinite(data.remaining_seconds)?Math.max(0,data.remaining_seconds):null,
       reason:typeof data.reason==='string'?data.reason:''};
+  }
+  function canPreselectShutdown(){
+    return shutdown.readState==='ready' && shutdown.snapshot?.canPreselect && !shutdown.snapshot.armed &&
+      !shutdown.active && !shutdown.saving && !shutdown.localTransition && !S.running;
   }
   function shutdownCanChange(){
     const value=shutdown.snapshot;
@@ -3567,7 +3607,9 @@
     else if(shutdown.readState==='error'){state='error';message='未能确认自动关机状态，请勿将上次显示视为已设置。'+(shutdown.reason?' '+shutdown.reason:'');}
     else if(confirmed&&value){
       state=value.state;
-      if(value.state==='countdown'){
+      if(canPreselectShutdown()){
+        message=shutdown.preselect?'已预选，仅对本页下一次新建的批量任务生效。':'可提前勾选。任务自然完成并保存后倒计时关机，停止或异常不关机。';
+      }else if(value.state==='countdown'){
         message=allowed?shutdownCancelableReason(value.reason,'任务已自然完成，即将关机。'):(value.reason||'任务已自然完成，当前无法在此页面取消关机。');
         remaining=value.remaining_seconds===null?null:Math.max(0,Math.ceil(value.remaining_seconds-(performance.now()-shutdown.receivedAt)/1000));
       }else if(value.state==='armed')message=allowed?shutdownCancelableReason(value.reason,shutdown.receipt&&!shutdown.receiptError?'仅自然完成后执行，质检跳过以服务端最终判定为准。':'已设置合成完成后关机；质检跳过以服务端最终判定为准。'):(value.reason||'此设置已存在，当前任务或权限尚未确认。');
@@ -3578,10 +3620,10 @@
       else message=value.reason||'自然完成且处理保存结束后关机；质检跳过以服务端最终判定为准。手动停止或异常不关机。';
     }
     // During submission, preserve the last confirmed state; a request is not itself an acknowledgement.
-    const checked=!!value?.armed;
+    const checked=!!value?.armed||!!(canPreselectShutdown()&&shutdown.preselect);
     if(box.checked!==checked)box.checked=checked;
     box.indeterminate=!!value?.armed&&!confirmed&&!shutdown.saving;
-    box.disabled=!allowed;
+    box.disabled=!allowed&&!canPreselectShutdown();
     option.dataset.state=state;
     stableText($('#shutdownState'),message);
     stableHidden($('#shutdownCountdown'),remaining===null);
@@ -3611,8 +3653,24 @@
     // Only a verified, currently running batch can arm it. A standalone book job cannot.
     const id=batch?.id?String(batch.id):null;
     const running=id&&batch.status==='running';
+    if(running)shutdown.preselect=false;
+    if(running)logChecks(batch);
     const eligible=!!running&&!batch.stop_requested&&!flagStopIntent;
     const next=running?{id,eligible}:null;
+    const before=$('#pronounceBefore');
+    before.disabled=!!running||flagStartInFlight;
+    if(running)before.checked=!!batch.pronounce_rules;
+    stableText($('#pronounceState'),batch?.pronounce_rules?
+      (batch.pronounce_count==null?'准备纠音替换…':'本批已替换 '+batch.pronounce_count+' 句'):'仅待合成内容 · 词典见纠音自检');
+    const senseBox=$('#senseAfterBatch');
+    for (const [id,field] of [['senseRetries','sense_retries'],['qcRetries','qc_retries']]){
+      const input=$('#'+id);
+      input.disabled=!!running||flagStartInFlight;
+      if(running && batch[field]!=null)input.value=batch[field];
+    }
+    if(running)senseBox.checked=!!batch.sense_after;
+    senseBox.disabled=!!running||flagStartInFlight;
+    stableText($('#senseStage'),running && batch.sense_stage || '先核对读音，再做音频质检');
     const key=next?next.id+':'+String(next.eligible):'';
     if(shutdown.taskKey!==key){shutdown.active=next;shutdown.taskKey=key;invalidateShutdown();}
     else{shutdown.active=next;renderShutdown();}
@@ -3620,7 +3678,7 @@
   function beginShutdownTransition(){shutdown.localTransition=true;invalidateShutdown();}
   function endShutdownTransition(data){
     shutdown.localTransition=false;
-    if(data)observeShutdownJobs(data);else{shutdown.active=null;shutdown.taskKey=null;}
+    if(data)observeShutdownJobs(data);else{shutdown.active=null;shutdown.taskKey=null;$('#pronounceBefore').disabled=false;}
     invalidateShutdown();
   }
   async function readShutdown(){
@@ -3647,6 +3705,7 @@
   }
   async function changeShutdown(){
     const box=$('#shutdownAfterBatch'),value=shutdown.snapshot,requested=box.checked;
+    if(canPreselectShutdown()){shutdown.preselect=requested;renderShutdown();return;}
     if(!shutdownCanChange()||!value?.task_id||requested===value.armed){renderShutdown();return;}
     const id=value.task_id;
     shutdown.saving=true;clearShutdownReceipt();

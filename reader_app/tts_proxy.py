@@ -19,7 +19,10 @@ _HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade",
 }
-_REQUEST_SKIP = _HOP_BY_HOP | {"host", "content-length", "expect"}
+_REQUEST_SKIP = _HOP_BY_HOP | {"host", "content-length", "expect", "x-local-revision-token", "x-corpus-auto-refresh-defer"}
+_ORPHAN_MUTATIONS = {"/api/v1/reader/corpus/orphans/preview",
+                     "/api/v1/reader/corpus/orphans/cleanup",
+                     "/api/v1/reader/corpus/space/refresh"}
 _RESPONSE_SKIP = _HOP_BY_HOP | {"content-length", "server", "date"}
 
 
@@ -82,6 +85,48 @@ def _read_request_body(handler):
 
 
 def proxy_tts_request(handler) -> None:
+    """Forward ordinary TTS requests; destructive orphan maintenance is local only."""
+    from urllib.parse import unquote
+    path=unquote(urlsplit(handler.path).path).rstrip("/")
+    if path in _ORPHAN_MUTATIONS:
+        origin=handler.headers.get("Origin")
+        try:
+            local_host=urlsplit("//"+handler.headers.get("Host","")).hostname in ("127.0.0.1","localhost","::1")
+        except ValueError:
+            local_host=False
+        if (handler.command!="POST" or not local_host or handler.client_address[0] not in ("127.0.0.1","::1")
+                or (origin and (urlsplit(origin).scheme not in ("http","https")
+                                or urlsplit(origin).netloc!=handler.headers.get("Host")))
+                or handler.headers.get_content_type()!="application/json"):
+            handler.close_connection=True
+            handler._send_api_error(403,"请从本机语料管理页面预览并确认清理")
+            return
+        from .server import ApiError
+        from .historical_audio_cleanup import _idle
+        from .book_audio_cleanup import auxiliary_guard
+        try:
+            if path.endswith("/space/refresh"):
+                # Refresh is a read-only background task, including while a
+                # synthesis is active. Only local management can force it.
+                return _proxy_tts_request(handler,orphan_authority=True)
+            # Keep Reader download negotiation, queued sync, legacy migration
+            # and book/audio edits outside the worker's confirmed transaction.
+            if path.endswith("/preview"):
+                # Preview is read-only. Check idle but do not hold reader
+                # writer locks during the background-sized metadata audit.
+                with _idle(handler.server.library):
+                    pass
+                return _proxy_tts_request(handler,orphan_authority=True)
+            with _idle(handler.server.library,delete=True), auxiliary_guard(handler.server.library):
+                return _proxy_tts_request(handler,orphan_authority=True)
+        except ApiError as exc:
+            handler.close_connection=True
+            handler._send_api_error(exc.status,exc.message)
+            return
+    return _proxy_tts_request(handler)
+
+
+def _proxy_tts_request(handler, *, orphan_authority=False) -> None:
     """把当前请求原样转发给内部回环端口上的 novel-tts。"""
     path=urlsplit(handler.path).path.rstrip("/")
     if handler.command not in ("GET","HEAD","OPTIONS") and re.fullmatch(
@@ -115,6 +160,22 @@ def proxy_tts_request(handler) -> None:
         if key.lower() in _REQUEST_SKIP:
             continue
         headers[key] = value
+    if orphan_authority:
+        headers["X-Local-Revision-Token"]=handler.server.local_speech.revision_token
+    if (handler.command=="GET" and path=="/api/v1/reader/corpus/space") or (
+            handler.command=="POST" and path=="/api/v1/reader/corpus/space/refresh"):
+        shelf=getattr(handler.server,"library",None)
+        if shelf is not None:
+            # Reader download/sync admission lives in the public process,
+            # not the worker. Checking it is cheap and nonblocking.
+            if not shelf.sync_guard.acquire(blocking=False):
+                headers["X-Corpus-Auto-Refresh-Defer"]="1"
+            else:
+                try:
+                    if shelf._running_sync_jobs_locked() or shelf._queued_sync_jobs_locked():
+                        headers["X-Corpus-Auto-Refresh-Defer"]="1"
+                finally:
+                    shelf.sync_guard.release()
     port = int(target[1])
     headers["Host"] = f"127.0.0.1:{port}"
     headers["X-Forwarded-Host"] = handler.headers.get("Host", "")
