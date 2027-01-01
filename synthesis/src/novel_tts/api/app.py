@@ -17,7 +17,7 @@ from ..engines import default_engine_name, get_engine
 from ..platform import paths
 from ..services import markup_config
 from ..services import voices as voice_service
-from . import markup, reader, speech, studio, system, voices
+from . import markup, production, reader, speech, studio, system, voices
 
 
 @asynccontextmanager
@@ -83,6 +83,8 @@ app.add_middleware(
 @app.middleware("http")
 async def _no_cache_web_assets(request, call_next):
     """页面与静态 JS/CSS 每次刷新都重新校验，避免浏览器拿旧脚本导致新控件不显示。"""
+    if request.scope["path"].startswith((production.PREFIX, "/tts/production")):
+        return await production.guard(request, call_next)
     response = await call_next(request)
     path = request.url.path
     if path in {
@@ -105,6 +107,7 @@ async def _no_cache_web_assets(request, call_next):
     return response
 
 
+app.include_router(production.router)
 app.include_router(speech.router)
 app.include_router(markup.router)
 app.include_router(voices.router)

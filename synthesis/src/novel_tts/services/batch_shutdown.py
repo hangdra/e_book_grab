@@ -151,6 +151,11 @@ class ShutdownPlan:
             if str(book_id) in self._members and self._armed_locked():
                 self._cancel_locked("已停止本任务中的选中书籍，取消合成完成后关机。")
 
+    def blocks_production(self):
+        """Called under configuration_guard during non-interrupting admission."""
+        with self._lock:
+            return self._closing or self._state in {"armed", "countdown", "requested", "failed"}
+
     def new_work(self):
         # New work during the *completed-task countdown* always cancels. The
         # already-running batch may itself enter nested GPU scopes/reserve

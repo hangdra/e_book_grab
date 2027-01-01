@@ -40,7 +40,7 @@ def is_tts_path(path: str) -> bool:
     return is_tts_api_path(path) or path in _UI_EXACT_PATHS or path.startswith(_UI_PREFIXES)
 
 
-def _read_chunked(stream):
+def _read_chunked(stream, limit=None):
     chunks = []
     while True:
         line = stream.readline(65537)
@@ -51,6 +51,12 @@ def _read_chunked(stream):
             size = int(size_text, 16)
         except ValueError as exc:
             raise ValueError("chunked 长度无效") from exc
+        if size < 0:
+            raise ValueError("chunked 长度无效")
+        if limit is not None:
+            limit -= size
+            if limit < 0:
+                raise OverflowError
         if size == 0:
             while True:
                 trailer = stream.readline(65537)
@@ -65,10 +71,10 @@ def _read_chunked(stream):
     return b"".join(chunks)
 
 
-def _read_request_body(handler):
+def _read_request_body(handler, limit=None):
     transfer = (handler.headers.get("Transfer-Encoding") or "").lower()
     if "chunked" in transfer:
-        return _read_chunked(handler.rfile)
+        return _read_chunked(handler.rfile, limit)
     raw_length = handler.headers.get("Content-Length")
     if raw_length is None:
         return None
@@ -76,6 +82,8 @@ def _read_request_body(handler):
         length = int(raw_length)
     except ValueError as exc:
         raise ValueError("Content-Length 无效") from exc
+    if limit is not None and length > limit:
+        raise OverflowError
     if length <= 0:
         return b""
     data = handler.rfile.read(length)
@@ -88,6 +96,17 @@ def proxy_tts_request(handler) -> None:
     """Forward ordinary TTS requests; destructive orphan maintenance is local only."""
     from urllib.parse import unquote
     path=unquote(urlsplit(handler.path).path).rstrip("/")
+    if path.startswith(("/api/v1/production", "/tts/production")):
+        host = handler.headers.get("Host", "")
+        origin = handler.headers.get("Origin")
+        if (handler.client_address[0] not in ("127.0.0.1", "::1")
+                or not re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?", host)
+                or origin not in (None, "http://" + host)
+                or handler.headers.get("Sec-Fetch-Site") not in (None, "none", "same-origin")):
+            handler.close_connection = True
+            handler._send_api_error(403, "请从本机同源页面访问配音工作室")
+            return
+        return _proxy_tts_request(handler, production=True)
     if path in _ORPHAN_MUTATIONS:
         origin=handler.headers.get("Origin")
         try:
@@ -126,7 +145,7 @@ def proxy_tts_request(handler) -> None:
     return _proxy_tts_request(handler)
 
 
-def _proxy_tts_request(handler, *, orphan_authority=False) -> None:
+def _proxy_tts_request(handler, *, orphan_authority=False, production=False) -> None:
     """把当前请求原样转发给内部回环端口上的 novel-tts。"""
     path=urlsplit(handler.path).path.rstrip("/")
     if handler.command not in ("GET","HEAD","OPTIONS") and re.fullmatch(
@@ -145,7 +164,13 @@ def _proxy_tts_request(handler, *, orphan_authority=False) -> None:
         handler._send_api_error(503, "本机合成服务未启动。请在「书籍管理 → 本机合成」启动服务，或检查 data/synthesis/worker.log。")
         return
     try:
-        body = _read_request_body(handler)
+        limit = (9000000 if path.endswith("/assets") else
+                 16*1024*1024 if path.endswith(("/scripts","/pipeline","/split","/temporary-book")) else 65536) if production else None
+        body = _read_request_body(handler, limit)
+    except OverflowError:
+        handler.close_connection = True
+        handler._send_api_error(413, "工作室请求过大")
+        return
     except ValueError as exc:
         handler._send_api_error(400, f"请求体无效：{exc}")
         return
@@ -157,9 +182,13 @@ def _proxy_tts_request(handler, *, orphan_authority=False) -> None:
 
     headers = {}
     for key, value in handler.headers.items():
-        if key.lower() in _REQUEST_SKIP:
+        if key.lower() in _REQUEST_SKIP or key.lower() == "x-production-proxy":
+            continue
+        if production and key.lower() in {"x-forwarded-host", "x-forwarded-proto", "x-forwarded-for"}:
             continue
         headers[key] = value
+    if production:
+        headers["X-Production-Proxy"] = handler.server.local_speech.revision_token
     if orphan_authority:
         headers["X-Local-Revision-Token"]=handler.server.local_speech.revision_token
     if (handler.command=="GET" and path=="/api/v1/reader/corpus/space") or (
@@ -182,7 +211,7 @@ def _proxy_tts_request(handler, *, orphan_authority=False) -> None:
     headers["X-Forwarded-Proto"] = "http"
     forwarded = handler.headers.get("X-Forwarded-For")
     client = handler.client_address[0] if handler.client_address else ""
-    headers["X-Forwarded-For"] = f"{forwarded}, {client}" if forwarded else client
+    headers["X-Forwarded-For"] = f"{forwarded}, {client}" if forwarded and not production else client
 
     conn = http.client.HTTPConnection(target[0], port, timeout=1800)
     started = False
@@ -236,6 +265,9 @@ def _proxy_tts_request(handler, *, orphan_authority=False) -> None:
             handler._send_api_error(503, "本机合成服务暂时不可用，请稍后重试。")
         else:
             handler.close_connection = True
-        logger.warning("转发本机合成请求失败：%s %s - %s", handler.command, handler.path, exc)
+        if production:
+            logger.warning("工作室请求转发失败")
+        else:
+            logger.warning("转发本机合成请求失败：%s %s - %s", handler.command, handler.path, exc)
     finally:
         conn.close()

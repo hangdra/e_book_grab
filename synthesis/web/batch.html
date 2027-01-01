@@ -346,6 +346,7 @@
     <div class="actions dash-actions">
       <button id="predictBtn" aria-haspopup="dialog">语句预切分</button>
       <button class="primary" id="startBtn" disabled>开始合成</button>
+      <button id="pipelineBtn" disabled title="用工作室保存的检查规则处理所选书籍的待合成句">管道合成</button>
       <button id="stopBtn" disabled>停止合成</button>
       <div class="dash-shutdown" id="shutdownOption" data-state="checking">
         <label for="shutdownAfterBatch"><input type="checkbox" id="shutdownAfterBatch" autocomplete="off" disabled aria-describedby="shutdownState shutdownReceipt"> 合成任务完成后关机</label>
@@ -367,6 +368,15 @@
       </div>
       <span id="startState" class="status"></span>
     </div>
+    <dialog id="pipelineDialog" style="max-width:min(92vw,550px);border:1px solid #8885;border-radius:14px">
+      <h3>选择合成管道</h3>
+      <select id="pipelineChoice" aria-label="已保存管道"></select>
+      <span class="help" tabindex="0" data-tip="沿用电子书已有分句与所选音色，只检查新生成的片段。管道参数覆盖普通合成的纠音和检查设置。">?</span>
+      <pre id="pipelineInfo" style="white-space:pre-wrap"></pre>
+      <a href="/tts/production" target="_blank" rel="noopener">在稿件配音中保存管道</a>
+      <button id="dismissPipeline">取消</button><button id="runPipeline" class="primary">开始管道合成</button>
+    </dialog>
+    <details id="pipelineErrors" hidden><summary></summary><pre style="white-space:pre-wrap;max-height:360px;overflow:auto"></pre></details>
     <details class="dash-more dash-log" id="operationLog"><summary>操作日志</summary>
         <div id="log" role="log" aria-label="合成操作日志" tabindex="0"></div></details>
     <details class="dash-more" id="taskDetail"><summary>速度、断点与重试明细</summary>
@@ -1075,6 +1085,7 @@
     const incompleteDirectory=pickedEntries().some(e=>!e.directoryReady||e.loading||e.error||e.revisionChanged||!e.registered);
     $('#startBtn').disabled = S.running || S.uploading || changingFlag || incompleteDirectory || !hasSelection || !S.voiceId;
     $('#stopBtn').disabled = !S.running || flagStartInFlight;
+    $('#pipelineBtn').disabled = $('#startBtn').disabled;
     $('#voice').disabled = S.running || !S.voices.length;
     $('#profile').disabled = S.running || !S.profiles.length;
     updateBookControls();
@@ -3237,13 +3248,39 @@
     }
   };
 
-  async function startJob() {
+  const stageTitles={engine:'合成',quality:'音频初检',verify:'核对读音',sense:'分句自检',speaker:'参考声纹',continuity:'衔接特征',final:'最终质检'};
+  const fallbackTitles={previous:'保留上一步',last:'使用末次录音',missing:'无可用录音'};
+  function pipelineReport(b){
+    const panel=$('#pipelineErrors'),rows=b?.pipeline_failures||[];
+    panel.hidden=!b?.pipeline;
+    if(panel.hidden)return;
+    stableText(panel.querySelector('summary'),b.pipeline.name+' · 重试用尽 '+rows.length+' 项 · 查看详情');
+    stableText(panel.querySelector('pre'),rows.map(f=>[
+      f.book+' 第 '+f.chapter+' 章 第 '+f.sentence+' 句 / '+f.part+' · '+stageTitles[f.stage]+' · 已重试 '+f.retries+' 次',
+      f.text,f.reason+' · '+fallbackTitles[f.fallback],JSON.stringify(f.metrics)
+    ].join('\n')).join('\n\n')||'暂无失败记录')
+  }
+  $('#pipelineBtn').onclick=()=>{
+    const list=JSON.parse(storageGet('tts.dubbing.templates.v1')||'[]'),s=$('#pipelineChoice');
+    s.replaceChildren(...list.map((t,i)=>new Option(t.pipeline.name,i)));
+    s.onchange=()=>{
+      const t=list[s.value];$('#runPipeline').disabled=!t;
+      stableText($('#pipelineInfo'),!t?'此浏览器还没有保存管道。':
+        '沿用书籍分句和当前音色，已发布录音不覆盖。\n纠音替换 '+(t.plan.pronunciation?'开启（临时稿沿用确认的读法）':'关闭')+
+        ' · 合成失败最多重试 '+t.pipeline.engine_retries+' 次\n'+Object.entries(t.pipeline.checks).map(([k,v])=>
+        stageTitles[k]+(['quality','final'].includes(k)?'':' ≥ '+v.minimum)+' · 重试 '+v.retries+' 次 · '+fallbackTitles[v.fallback]).join('\n'))
+    };
+    s.onchange();$('#pipelineDialog').showModal();
+    $('#runPipeline').onclick=()=>{$('#pipelineDialog').close();startJob(list[s.value])}
+  };
+  $('#dismissPipeline').onclick=()=>$('#pipelineDialog').close();
+  async function startJob(template=null) {
     if (S.running || S.uploading || changingFlag) return;
     if(pickedEntries().some(e=>!e.directoryReady||e.loading||e.error||e.revisionChanged||!e.registered)){addLog('请等待所选图书目录读取完成，或重试/取消异常图书。');return;}
     if (!S.voiceId) { addLog('请先选择音色'); return; }
     const items = selectedBooksForJob();
     if (!items.length) { addLog('请至少选择一章'); return; }
-    if (!$('#senseRetries').reportValidity() || !$('#qcRetries').reportValidity()) return;
+    if (!template && (!$('#senseRetries').reportValidity() || !$('#qcRetries').reportValidity())) return;
     const shutdownAfter=shutdown.preselect && canPreselectShutdown();
     shutdown.preselect=false;
     beginFlagStart();beginShutdownTransition();
@@ -3254,12 +3291,13 @@
     try {
       const correct=$('#pronounceBefore');
       correct.disabled=true;
-      const rules=correct.checked?(JSON.parse(localStorage.getItem('tts.pronunciation.v1')||'null')||await api('/api/v1/reader/pronunciation')):null;
+      const rules=(template?template.plan.pronunciation:correct.checked)?(JSON.parse(localStorage.getItem('tts.pronunciation.v1')||'null')||await api('/api/v1/reader/pronunciation')):null;
       const batch = await api('/api/v1/reader/batch/job', {
         method: 'POST',
         headers: {'content-type': 'application/json'},
         body: JSON.stringify({
           books: items,
+          ...(template?{pipeline:template.pipeline}:{}),
           ...(shutdownAfter?{shutdown_after:true}:{}),
           ...(rules?{pronounce_rules:rules}:{}),
           sense_after: $('#senseAfterBatch').checked,
@@ -3556,7 +3594,7 @@
     $('#uploadState').className = 'muted';
     stableText($('#uploadState'), '');
   });
-  $('#startBtn').addEventListener('click', startJob);
+  $('#startBtn').addEventListener('click', ()=>startJob());
   $('#stopBtn').addEventListener('click', stopJob);
   $('#shutdownAfterBatch').addEventListener('change',changeShutdown);
   $('#savePausesBtn').addEventListener('click', savePauseSettings);
@@ -3667,6 +3705,7 @@
     renderShutdown();queueShutdownRead(0);
   }
   function observeShutdownJobs(data){
+    pipelineReport(data?.batch);
     const batch=data?.batch;
     // Only a verified, currently running batch can arm it. A standalone book job cannot.
     const id=batch?.id?String(batch.id):null;

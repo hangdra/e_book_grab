@@ -1,5 +1,7 @@
 [tool.setuptools.package-data]
 "novel_tts.services" = ["tts_polyphone.json"]
+"novel_tts.api" = ["production.html"]
+"novel_tts.production" = ["prompts.v*.json"]
 
 [project]
 name = "novel-tts"
@@ -16,6 +18,9 @@ dependencies = [
   "pypinyin>=0.51",
   "sherpa-onnx>=2.0.4,<3",
 ]
+
+[project.optional-dependencies]
+production = ["scipy>=1.11"]
 
 [project.scripts]
 novel-tts = "novel_tts.cli.main:main"

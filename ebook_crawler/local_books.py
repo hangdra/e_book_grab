@@ -334,6 +334,9 @@ def catalog_rows(server):
                      "complete":snap.get("complete"),"historical":bool(tts_id and tts_id not in current_ids),
                      "registration_sync":pending.get(snap.get("work_id")) if snap else None})
     for row in rows:
+        if key.startswith("draft_") and not row.get("canonical_ref"):
+            books.append(dict(row,historical=False,registered=True))
+            continue
         ref=row.get("canonical_ref");target_id=verified_current.get(ref)
         if target_id and target_id==row.get("book_id"):row["registration_sync"]=None
         if row.get("historical") and target_id and target_id!=row.get("book_id"):

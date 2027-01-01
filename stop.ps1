@@ -245,16 +245,14 @@ function Test-ProjectTtsServer {
     return (Test-OwnedByProject -ProcessId $ProcessId)
 }
 
-function Stop-ProcessTree {
+function Stop-ServiceProcess {
     param([int]$ProcessId)
-    try {
-        & taskkill.exe /PID $ProcessId /T /F *> $null
-    } catch {
-        # 进程可能已经退出；若仍未退出，后面的重试和最终检查会报告。
+    # 浏览器可能由 app.py 启动，禁止递归终止子进程。
+    $service = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if ($null -eq $service -or -not (Test-PythonName -Name ($service.ProcessName + '.exe'))) {
+        return
     }
-    if (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) {
-        Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
-    }
+    Stop-Process -InputObject $service -Force -ErrorAction SilentlyContinue
 }
 
 $Targets = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -347,10 +345,10 @@ if ($WebList.Count -gt 0) {
 }
 
 foreach ($targetPid in $TtsList) {
-    Stop-ProcessTree -ProcessId $targetPid
+    Stop-ServiceProcess -ProcessId $targetPid
 }
 foreach ($targetPid in $WebList) {
-    Stop-ProcessTree -ProcessId $targetPid
+    Stop-ServiceProcess -ProcessId $targetPid
 }
 
 $deadline = (Get-Date).AddSeconds(5)
@@ -366,7 +364,7 @@ do {
 
 if ($remaining.Count -gt 0) {
     foreach ($remainingPid in $remaining) {
-        Stop-ProcessTree -ProcessId $remainingPid
+        Stop-ServiceProcess -ProcessId $remainingPid
     }
     Start-Sleep -Seconds 1
     $remaining = @($TargetList | Where-Object {

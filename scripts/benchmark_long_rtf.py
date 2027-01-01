@@ -70,8 +70,7 @@ def env_setup(folder,args):
         NOVEL_TTS_CACHE_DIR=str(folder/"cache"),NOVEL_TTS_TMP=str(folder/"tmp"),
         NOVEL_TTS_EXPORTS=str(folder/"exports"),NOVEL_TTS_BACKUPS=str(folder/"backups"),
         HF_HOME=str(folder/"hf"),HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",
-        TORCHINDUCTOR_CACHE_DIR=str(folder/"torch"),TRITON_CACHE_DIR=str(folder/"triton"),
-        CUDA_CACHE_PATH=str(folder/"cuda"),NOVEL_TTS_QWEN_CUSTOM_MODEL=str(PROJECT/"data/synthesis/models/qwen3tts-0.6b-custom"),
+        NOVEL_TTS_QWEN_CUSTOM_MODEL=str(PROJECT/"data/synthesis/models/qwen3tts-0.6b-custom"),
         NOVEL_TTS_ENGINE="qwen3tts",NOVEL_TTS_BATCH_SIZE="32",NOVEL_TTS_VRAM_RESERVE_PERCENT="15",
         NOVEL_TTS_VRAM_FLOOR_MB="1536",NOVEL_TTS_GRAPH_MAX_FRAMES="40000",
         NOVEL_TTS_GPU_GRAPH="1",NOVEL_TTS_REFILL_QUEUE_BATCHES=str(args.refill_queue_batches),NOVEL_TTS_REFILL_EOS_INTERVAL="4",
@@ -144,6 +143,7 @@ def main():
     if args.fixture_only:return
     if not args.confirm_offline:raise SystemExit("Root must approve exclusive GPU")
     folder=guard(args.folder);env=env_setup(folder,args)
+    import novel_tts  # Configure GPU caches before torch.
     import torch,numpy as np
     from novel_tts.engines import registry,performance,lifecycle,engine_observation
     from novel_tts.services import library,pool_corpus,synth,failure_store

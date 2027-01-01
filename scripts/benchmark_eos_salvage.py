@@ -33,6 +33,7 @@ def worker(mode, count, cap):
              NOVEL_TTS_GRAPH_METRICS="1",NOVEL_TTS_INCREMENTAL_PENALTY="1",
              NOVEL_TTS_CONTINUOUS="1",NOVEL_TTS_REAL_EOS="1",NOVEL_TTS_GRAPH_PROFILE="0")
     os.environ.update(env)
+    import novel_tts  # Configure GPU caches before torch.
     import torch
     from novel_tts.engines import qwen3tts as q, qwen3tts_graph as g, performance,lifecycle
     from novel_tts.services.synth import _generate_isolated

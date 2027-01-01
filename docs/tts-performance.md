@@ -2,6 +2,8 @@
 
 适用：2026-12-24 本机项目当前实现（CustomVoice 0.6b 已实测；其他模型和硬件须重新验证）。本文件供开发、运维及代理接手时定位机制和判断性能。**先读第 1–7 节的现行规约，再按问题查历史附录 A；附录保留当时的条件、测量与结论，不代表现行实现。** 数据保护遵循根目录 [AGENTS.md](../AGENTS.md)：正式书库、运行状态和录音不是测试数据，未经授权不可删除、迁移、停止服务或修改生产配置。
 
+配音工作室复用本文的分句、纠音自检与批量合成能力，接入边界见[工作室管道第 7–8 节](voice-pipeline.md#7-复用已有分句纠音和自检)。独立入口当前仍逐遍生成，本文书籍批量的补位条件、语料发布和历史吞吐不可直接当作工作室现状。
+
 历史记录见[已终止的拼音拼接实验](hanzi-unit-tts.md)。实验代码和试听入口已移除，SenseVoice 识别模型单独保留。
 
 ## 1. 当前主线与分支地图
@@ -2091,3 +2093,20 @@ flowchart TD
 实现定位（2026-12-26）：`synthesis/src/novel_tts/api/reader.py` `BatchJobRequest/start_batch_job`；`synthesis/src/novel_tts/services/library.py:3154 start_batch_job` 在显存查询/任务准备前，通过注册与生命周期的只读互斥调用 `services/batch_admission.py:inspect`，`_published_refs/_scan_refs` 只读批量验证。原 `_batch_plan_item/_prepare_book_job/_build_tasks` 接收明确损坏块以确保其进入正常处理。页面 `synthesis/web/batch.html:3208 startJob` 识别 no_op 回执。
 
 **隔离实测**：Windows，mock 引擎实际发布共享池资产及真实 FastAPI/Chromium，`tests.test_batch_noop`、`tests.test_batch_noop_ui` 等；包含已发布2书2章（约6.6ms，不进入前端/模型/显存查询/保存任务路径）、前端显示覆盖率未知仍由后端正确判定、另一书同句未发布不跳过、不同音色、显式覆盖和精准重试、同一数据量下替换 refs position 后热缓存失效、manifest 丢失、待处理状态、关机保护。生产仅只读抽查：《听雪楼》109章/2937块约1.206s首次核验；《遮天》1821章/20778块冷校验7.742s，连续复查489.2ms，两次共一次完整 SQL 引用扫描。超大书首次或实际库变更仍有元数据核验成本，不承诺首次瞬时完成；不执行合成、不修改生产语料、不触发关机。
+
+## CUDA 编译缓存路径（2026-12-31）
+
+```mermaid
+flowchart TD
+    A[启动脚本或测试进程] --> B{指定非 C 盘 GPU 缓存？}
+    B -->|是| C[使用指定目录]
+    B -->|否| D[Windows 启动器先探测业务缓存，直接测试默认项目 .cache/tts-gpu]
+    D --> E{解析后的编译路径位于 C 盘？}
+    C --> E
+    E -->|是| F[拒绝并提示更换路径]
+    E -->|否| G[配置进程环境后导入 torch]
+```
+
+现行规则见 `start.bat:probe_gpu_cache` 和 `synthesis/src/novel_tts/__init__.py:configure_gpu_cache`。启动器跳过 C 盘候选，业务缓存探测失败再尝试项目 `.cache/tts-gpu`。Python 使用 `EBOOK_TTS_GPU_CACHE` 统一设置 CUDA、Inductor、扩展、Triton、PyTorch 内核及 Numba 子目录，指定 C 盘时改用项目默认值。基准测试可跨进程复用编译缓存，冷启动测量需指定独立空目录。测试数据仍使用系统临时目录。
+
+验证记录：`python -B -m unittest discover -s tests -t . -v -p test_gpu_cache.py`，自定义路径和继承 C 盘路径两例通过。后续需在离线 GPU 测试中核对实际文件写入，当前未覆盖驱动内部缓存和编译器临时文件。

@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
+from ..services.dubbing_pipeline import Pipeline
 from ..platform import audio
 from ..services import (
     library,
@@ -420,6 +421,7 @@ class BatchBookItem(BaseModel):
 
 
 class BatchJobRequest(BaseModel):
+    pipeline: Pipeline | None = None
     shutdown_after: bool = Field(default=False,strict=True)
     pronounce_rules: dict[str,str] | None = None
     sense_after: bool = False
@@ -525,6 +527,7 @@ def start_batch_job(req: BatchJobRequest, request: Request) -> dict:
             compile_rules(req.pronounce_rules)
         return library.start_batch_job(
             [item.model_dump() for item in req.books],
+            **({"pipeline":req.pipeline} if req.pipeline else {}),
             pronounce_rules=req.pronounce_rules,
             shutdown_after=req.shutdown_after,
             sense_after=req.sense_after,

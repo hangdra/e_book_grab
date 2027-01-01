@@ -68,15 +68,20 @@ def configuration_guard():
 
 
 @contextmanager
-def task():
+def task(*, production=False):
     global _active, _epoch, _timer, _deadline
+    from ..services import batch_shutdown
+    if production:
+        from ..services import library
     with _lock:
         with configuration_guard():
+            if production:
+                library.reserve_production_slot()
             _active += 1
             # Any newly admitted work cancels a completed-batch countdown;
             # nested work belonging to an armed running batch is unaffected.
-            from ..services import batch_shutdown
-            batch_shutdown.plan.new_work()
+            if not production:
+                batch_shutdown.plan.new_work()
         _epoch += 1
         if _timer is not None:
             _timer.cancel()
@@ -88,6 +93,8 @@ def task():
         with _lock:
             with configuration_guard():
                 _active -= 1
+                if production:
+                    library.release_generation_slot()
             if not _active and _callbacks and enabled():
                 delay = _delay()
                 _deadline = time.monotonic() + delay

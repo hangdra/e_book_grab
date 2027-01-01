@@ -1777,6 +1777,8 @@ def synthesize_groups_streaming(
     live_mode: bool = False,
     retry_failures=None,
     retry_phase: str = "first_pass",
+    pipeline_checks=None,
+    pipeline_groups=None,
     sense_retries: int | None = None,
     qc_retries: int | None = None,
     on_sense_failure=None,
@@ -2076,13 +2078,13 @@ def synthesize_groups_streaming(
                     if variation_key(original,slot0)!=saved["key"]:
                         # Legacy checkpoints only have a hash. Never regenerate
                         # over one whose original reading cannot be verified.
-                        if not saved.get("spoken") and pronouncers:
+                        if not saved.get("spoken") and pronouncers and pronouncers[group_index]:
                             part.text=pronouncers[group_index].rewrite(part.text)
                             original,_=streaming_part_hashes(config_key,raw_sentence,part,part_i)
                         if variation_key(original,slot0)!=saved["key"]:
                             raise ValueError("已保存片段与当前读音不匹配，请核对原纠音规则")
                     unit.text="".join(p.text for p in unit.parts)
-                elif not saved and pronouncers and targeted(group_index,orig_i,part_i):
+                elif not saved and pronouncers and pronouncers[group_index] and targeted(group_index,orig_i,part_i):
                     pattern=pronouncers[group_index]
                     if pattern.search(part.text):
                         rewritten=pattern.rewrite(part.text)
@@ -2672,6 +2674,8 @@ def synthesize_groups_streaming(
             if retry_phase == "retry" and retry_failures is not None:
                 # Never combine different remaining seed/budget schedules.
                 row = deferred_rows[i]
+                if pipeline_checks:
+                    alias_key = (alias_key,id(pipeline_checks.pending.get(deferred_keys[i])))
                 alias_key = (alias_key,tuple(row["seeds"]),row["budget"],
                     row.get("sense_failures"),
                     bool(row.get("full_budget_recovery_pending")),int(row.get("full_budget_recovery_attempts",0)),
@@ -3077,6 +3081,11 @@ def synthesize_groups_streaming(
                 for i in group_part_ids[g]]
         on_failed_group(g, detail)
 
+    def pipeline_location(j):
+        book,chapter,chunk,start = pipeline_groups[part_groups[j]]
+        sentence,part = part_idents[j]
+        return dict(book=book,chapter=chapter+1,chunk=chunk+1,sentence=start+sentence+1,part=part+1)
+
     def report_exhausted(i,row):
         with review_coord.gate:
             _sync_manual_local()
@@ -3087,6 +3096,11 @@ def synthesize_groups_streaming(
         for j in [i,*aliases.get(i,[])]:
             if part_ready[j]:continue
             detail_row = deferred_rows.get(j,row)
+            if pipeline_checks:
+                pipeline_checks.failures.append(dict(**pipeline_location(j),text=part_texts[j],
+                    stage="engine",retries=max(0,charged_attempts(detail_row)-1),
+                    reason=detail_row.get("engine_error") or ", ".join(detail_row["issues"]),
+                    fallback="missing",metrics=detail_row["metrics"]))
             report = quality.QualityReport(False,detail_row["issues"],detail_row["metrics"])
             rec = dict(index=j,text=part_texts[j],voice=part_voices[j],
                        last_report=report,reports=[report],seeds=detail_row["seeds"],
@@ -3158,6 +3172,10 @@ def synthesize_groups_streaming(
                 qc_count = charged_attempts(row) - sense_count
                 row["sense_failures"] = sense_count
                 row["budget"] = (qc_count + sense_retries if mismatch else sense_count + qc_retries)
+            if record.get("pipeline_stage"):
+                # evaluate() has already charged this stage. Admit exactly one tail pass.
+                row["budget"] = charged_attempts(row)
+                row["sense_failures"] = (old or {}).get("sense_failures",0) + int(record["pipeline_stage"]=="sense")
             records[deferred_keys[j]] = row
             deferred_rows[j] = row
         try:retry_failures.put_many(records)
@@ -3364,7 +3382,12 @@ def synthesize_groups_streaming(
             batch_unit_events: list[tuple[int, int, int, int]] = []
             batch_part_events: list[tuple[int, int, int, int]] = []
             failed_before = len(failures)
-            mismatches = sense_mismatches(outcomes, missing.__getitem__)
+            transcripts = {}
+            if pipeline_checks and pipeline_checks.recognize:
+                from . import sense_check
+                transcripts = sense_check.recognize_many([(j,x,sample_rate) for j,x,err in outcomes
+                    if err is None and x is not None and not manually_skipped(missing[j])])
+            mismatches = set() if pipeline_checks else sense_mismatches(outcomes, missing.__getitem__)
             for (j, piece, error), dur_ms in zip(outcomes, weights):
                 i = missing[j]
                 # If user accepted all logical occurrences during engine work,
@@ -3381,14 +3404,25 @@ def synthesize_groups_streaming(
                 performance.count(parts=1)
                 t_qc=time.perf_counter()
                 mismatch = j in mismatches
-                if mismatch:
+                pipeline_stage = None
+                chosen_seed = seed
+                if pipeline_checks and error is None and (piece is None or not len(piece) or not np.isfinite(piece).all()):
+                    error = ValueError("合成未返回有效音频")
+                if pipeline_checks and (error is None or deferred_keys[i] in pipeline_checks.pending):
+                    todo = [k for k in [i,*aliases.get(i,[])] if not part_ready[k]]
+                    sample,report,pipeline_stage = pipeline_checks.evaluate(
+                        [deferred_keys[k] for k in todo],[pipeline_location(k) for k in todo],
+                        part_texts[i],sample_rate,piece,transcripts.get(j),seed,error)
+                    piece,_,chosen_seed = sample
+                    mismatch = pipeline_stage == "sense"
+                elif mismatch:
                     report = quality.QualityReport(ok=False, issues=["sense_mismatch"])
                 elif error is not None:
                     report = _generation_failure_report(error)
                 else:
                     report = quality.check_audio(piece, sample_rate, part_texts[i])
                 slow_rate = None
-                if report.ok:
+                if report.ok and not pipeline_checks:
                     slow_rate = _slow_rate(piece, part_texts[i], sample_rate)
                     if slow_rate is not None and qc_retries is not None:
                         report = quality.QualityReport(ok=False, issues=["slow_speech"],
@@ -3418,7 +3452,7 @@ def synthesize_groups_streaming(
                         # unchanged hard QC has passed, not a content check.
                         slow_rate=None
                 if report.ok and slow_rate is None:
-                    commit_shared(i, piece, engine_share_ms, batch_part_events, batch_unit_events,seed=seed)
+                    commit_shared(i, piece, engine_share_ms, batch_part_events, batch_unit_events,seed=chosen_seed)
                 else:
                     performance.count(failed_sec=engine_share_ms / 1000)
                     if mismatch:
@@ -3433,6 +3467,7 @@ def synthesize_groups_streaming(
                             "piece": piece,
                             "report": report,
                             "engine_error": str(error) if error is not None else None,
+                            "pipeline_stage": pipeline_stage,
                             "failure_source": ("sense_voice" if mismatch else "audio_qc" if error is None else
                                 "engine_qc" if isinstance(error,quality.QualityError) else
                                 "true_no_eos" if type(error).__name__ in {"GraphIncompleteError","OfficialGenerationIncompleteError"}

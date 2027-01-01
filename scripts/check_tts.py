@@ -6,6 +6,7 @@ from pathlib import Path
 def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "synthesis" / "src"))
     print("Python:", sys.executable, sys.version.split()[0], flush=True)
+    import novel_tts  # Configure GPU caches before torch.
     import torch
     from novel_tts.config import settings
     from novel_tts.engines import default_engine_name

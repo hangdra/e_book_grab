@@ -397,12 +397,13 @@ call :probe_gpu_cache "!EBOOK_TTS_GPU_CACHE!"
 if not errorlevel 1 goto gpu_cache_done
 call :probe_gpu_cache "!NOVEL_TTS_CACHE_DIR!"
 if not errorlevel 1 goto gpu_cache_done
-if defined LOCALAPPDATA call :probe_gpu_cache "!LOCALAPPDATA!\EBookTTS\GPUCache"
+call :probe_gpu_cache "%ROOT%\.cache\tts-gpu"
 if not errorlevel 1 goto gpu_cache_done
 echo !MSG_GPU_PROBE_WARN!
 if defined CREATED_ROOT set "GPU_ROOT=!CREATED_ROOT!"
 :gpu_cache_done
 if defined GPU_ROOT (
+    set "EBOOK_TTS_GPU_CACHE=!GPU_ROOT!"
     set "TORCHINDUCTOR_CACHE_DIR=!GPU_ROOT!\torchinductor"
     set "TRITON_CACHE_DIR=!GPU_ROOT!\triton"
     set "TORCH_EXTENSIONS_DIR=!GPU_ROOT!\torch_ext"
@@ -428,6 +429,7 @@ exit /b 0
 :probe_gpu_cache
 if "%~1"=="" exit /b 1
 for %%I in ("%~1") do set "CANDIDATE=%%~fI"
+if /i "!CANDIDATE:~0,2!"=="C:" exit /b 1
 set "COMPILER=!CANDIDATE!\torchinductor"
 if not exist "!COMPILER!\dynamo" mkdir "!COMPILER!\dynamo" >nul 2>nul
 if not exist "!COMPILER!\dynamo" (

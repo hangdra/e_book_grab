@@ -1378,6 +1378,16 @@ def try_acquire_generation_slot() -> bool:
         return acquired
 
 
+def reserve_production_slot():
+    """Reserve without cancelling shutdown. Caller enters via lifecycle.task."""
+    from . import batch_shutdown
+    with _gpu_lifecycle.configuration_guard() as active:
+        if batch_shutdown.plan.blocks_production():
+            raise RuntimeError("shutdown_pending")
+        if active or not _GEN_LOCK.acquire(blocking=False):
+            raise BlockingIOError("generation_busy")
+
+
 def generation_slot_reserved() -> bool:
     """The actual reservation spans preparation, generation and writer drain."""
     return _GEN_LOCK.locked()
@@ -2162,6 +2172,7 @@ _BATCH_STOP: threading.Event | None = None
 _LAST_BATCH_ID_MS = 0
 _BATCH_FILE = "batch_job.json"
 _BATCH_SAVED_KEYS = (
+    "pipeline","pipeline_failures",
     "pronounce_rules","pronounce_count",
     "sense_after","sense_retries","qc_retries","sense_failures","sense_stage",
     "id",
@@ -2662,6 +2673,8 @@ def _public_batch(batch: dict, already_running: bool = False) -> dict:
             "bitrate": int(batch.get("bitrate") or 0),
             "format_label": str(batch.get("format_label") or ""),
             "variant_id": str(batch.get("variant_id") or ""),
+            "pipeline": batch.get("pipeline"),
+            "pipeline_failures": list(batch.get("pipeline_failures",[])),
             "pronounce_rules": batch.get("pronounce_rules"),
             "pronounce_count": batch.get("pronounce_count"),
             "sense_after": bool(batch.get("sense_after")),
@@ -2822,7 +2835,8 @@ def _run_batch(
             batch["message"]="正在准备本批次纠音规则"
             batch["pronounce_count"]=0
             for ctx in contexts:
-                ctx["pronouncer"]=pronunciation.compile_rules(batch["pronounce_rules"],ctx["book_id"])
+                ctx["pronouncer"] = (None if ctx["book_id"].startswith("draft_") else
+                                     pronunciation.compile_rules(batch["pronounce_rules"],ctx["book_id"]))
             batch["message"]="正在合成本批次缺失片段"
         with _BATCH_LOCK:
             for ctx in contexts:
@@ -2875,6 +2889,9 @@ def _run_batch(
             grouped[key].append(ctx)
         # The entire batch has one actual-failure ledger and two phases.
         # Different sampling/engine configurations stay in separate GPU calls.
+        if batch.get("pipeline"):
+            from .dubbing_pipeline import BatchChecks, Pipeline
+            batch["_checks"] = BatchChecks(Pipeline(**batch["pipeline"]),voice,batch["pipeline_failures"])
         shared_retry = (failure_store.RetryFailures(_failure_file())
                         if not any("retry_selection" in c for c in contexts) else None)
         pending_by_config = {}
@@ -2988,6 +3005,9 @@ def _run_batch(
             review_coord.clear_active(shared_retry)
             review_coord.sync(shared_retry)
             shared_retry.close_audio_capture()
+        checks = batch.pop("_checks",None)
+        if checks:
+            checks.close()
         performance.finish_pipeline()
         with _BATCH_LOCK:
             for ctx in contexts:
@@ -3008,6 +3028,10 @@ def _run_batch(
                 batch["retry_soft_pending"]=len(getattr(shared_retry,"soft_pending_ids",()))
                 batch["retry_soft_attempted"]=getattr(shared_retry,"soft_attempted",0)
                 batch["retry_soft_finalized"]=getattr(shared_retry,"soft_finalized",0)
+            if batch.get("pipeline_failures"):
+                message += f" · 管道记录 {len(batch['pipeline_failures'])} 项未通过，请复核"
+                from . import batch_shutdown
+                batch_shutdown.plan.cancel_batch(batch,"管道检查未通过，已取消关机计划")
             batch["message"] = message or str(batch.get("message") or "")
             batch["current_book_id"] = ""
             batch["finished_at"] = now_iso()
@@ -3202,6 +3226,7 @@ def start_batch_job(
     sense_retries: int = 1,
     qc_retries: int = 3,
     shutdown_after: bool = False,
+    pipeline=None,
 ) -> dict:
     """开始一个多本电子书批量任务。
 
@@ -3242,6 +3267,11 @@ def start_batch_job(
                 f"另一个预生成任务正在运行（{other_id}），先停止它再开始"
             )
         merged = _merge_batch_requests(books)
+        if pipeline is not None:
+            pipeline.stages()
+            qc_retries = pipeline.engine_retries
+            sense_after = "sense" in pipeline.checks
+            sense_retries = pipeline.checks["sense"].retries if sense_after else 0
         force_pending = {}
         if retry_ids is None and not overwrite:
             # Serialize this read proof against actual admissions and text
@@ -3328,6 +3358,8 @@ def start_batch_job(
                 "bitrate": int(output_profile.get("bitrate") or 0),
                 "format_label": output_profile["label"],
                 "variant_id": variant,
+                "pipeline": pipeline.model_dump() if pipeline else None,
+                "pipeline_failures": [],
                 "sense_after": sense_after,
                 "sense_retries": sense_retries,
                 "qc_retries": qc_retries,
@@ -4726,6 +4758,9 @@ def _run_contexts(
                     on_qc_failure=_record_qc_failure,
                     on_failed_group=_on_failed_group,
                     **(dict(retry_targets=targets,on_retry_resolved=_on_retry_resolved) if targeted else {}),
+                    **(dict(pipeline_checks=batch["_checks"],
+                            pipeline_groups=[(e[0]["book_id"],e[1],e[2],e[3]) for e in window])
+                       if batch and batch.get("_checks") else {}),
                     **(dict(retry_failures=deferred,retry_phase=retry_phase,
                             qc_retries=batch.get("qc_retries"),
                             sense_retries=batch.get("sense_retries",1) if batch.get("sense_after") else None,
@@ -5303,7 +5338,7 @@ def _find_book_by_chapters(
     wanted_name = _norm_book_name(name)
     best: tuple[tuple[int, int, str], str] | None = None
     for candidate_id in list((_load_index().get("books") or {})):
-        if candidate_id == exclude_id:
+        if candidate_id == exclude_id or re.fullmatch(r"draft_[a-f0-9]{32}",candidate_id):
             continue
         meta = _read_book(candidate_id)
         if not meta:
@@ -5361,7 +5396,7 @@ def _find_book_by_content_md5(
     if not wanted:
         return None
     for candidate_id in list((_load_index().get("books") or {})):
-        if candidate_id == exclude_id:
+        if candidate_id == exclude_id or re.fullmatch(r"draft_[a-f0-9]{32}",candidate_id):
             continue
         meta = _read_book(candidate_id)
         if not meta:
@@ -5381,8 +5416,11 @@ def register(
     source_novel_id: str | None = None,
     work_id: str | None = None,
     origin: str = "",
+    *, isolated: bool = False,
 ) -> dict:
     book_id = validate_id(book_id)
+    if isolated and (not re.fullmatch(r"draft_[a-f0-9]{32}",book_id) or locate(book_id) is not None):
+        raise ValueError("临时稿件 ID 无效或已存在")
     if work_id:
         work_id = str(UUID(work_id))
     cleaned: list[dict] = []
@@ -5410,7 +5448,7 @@ def register(
         )
     if not cleaned:
         raise ValueError("chapters 不能为空")
-    if sum(len(c["sentences"]) for c in cleaned) > _MAX_SENTENCES_PER_REQUEST:
+    if not isolated and sum(len(c["sentences"]) for c in cleaned) > _MAX_SENTENCES_PER_REQUEST:
         raise ValueError("单次登记的句子过多，请分批发")
     if sum(sum(len(s) for s in c["sentences"]) for c in cleaned) > _MAX_CHARS_PER_REQUEST:
         raise ValueError("单次登记的字数过多，请分批发")
@@ -5437,7 +5475,7 @@ def register(
                 md5_token = token
         if md5_token:
             matched_id = _find_book_by_content_md5(md5_token, exclude_id=book_id)
-        if not matched_id:
+        if not matched_id and not isolated:
             matched_id = _find_book_by_chapters(
                 name,
                 cleaned,
@@ -5577,6 +5615,8 @@ def _find_book_by_signature(
     best_key: tuple[int, str] | None = None
     best: tuple[str, dict, str] | None = None
     for candidate_id in list((_load_index().get("books") or {})):
+        if re.fullmatch(r"draft_[a-f0-9]{32}",candidate_id):
+            continue
         meta = _read_book(candidate_id)
         if not meta:
             continue
@@ -5597,6 +5637,8 @@ def _find_book_by_signature(
 
 
 def _work_id(meta: dict) -> str:
+    if re.fullmatch(r"draft_[a-f0-9]{32}",str(meta.get("id"))):
+        return ""
     if meta.get("canonical_ref"):
         return meta["canonical_ref"]
     if meta.get("work_id"):
@@ -8221,7 +8263,7 @@ def list_books(*,ensure_identity=True) -> list[dict]:
             deduped.append(item)
             continue
         content_id=str(item.get("book_id") or "")
-        key=(md5,content_id if re.fullmatch(r"bk_[a-f0-9]{32}",content_id) else "")
+        key=(md5,content_id if re.fullmatch(r"(?:bk|draft)_[a-f0-9]{32}",content_id) else "")
         pos = by_md5.get(key)
         if pos is None:
             by_md5[key] = len(deduped)

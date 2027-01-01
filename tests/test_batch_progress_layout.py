@@ -747,6 +747,9 @@ def exercise():
             assert cdp.js("[...document.querySelectorAll('[data-perf]')].every(x=>x.disabled)")
             state["hold_initial_jobs"]=False
             cdp.until("document.querySelector('#flagAccess').dataset.state==='editable' && !document.querySelector('[data-perf=continuous]').disabled && !document.querySelector('#startBtn').disabled")
+            cdp.js("localStorage.setItem('tts.dubbing.templates.v1', JSON.stringify([{plan:{pronunciation:false},pipeline:{name:'测试管道',engine_retries:2,checks:{speaker:{minimum:.8,retries:1,fallback:'last'},final:{retries:3,fallback:'previous'}}}}]));document.querySelector('#pipelineBtn').click()")
+            assert cdp.js("pipelineDialog.open && pipelineInfo.textContent.includes('参考声纹 ≥ 0.8') && pipelineInfo.textContent.includes('保留上一步')")
+            cdp.js("document.querySelector('#dismissPipeline').click()")
             baseline_posts=len(posted_flags)
             cdp.js("document.querySelector('[data-perf=continuous]').click();document.querySelector('[data-perf=duration_sort]').click()")
             assert cdp.js("[...document.querySelectorAll('[data-perf]')].every(x=>x.disabled) && document.querySelector('#startBtn').disabled")

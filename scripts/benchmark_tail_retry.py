@@ -25,6 +25,7 @@ def main():
         NOVEL_TTS_CONTINUOUS="1",NOVEL_TTS_REAL_EOS="1",NOVEL_TTS_GRAPH_PROFILE="0",
         NOVEL_TTS_SHARED_POOL="1",NOVEL_TTS_SENTENCE_VARIANTS="4",
         NOVEL_TTS_QC_SEED_RETRIES="1",NOVEL_TTS_QC_SLOW_RETRIES="0"))
+    import novel_tts  # Configure GPU caches before torch.
     import torch
     from novel_tts.engines import qwen3tts as q,performance,lifecycle
     from novel_tts.services import library as lib,synth,failure_store

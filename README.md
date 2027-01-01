@@ -35,6 +35,7 @@ flowchart TD
 | 导入导出、音色/语料同步、朗读服务、本机合成 | [管理](http://127.0.0.1:8111/manage) | [阅读库](docs/reader.md)、[本机旧语料 Update](docs/local-reader-pool-migration.md)、[局域网大包同步](docs/pool-transfer-v2.md) |
 | 抓取、上传 TXT、清洗、替换、分句预测、推送定稿 | [电子书工作台](http://127.0.0.1:8111/#library) | [工作台](docs/crawler.md)、[替换历史](docs/replacement-history.md) |
 | 选服务、进入批量合成/语料管理/朗读台/音色工坊 | [语料合成](http://127.0.0.1:8111/#synthesis)、[Batch](http://127.0.0.1:8111/tts/batch) | [语料与质检](docs/narration.md)、[性能](docs/tts-performance.md) |
+| 配音工作室（本机实验版） | 语料合成 → 配音工作室，录音建包、同稿盲听、逐句配音、全稿试听与视频稿成片 | [进度与试用](docs/进度说明.md) · [实施方案](docs/voice-production.md) · [管道与复用](docs/voice-pipeline.md) · [现有实现改进](docs/voice-improvements.md) |
 | 数据结构、消费端协议 | [数据模型](docs/data-model.md)、[统一书籍权威与动态 ID](docs/canonical-books.md) | [Readify 接入](docs/readify-tts.md) |
 
 ### 1.1 身份、分句及持久化决策
@@ -69,6 +70,8 @@ flowchart TD
 | Windows 只书屋 | `.\start.bat --no-tts` | 不自动启合成 |
 | Windows 允许远端开全部页面 | `.\start.bat --lan --detach` | 可信局域网才允许 |
 | Windows 一键重启 | `.\restart.bat` | 无需参数，默认在新窗口启动并向局域网开放全部页面 |
+
+Windows 停止和重启时，stop.ps1 的 Stop-ServiceProcess 只结束识别出的书屋和合成服务进程，不连带关闭由书屋启动的浏览器。
 
 双击 [restart.bat](restart.bat) 前请等待运行中的任务完成。脚本不接受命令行参数，传参时会在停服前退出。无参数运行时先调用 [stop.bat](stop.bat)，停止失败则中止，停止成功或未发现服务时调用 `start.bat --lan --detach`。**页面没有登录鉴权，仅在可信局域网使用。** 如需其他启动配置，请单独运行 `stop.bat`，再用 `start.bat` 指定参数。
 
@@ -106,7 +109,7 @@ flowchart TD
 
 不想重复复制大文件时，可单独设置 `NOVEL_TTS_QWEN_CUSTOM_MODEL` 和 `NOVEL_TTS_QWEN_MODEL` 指向旧模型的两个绝对目录。要沿用原合成数据根目录可设置 `EBOOK_TTS_DATA_DIR`，先备份且确保没有其他进程写入。不要将其指向合并项目的书屋数据根目录。
 
-遇到 TorchInductor 报 `WinError 5` 时，快速模式会先创建编译缓存目录，再用合成 Python 检查文件写权限。探测失败时继续实际导入 PyTorch，以实际报错为准。项目缓存不可写时自动尝试 `%LOCALAPPDATA%\EBookTTS\GPUCache`。也可先运行 `$env:EBOOK_TTS_GPU_CACHE = 'F:\tts-cache'` 指定可写目录，再运行 `.\start.bat --check` 或 `.\start.bat`。此设置不改变模型、音色和书库路径。
+遇到 TorchInductor 报 `WinError 5` 时，快速模式会先创建编译缓存目录，再用合成 Python 检查文件写权限。探测失败时继续实际导入 PyTorch，以实际报错为准。项目缓存不可写时尝试项目根目录下的 `.cache\tts-gpu`。Windows 跳过 C 盘编译缓存路径。也可先运行 `$env:EBOOK_TTS_GPU_CACHE = 'F:\tts-cache'` 指定可写目录，再运行 `.\start.bat --check` 或 `.\start.bat`。此设置不改变模型、音色和书库路径。
 
 ### Windows 启动参数
 

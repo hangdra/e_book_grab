@@ -825,6 +825,8 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ 日志
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+        if self.path.startswith("/api/v1/production"):
+            return
         # 轮询和静态资源不写访问日志，避免刷屏。
         if self.command == "GET" and (
             self.path.startswith("/api/dashboard")

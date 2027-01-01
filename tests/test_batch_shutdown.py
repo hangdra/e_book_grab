@@ -185,6 +185,61 @@ class ShutdownTests(unittest.TestCase):
                 # The post-scope terminal observer may still be checking disk.
                 self.wait_for(lambda:self.get()["state"]!="armed")
 
+    def test_dubbing_pipeline_pcm_choice(self):
+        import numpy as np
+        from novel_tts.services.dubbing_pipeline import BatchChecks,Pipeline
+        from novel_tts.services import quality
+        for policy,expected in [("previous",1),("last",2)]:
+            failures=[]
+            config=Pipeline(name="声纹",checks=dict(speaker=dict(minimum=.8,retries=1,fallback=policy),
+                                                   final=dict(retries=1)))
+            runner=BatchChecks(config,None,failures)
+            self.addCleanup(runner.close)
+            def check(seed):
+                return runner.evaluate(["id"],[dict(sentence=1)],"一句话",16000,
+                                       np.full(100,seed,dtype=np.float32),"",seed)
+            with (patch.object(runner,"speaker_score",return_value=.79),
+                  patch.object(quality,"check_audio",return_value=quality.QualityReport(False,["duration_too_short"]))):
+                self.assertEqual(check(1)[2],"speaker")
+                self.assertEqual(check(2)[2],"final")
+                sample,report,pending=check(3)
+                self.assertTrue(report.ok)
+                self.assertIsNone(pending)
+                self.assertTrue(np.all(sample[0]==expected))
+                self.assertEqual(sample[2],expected)
+                self.assertEqual([f["fallback"] for f in failures],[policy,"previous"])
+                self.assertEqual(failures[0]["metrics"],dict(score=.79,minimum=.8))
+                self.assertFalse(runner.pending)
+
+    def test_dubbing_pipeline_engine_exhausted(self):
+        plan=dict(name="引擎",engine_retries=1,checks=dict(final=dict(retries=2)))
+        with self.real_batch(cap_failure=True,limits={"pipeline":plan}) as (_,_,engine,_,writer):
+            engine.set()
+            writer.set()
+        batch=self.lib.batch_state()
+        self.assertEqual(batch["status"],"completed_with_failures",batch)
+        self.assertEqual([(row["stage"],row["retries"],row["fallback"])
+                          for row in batch["pipeline_failures"]],[("engine",1,"missing")]*2)
+
+    def test_dubbing_pipeline_tail_and_fallback(self):
+        from novel_tts.services import sense_check
+        generated=[]
+        plan=dict(name="配音",checks=dict(sense=dict(retries=1),final=dict(retries=2,fallback="last")))
+        with (patch.object(sense_check,"recognize_many",side_effect=lambda clips:{i:"错" for i,_,_ in clips}),
+              patch.object(sense_check,"matches",return_value=False),
+              self.real_batch(correction=generated,hard_failure=True,limits={"pipeline":plan}) as (_,_,engine,_,writer)):
+            engine.set()
+            writer.set()
+        batch=self.lib.batch_state()
+        self.assertEqual(batch["status"],"done",batch)
+        self.assertEqual(len(generated),8,generated)
+        self.assertEqual(len(set(generated[:2])),2)
+        failures=batch["pipeline_failures"]
+        self.assertEqual(len(failures),4,failures)
+        self.assertEqual({(r["stage"],r["fallback"],r["retries"]) for r in failures},
+                         {("sense","previous",1),("final","last",2)})
+        self.assertEqual(batch["retry_pending"],0)
+
     def test_pronunciation_pipeline_and_sense_windows(self):
         from novel_tts.services import quality_regen as regen,sense_check
         import numpy as np

@@ -7328,6 +7328,11 @@
   const synthServer = $("#synthServer");
   let synthLoad = 0;
   function setSynthLinks() {
+    const production = document.getElementById("production-link");
+    if (production && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
+      production.hidden = false;
+      production.href = "/tts/production";
+    }
     for (const link of synthDesk.querySelectorAll("[data-tool]")) {
       if (synthServer.value) link.href = synthServer.value + link.dataset.tool;
       else link.removeAttribute("href");

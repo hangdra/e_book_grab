@@ -78,6 +78,11 @@ def analyze(path: Path, sample_rate: int = 24000) -> tuple[QualityReport, dict]:
 def recommend_windows(path: Path, sample_rate: int = 24000, target_sec: float = 8.0) -> list[dict]:
     """推荐 1～2 个"最干净"的切片窗口（秒）。"""
     data, sr = audio.load_wav(path)
+    return recommend_pcm_windows(data, sr, target_sec)
+
+
+def recommend_pcm_windows(data: np.ndarray, sr: int, target_sec: float = 8.0) -> list[dict]:
+    """Use the same energy windows for in-memory production recordings."""
     if data.size == 0:
         return []
     duration = data.size / sr

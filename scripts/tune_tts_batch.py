@@ -78,7 +78,7 @@ def main():
         data = Path(tempfile.mkdtemp(prefix="qwen-worker-")).resolve()
         os.environ.update(EBOOK_DATA_DIR=str(data), EBOOK_TTS_DATA_DIR=str(data),
                           NOVEL_TTS_DATA_DIR=str(data), NOVEL_TTS_CACHE_DIR=str(data),
-                          HF_HOME=str(data), HF_HUB_OFFLINE="1", TORCHINDUCTOR_CACHE_DIR=str(data),
+                          HF_HOME=str(data), HF_HUB_OFFLINE="1",
                           NOVEL_TTS_QWEN_CUSTOM_MODEL=str(ROOT / "data/synthesis/models/qwen3tts-0.6b-custom"),
                           NOVEL_TTS_BATCH_SIZE=str(args.worker), NOVEL_TTS_GRAPH_METRICS="1",
                           NOVEL_TTS_GRAPH_MAX_FRAMES="40000", NOVEL_TTS_GPU_GRAPH="1",
